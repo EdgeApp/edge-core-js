@@ -94,6 +94,37 @@ const fakeMetadata = {
   notes: ''
 }
 
+/** Keys that are safe to share in a view-only wallet. */
+const VIEW_ONLY_KEY_FIELDS = new Set([
+  'syncKey',
+  'dataKey',
+  'imported',
+  'publicKeys',
+  // Injected by fixWalletInfo for legacy UTXO wallet types; not private material.
+  'format',
+  'coinType'
+])
+
+/**
+ * True when the wallet keys include spend/sign material beyond storage keys
+ * and shared public keys.
+ */
+export function walletCanSign(keys: JsonObject): boolean {
+  for (const key of Object.keys(keys)) {
+    if (!VIEW_ONLY_KEY_FIELDS.has(key)) return true
+  }
+  return false
+}
+
+export class ReadOnlyWalletError extends Error {
+  name = 'ReadOnlyWalletError'
+  constructor(
+    message: string = 'Cannot spend or sign with a view-only wallet'
+  ) {
+    super(message)
+  }
+}
+
 // The EdgeTransaction.spendTargets type, but non-null:
 type SavedSpendTargets = EdgeTransaction['spendTargets']
 
@@ -255,7 +286,7 @@ export function makeCurrencyWalletApi(
       const engine = await getEngine()
       const withKeys = engine.otherMethodsWithKeys
       if (withKeys != null && typeof withKeys[name] === 'function') {
-        return withKeys[name](walletInfo.keys, ...args)
+        return withKeys[name](input.props.walletState.walletInfo.keys, ...args)
       }
       const methods = engine.otherMethods
       if (methods != null && typeof methods[name] === 'function') {
@@ -314,6 +345,9 @@ export function makeCurrencyWalletApi(
       // The cache-loaded value may be upgraded (re-derived) later,
       // so always serve the latest one from Redux:
       return input.props.walletState.publicWalletInfo ?? publicWalletInfo
+    },
+    get canSign(): boolean {
+      return walletCanSign(input.props.walletState.walletInfo.keys)
     },
     async sync(): Promise<void> {
       await getStorage()
@@ -762,9 +796,12 @@ export function makeCurrencyWalletApi(
     // Sending:
     async broadcastTx(tx: EdgeTransaction): Promise<EdgeTransaction> {
       const engine = await getEngine()
-
+      const liveKeys = input.props.walletState.walletInfo.keys
+      if (unsafeBroadcastTx && !walletCanSign(liveKeys)) {
+        throw new ReadOnlyWalletError()
+      }
       // Only provide wallet info if currency requires it:
-      const privateKeys = unsafeBroadcastTx ? walletInfo.keys : undefined
+      const privateKeys = unsafeBroadcastTx ? liveKeys : undefined
 
       return await engine.broadcastTx(tx, { privateKeys })
     },
@@ -775,7 +812,7 @@ export function makeCurrencyWalletApi(
         plugin,
         engine,
         input.props.state.accounts[accountId].allTokens[pluginId],
-        walletInfo
+        input.props.walletState.walletInfo
       )
     },
     async getPaymentProtocolInfo(
@@ -848,8 +885,12 @@ export function makeCurrencyWalletApi(
         throw new TypeError('Only sweepPrivateKeys takes private keys')
       }
 
+      const liveKeys = input.props.walletState.walletInfo.keys
+      if (unsafeMakeSpend && !walletCanSign(liveKeys)) {
+        throw new ReadOnlyWalletError()
+      }
       // Only provide wallet info if currency requires it:
-      const privateKeys = unsafeMakeSpend ? walletInfo.keys : undefined
+      const privateKeys = unsafeMakeSpend ? liveKeys : undefined
 
       const tx: EdgeTransaction = await engine.makeSpend(
         {
@@ -952,7 +993,10 @@ export function makeCurrencyWalletApi(
       opts: EdgeSignMessageOptions = {}
     ): Promise<string> {
       const engine = await getEngine()
-      const privateKeys = walletInfo.keys
+      const privateKeys = input.props.walletState.walletInfo.keys
+      if (!walletCanSign(privateKeys)) {
+        throw new ReadOnlyWalletError()
+      }
 
       if (engine.signBytes != null) {
         return await engine.signBytes(bytes, privateKeys, opts)
@@ -981,12 +1025,18 @@ export function makeCurrencyWalletApi(
       if (engine.signMessage == null) {
         throw new Error(`${pluginId} doesn't support signing messages`)
       }
-      const privateKeys = walletInfo.keys
+      const privateKeys = input.props.walletState.walletInfo.keys
+      if (!walletCanSign(privateKeys)) {
+        throw new ReadOnlyWalletError()
+      }
       return await engine.signMessage(message, privateKeys, opts)
     },
     async signTx(tx: EdgeTransaction): Promise<EdgeTransaction> {
       const engine = await getEngine()
-      const privateKeys = walletInfo.keys
+      const privateKeys = input.props.walletState.walletInfo.keys
+      if (!walletCanSign(privateKeys)) {
+        throw new ReadOnlyWalletError()
+      }
 
       return await engine.signTx(tx, privateKeys)
     },

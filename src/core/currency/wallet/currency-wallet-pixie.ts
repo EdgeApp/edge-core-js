@@ -769,6 +769,23 @@ export async function getPublicWalletInfo(
   tools: EdgeCurrencyTools,
   cachedWalletInfo?: EdgeWalletInfo
 ): Promise<EdgeWalletInfo> {
+  // View-only shares store already-derived public keys under `publicKeys`.
+  // Use those directly — derivePublicKey typically requires private material
+  // and would otherwise leave us with an empty keys object.
+  const sharedPublicKeys = walletInfo.keys.publicKeys
+  if (
+    sharedPublicKeys != null &&
+    typeof sharedPublicKeys === 'object' &&
+    !Array.isArray(sharedPublicKeys) &&
+    Object.keys(sharedPublicKeys).length > 0
+  ) {
+    return {
+      id: walletInfo.id,
+      type: walletInfo.type,
+      keys: sharedPublicKeys as JsonObject
+    }
+  }
+
   // Try to load the cache:
   const cached =
     cachedWalletInfo ??
