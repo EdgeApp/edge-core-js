@@ -826,6 +826,7 @@ describe('wallet cache', function () {
     // Identity, storage-backed, config, and tools surfaces, which
     // never needed an engine in the first place:
     const engineFree = [
+      'canSign',
       'changeEnabledTokenIds',
       'changePaused',
       'changeWalletSettings',
