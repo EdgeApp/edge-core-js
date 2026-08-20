@@ -3,6 +3,7 @@
 ## Unreleased
 
 - added: Pass `nativeIo` through Node `makeEdgeContext` and `makeFakeEdgeWorld` so in-process plugins can use native addons.
+- added: `EdgeIo.path` on Node, the same folder `makeNodeIo` already uses for the disklet.
 - changed: `validateServer` accepts `https`/`wss` servers under `*.edgetest.co`, the Edge test stack domain.
 
 ## 2.55.1 (2026-11-14)
