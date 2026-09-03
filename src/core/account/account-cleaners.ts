@@ -19,6 +19,8 @@ import {
   EdgeStakingStatus,
   EdgeToken,
   EdgeTokenMap,
+  EdgeWalletShareRecord,
+  EdgeWalletSharingState,
   EdgeWalletState,
   EdgeWalletStates
 } from '../../types/types'
@@ -62,6 +64,22 @@ export const asLegacyWalletFile = asObject({
   SyncKey: asBase16
 }).withRest
 
+/** One party's side of a single share. */
+export const asWalletShareRecord = asObject<EdgeWalletShareRecord>({
+  name: asString,
+  shareType: asValue('viewOnly', 'spend'),
+  sharingDate: asString
+})
+
+/**
+ * A wallet's sharing history. Rides in the wallet state file so it syncs to
+ * the user's other devices alongside the sort order.
+ */
+export const asWalletSharingState = asObject<EdgeWalletSharingState>({
+  sharedWith: asOptional(asArray(asWalletShareRecord), () => []),
+  sharedFrom: asOptional(asArray(asWalletShareRecord), () => [])
+})
+
 /**
  * An Edge wallet state file. The keys are stored in the login server.
  */
@@ -71,7 +89,8 @@ export const asWalletStateFile = asObject({
   deleted: asOptional(asBoolean),
   hidden: asOptional(asBoolean),
   migratedFromWalletId: asOptional(asString),
-  sortIndex: asOptional(asNumber)
+  sortIndex: asOptional(asNumber),
+  sharing: asOptional(asWalletSharingState)
 })
 
 /**
@@ -186,7 +205,8 @@ const asEdgeWalletState = asObject<EdgeWalletState>({
   deleted: asOptional(asBoolean),
   hidden: asOptional(asBoolean),
   migratedFromWalletId: asOptional(asString),
-  sortIndex: asOptional(asNumber)
+  sortIndex: asOptional(asNumber),
+  sharing: asOptional(asWalletSharingState)
 })
 
 const asCachedAddress = asObject({

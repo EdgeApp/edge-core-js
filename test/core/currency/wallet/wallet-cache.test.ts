@@ -846,8 +846,10 @@ describe('wallet cache', function () {
       'publicWalletInfo',
       'renameWallet',
       'setFiatCurrencyCode',
+      'sharingState',
       'sync',
       'type',
+      'viewOnly',
       'walletSettings',
       'watch'
     ]
