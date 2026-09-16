@@ -63,6 +63,7 @@ describe('vendored SQLite', function () {
     const cmake = sqliteDefines(read('android/src/main/cpp/CMakeLists.txt'))
 
     expect(cmake).deep.equals(sqliteDefines(read('edge-core-js.podspec')))
+    expect(cmake).deep.equals(sqliteDefines(read('binding.gyp')))
     expect(cmake).includes('SQLITE_ENABLE_FTS5=1')
     expect(cmake).includes('SQLITE_DQS=0')
   })
@@ -74,6 +75,7 @@ describe('vendored SQLite', function () {
     // own, and edge-sql.c includes it with every API function static:
     for (const path of [
       'android/src/main/cpp/CMakeLists.txt',
+      'binding.gyp',
       'edge-core-js.podspec'
     ]) {
       expect(
