@@ -1054,6 +1054,10 @@ export interface EdgeTxDatabase {
   /**
    * SQL across this wallet's own tables and its own transactions.
    *
+   * Writing to `tx_chain` here raises no `transactionsChanged` event, since
+   * the core cannot tell which transactions a statement touched. Store them
+   * with `saveTxs` or `batchWrite`, which do.
+   *
    * Table names come from the handles this object exposes; everything else
    * interpolated is bound as a parameter. Statements are compiled under an
    * authorizer that refuses anything outside the wallet's own scope.
