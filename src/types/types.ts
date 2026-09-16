@@ -919,6 +919,10 @@ export interface EdgeTableDefinition {
    *
    * A table declares its key and the paths it wants indexed, and never a
    * column schema -- so a record's shape can change without a migration.
+   *
+   * Each field holds a string, number or boolean, and its text is what
+   * counts, so `1` and `'1'` are the same key. A key of several fields joins
+   * them with `\u001f`, and refuses a value that contains it.
    */
   key: string[]
   indexes?: { [indexName: string]: EdgeTableIndexSpec }
@@ -934,6 +938,39 @@ export interface EdgeTableSpec {
    */
   version: number
   tables: { [tableName: string]: EdgeTableDefinition }
+}
+
+export interface EdgeTableRows {
+  table: string
+  rows: unknown[]
+}
+
+export interface EdgeTableKeys {
+  table: string
+  /** The key fields as text, joined with `\u001f` if there are several. */
+  keys: string[]
+}
+
+/**
+ * An indexed query over one table.
+ *
+ * Single-table on purpose: a query names one table's indexes, and a
+ * cross-table question is what `runSql` is for. A query no declared index can
+ * answer is refused rather than scanning.
+ */
+export interface EdgeTableQuery {
+  /** Equality on document paths, `$.`-rooted. */
+  equals?: { [path: string]: string | number | boolean | null }
+
+  /** An inclusive range on one path, applied alongside `equals`. */
+  range?: {
+    path: string
+    min?: string | number | boolean | null
+    max?: string | number | boolean | null
+  }
+
+  orderBy?: Array<{ path: string; direction?: 'asc' | 'desc' }>
+  limit?: number
 }
 
 // transaction queries ---------------------------------------------------
