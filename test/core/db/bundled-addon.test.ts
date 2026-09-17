@@ -1,7 +1,16 @@
 import { expect } from 'chai'
 import { execFileSync } from 'child_process'
-import { existsSync } from 'fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'fs'
 import { describe, it } from 'mocha'
+import { tmpdir } from 'os'
 import { join } from 'path'
 
 /**
@@ -45,5 +54,71 @@ describe('bundled addon', function () {
       { encoding: 'utf8' }
     )
     expect(out.trim()).equals('ok 0')
+  })
+})
+
+/**
+ * Installing the package must not depend on a compiler.
+ *
+ * npm compiles any package with a `binding.gyp` and fails the install when it
+ * cannot, unless the package has an `install` script of its own.
+ */
+describe('addon install script', function () {
+  /** Runs the script in a package of its own, with a stand-in `node-gyp`. */
+  function install(nodeGyp: string, prebuilt: boolean): string {
+    const root = mkdtempSync(join(tmpdir(), 'edge-addon-'))
+    try {
+      const prebuilds = join(
+        root,
+        'prebuilds',
+        `${process.platform}-${process.arch}`
+      )
+      mkdirSync(join(root, 'scripts'))
+      for (const name of ['install-addon.js', 'copy-prebuild.js']) {
+        copyFileSync(
+          join(__dirname, '../../../scripts', name),
+          join(root, 'scripts', name)
+        )
+      }
+      if (prebuilt) {
+        mkdirSync(prebuilds, { recursive: true })
+        writeFileSync(join(prebuilds, 'edge_sql.node'), 'prebuilt')
+      }
+      writeFileSync(join(root, 'node-gyp.js'), nodeGyp)
+      execFileSync(process.execPath, [join(root, 'scripts/install-addon.js')], {
+        env: { ...process.env, npm_config_node_gyp: join(root, 'node-gyp.js') },
+        stdio: 'ignore'
+      })
+      const out = join(prebuilds, 'edge_sql.node')
+      return existsSync(out) ? readFileSync(out, 'utf8') : 'none'
+    } finally {
+      rmSync(root, { force: true, recursive: true })
+    }
+  }
+
+  const compiles = `
+    const { mkdirSync, writeFileSync } = require('fs')
+    mkdirSync('build/Release', { recursive: true })
+    writeFileSync('build/Release/edge_sql.node', 'compiled')`
+
+  it('uses the prebuilt addon', function () {
+    expect(install(compiles, true)).equals('prebuilt')
+  })
+
+  it('compiles one when there is none for this machine', function () {
+    expect(install(compiles, false)).equals('compiled')
+  })
+
+  it('succeeds without one when it cannot compile', function () {
+    expect(install('process.exit(1)', false)).equals('none')
+  })
+
+  it('replaces the compile npm would run by itself', function () {
+    const packageJson = JSON.parse(
+      readFileSync(join(__dirname, '../../../package.json'), 'utf8')
+    )
+    expect(packageJson.scripts.install).equals('node scripts/install-addon.js')
+    expect(packageJson.files).includes('/scripts/install-addon.js')
+    expect(packageJson.files).includes('/scripts/copy-prebuild.js')
   })
 })
