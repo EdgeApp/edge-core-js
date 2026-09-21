@@ -414,3 +414,25 @@ export const moreTxs: { [txid: string]: EdgeTransaction } = {
     walletId: 'mywalletid'
   }
 }
+
+/**
+ * Makes a bare-bones native-currency transaction,
+ * such as a pending send that has not confirmed yet.
+ */
+export function makeFakeTx(nativeAmount: string): EdgeTransaction {
+  return {
+    blockHeight: 0,
+    currencyCode: 'FAKE',
+    date: 0,
+    isSend: true,
+    memos: [],
+    nativeAmount,
+    networkFee: '0',
+    networkFees: [],
+    ourReceiveAddresses: [],
+    signedTx: '',
+    tokenId: null,
+    txid: 'pending',
+    walletId: ''
+  }
+}

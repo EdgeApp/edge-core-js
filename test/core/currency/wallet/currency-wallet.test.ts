@@ -24,7 +24,7 @@ import {
   createEngineGate,
   fakePluginTestConfig
 } from '../../../fake/fake-currency-plugin'
-import { moreTxs, walletTxs } from '../../../fake/fake-transactions'
+import { makeFakeTx, moreTxs, walletTxs } from '../../../fake/fake-transactions'
 import { fakeUser } from '../../../fake/fake-user'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
@@ -462,6 +462,66 @@ describe('currency wallets', function () {
       }),
       'InsufficientFundsError: Insufficient funds'
     )
+  })
+
+  it('get max spendable prices the whole spend', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+
+    // The pending transaction is spent, and the second target is fixed:
+    const maxSpendable = await wallet.getMaxSpendable({
+      tokenId: null,
+      spendTargets: [
+        { publicAddress: 'somewhere' },
+        { nativeAmount: '5', publicAddress: 'elsewhere' }
+      ],
+      pendingTxs: [makeFakeTx('-20')]
+    })
+    expect(maxSpendable).equals('25')
+  })
+
+  it('get max spendable searches with the options of the spend', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+
+    // Collect the distinct options the engine receives.
+    // This plugin does not ask for private keys, so it should get none:
+    const seen = new Set<string>()
+    fakePluginTestConfig.onMakeSpend = (spendInfo, { privateKeys }) => {
+      const { enableRbf, metadata, noUnconfirmed, skipChecks } = spendInfo
+      const { nativeAmount } = spendInfo.spendTargets[1]
+      seen.add(
+        JSON.stringify({
+          enableRbf,
+          metadata,
+          nativeAmount,
+          noUnconfirmed,
+          privateKeys,
+          skipChecks
+        })
+      )
+    }
+    try {
+      const maxSpendable = await wallet.getMaxSpendable({
+        tokenId: null,
+        // A missing amount on the second target counts as zero:
+        spendTargets: [
+          { publicAddress: 'somewhere' },
+          { publicAddress: 'elsewhere' }
+        ],
+        enableRbf: true,
+        metadata: { name: 'me' },
+        noUnconfirmed: true,
+        // The search needs the engine to check each amount:
+        skipChecks: true
+      })
+      expect(maxSpendable).equals('50')
+      expect([...seen]).deep.equals([
+        '{"enableRbf":true,"metadata":{"name":"me"},"nativeAmount":"0","noUnconfirmed":true}'
+      ])
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+    }
   })
 
   it('converts number formats', async function () {

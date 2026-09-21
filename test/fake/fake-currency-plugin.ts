@@ -1,4 +1,4 @@
-import { add, lt } from 'biggystring'
+import { abs, add, lt, sub } from 'biggystring'
 import { asNumber, asObject, asOptional, asString } from 'cleaners'
 
 import {
@@ -471,7 +471,12 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     if (fakePluginTestConfig.onMakeSpend != null) {
       fakePluginTestConfig.onMakeSpend(spendInfo, opts)
     }
-    const { memos = [], spendTargets, tokenId = null } = spendInfo
+    const {
+      memos = [],
+      pendingTxs = [],
+      spendTargets,
+      tokenId = null
+    } = spendInfo
     const { currencyCode } =
       tokenId == null ? this.currencyInfo : this.allTokens[tokenId]
 
@@ -483,8 +488,16 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
       }
     }
 
+    // Funds committed to pending transactions are already spent:
+    let available = this.getBalance({ tokenId })
+    for (const pendingTx of pendingTxs) {
+      if (pendingTx.tokenId === tokenId) {
+        available = sub(available, abs(pendingTx.nativeAmount))
+      }
+    }
+
     // Check the balances:
-    if (lt(this.getBalance({ tokenId }), total)) {
+    if (lt(available, total)) {
       return Promise.reject(new InsufficientFundsError({ tokenId }))
     }
 

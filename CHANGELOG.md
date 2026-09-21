@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: Closing a memory wallet stops its update timer.
+- fixed: The max-spend fallback prices the caller's whole spend, including pending transactions and fixed extra targets.
 - fixed: Memory wallets pass private keys to engines that need them for `makeSpend` and `broadcastTx`.
 
 ## 2.55.1 (2026-11-14)

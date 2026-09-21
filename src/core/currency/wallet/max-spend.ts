@@ -25,26 +25,27 @@ export const getMaxSpendableInner = async (
     tokenId: spendInfo.tokenId
   })
 
+  // Only provide wallet info if currency requires it:
   const unsafeMakeSpend = plugin.currencyInfo.unsafeMakeSpend ?? false
+  const privateKeys = unsafeMakeSpend ? walletInfo.keys : undefined
 
   if (typeof engine.getMaxSpendable === 'function') {
-    // Only provide wallet info if currency requires it:
-    const privateKeys = unsafeMakeSpend ? walletInfo.keys : undefined
-
     return await engine.getMaxSpendable(
       { ...spendInfo, ...upgradedCurrency },
       { privateKeys }
     )
   }
 
-  const { networkFeeOption, customNetworkFee } = spendInfo
   const balance = engine.getBalance(upgradedCurrency)
 
-  // Copy all the spend targets, setting the amounts to 0
-  // but keeping all other information so we can get accurate fees:
-  const spendTargets = spendInfo.spendTargets.map(spendTarget => {
-    return { ...spendTarget, nativeAmount: '0' }
-  })
+  // Search the first target's amount. Any other targets keep their amounts,
+  // where a missing amount means zero. Everything else in the spend info
+  // (memos, otherParams, pendingTxs, RBF, and so on) reaches the engine,
+  // so the probes price the same transaction the caller will build:
+  const spendTargets = spendInfo.spendTargets.map((spendTarget, index) => ({
+    ...spendTarget,
+    nativeAmount: index === 0 ? '0' : spendTarget.nativeAmount ?? '0'
+  }))
 
   // The range of possible values includes `min`, but not `max`.
   function getMax(min: string, max: string): Promise<string> {
@@ -57,20 +58,14 @@ export const getMaxSpendableInner = async (
     // Try the average:
     spendTargets[0].nativeAmount = mid
 
-    // Only provide wallet info if currency requires it:
-    const privateKeys = unsafeMakeSpend ? walletInfo.keys : undefined
-
     return engine
       .makeSpend(
         {
+          ...spendInfo,
           ...upgradedCurrency,
           spendTargets,
-          networkFeeOption,
-          customNetworkFee,
-          // Include memos & otherParams to accurately price other factors that
-          // may impact the fee (e.g. OP_RETURN).
-          memos: spendInfo.memos,
-          otherParams: spendInfo.otherParams
+          // The search relies on the engine rejecting unaffordable amounts:
+          skipChecks: undefined
         },
         { privateKeys }
       )
