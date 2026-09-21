@@ -700,7 +700,16 @@ export interface EdgeTransaction {
   /** App-provided action data for all assets in a transaction */
   savedAction?: EdgeTxAction
 
-  /** This has the same format as the `customNetworkFee` */
+  /**
+   * The fee parameters the engine actually used, in the same format as
+   * `customNetworkFee`. To build another transaction with the same fee, pass
+   * it back as `customNetworkFee`. This works for a transaction that
+   * the wallet just built. One from `getTransactions` may lack the fields
+   * that a custom fee needs.
+   *
+   * Some engines do not report this. Passing back a missing value leaves
+   * `networkFeeOption` in charge, so the fee can change.
+   */
   feeRateUsed?: JsonObject
 
   // Spend-specific metadata:
@@ -779,7 +788,18 @@ export interface EdgeSpendInfo {
   // Options:
   noUnconfirmed?: boolean
   networkFeeOption?: 'high' | 'standard' | 'low' | 'custom'
-  customNetworkFee?: JsonObject // Some kind of currency-specific JSON
+  /**
+   * Currency-specific fee parameters, in the shape of the currency's
+   * `customFeeTemplate`. A custom fee with at least one value set overrides
+   * `networkFeeOption`. Pass the `feeRateUsed` of a transaction the wallet
+   * just built here to build another one with the same fee. If the engine
+   * did not report one, `networkFeeOption` stays in charge,
+   * so the fee can change.
+   *
+   * If every value is blank, the engine gets no custom fee at all,
+   * even when `networkFeeOption` is 'custom'. Engines have to handle that.
+   */
+  customNetworkFee?: JsonObject
   /** Enables RBF on chains where RBF is optional */
   enableRbf?: boolean
   pendingTxs?: EdgeTransaction[]

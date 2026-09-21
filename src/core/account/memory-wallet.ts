@@ -14,6 +14,7 @@ import {
   EdgeWalletInfo
 } from '../../types/types'
 import { makePeriodicTask, PeriodicTask } from '../../util/periodic-task'
+import { applyCustomFee } from '../currency/wallet/custom-fee'
 import { getMaxSpendableInner } from '../currency/wallet/max-spend'
 import { makeLog } from '../log/log'
 import { getCurrencyTools } from '../plugins/plugins-selectors'
@@ -205,7 +206,7 @@ export const makeMemoryWalletInner = async (
       )
     },
     async makeSpend(spendInfo: EdgeSpendInfo) {
-      return await engine.makeSpend(spendInfo, {
+      return await engine.makeSpend(applyCustomFee(spendInfo), {
         privateKeys: unsafeMakeSpend ? privateKeys : undefined
       })
     },

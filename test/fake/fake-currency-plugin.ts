@@ -233,6 +233,16 @@ const asState = asObject({
 })
 
 /**
+ * Like real engines, only honor the custom fee when asked to.
+ */
+function getFeeRateUsed(spendInfo: EdgeSpendInfo): JsonObject {
+  const { customNetworkFee, networkFeeOption } = spendInfo
+  return networkFeeOption === 'custom' && customNetworkFee != null
+    ? customNetworkFee
+    : { fakePrice: 0 }
+}
+
+/**
  * Currency plugin transaction engine.
  */
 class FakeCurrencyEngine implements EdgeCurrencyEngine {
@@ -506,7 +516,7 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
       blockHeight: 0,
       currencyCode,
       date: GENESIS_BLOCK,
-      feeRateUsed: { fakePrice: 0 },
+      feeRateUsed: getFeeRateUsed(spendInfo),
       isSend: false,
       memos,
       nativeAmount: total,
@@ -534,6 +544,10 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
       fakePluginTestConfig.onBroadcast(transaction, opts)
     }
     return Promise.resolve(transaction)
+  }
+
+  sweepPrivateKeys(spendInfo: EdgeSpendInfo): Promise<EdgeTransaction> {
+    return this.makeSpend(spendInfo)
   }
 
   saveTx(transaction: EdgeTransaction): Promise<void> {

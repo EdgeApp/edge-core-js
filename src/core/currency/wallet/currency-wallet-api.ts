@@ -81,6 +81,7 @@ import {
 } from './currency-wallet-files'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
 import { MergedTransaction } from './currency-wallet-reducer'
+import { applyCustomFee } from './custom-fee'
 import { uniqueStrings } from './enabled-tokens'
 import { getMaxSpendableInner } from './max-spend'
 import { mergeMetadata } from './metadata'
@@ -791,7 +792,7 @@ export function makeCurrencyWalletApi(
     },
     async makeSpend(spendInfo: EdgeSpendInfo): Promise<EdgeTransaction> {
       const engine = await getEngine()
-      spendInfo = upgradeMemos(spendInfo, plugin.currencyInfo)
+      spendInfo = applyCustomFee(upgradeMemos(spendInfo, plugin.currencyInfo))
       const {
         assetAction,
         customNetworkFee,
@@ -995,7 +996,7 @@ export function makeCurrencyWalletApi(
       if (engine.sweepPrivateKeys == null) {
         throw new Error('Sweeping this currency is not supported.')
       }
-      return await engine.sweepPrivateKeys(spendInfo)
+      return await engine.sweepPrivateKeys(applyCustomFee(spendInfo))
     },
 
     // Accelerating:

@@ -4,6 +4,7 @@ import { expect } from 'chai'
 import { justFiles } from 'disklet'
 import { describe, it } from 'mocha'
 
+import { applyCustomFee } from '../../../../src/core/currency/wallet/custom-fee'
 import {
   EdgeAccount,
   EdgeAssetAction,
@@ -12,6 +13,7 @@ import {
   EdgeCurrencyEngineCallbacks,
   EdgeCurrencyWallet,
   EdgeMetadata,
+  EdgeSpendInfo,
   EdgeToken,
   EdgeTransaction,
   EdgeTxAction,
@@ -564,6 +566,137 @@ describe('currency wallets', function () {
       }
     ])
     expect(tx.deviceDescription).equals('iphone12')
+  })
+
+  it('custom fee overrides the preset', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 100 })
+    const spendTargets = [{ nativeAmount: '50', publicAddress: 'somewhere' }]
+
+    // A custom fee with a value set wins over the preset:
+    const customTx = await wallet.makeSpend({
+      tokenId: null,
+      spendTargets,
+      networkFeeOption: 'low',
+      customNetworkFee: { fakePrice: '5' }
+    })
+    expect(customTx.networkFeeOption).equals('custom')
+    expect(customTx.requestedCustomFee).deep.equals({ fakePrice: '5' })
+    expect(customTx.feeRateUsed).deep.equals({ fakePrice: '5' })
+
+    // An empty custom fee template leaves the preset in charge:
+    const presetTx = await wallet.makeSpend({
+      tokenId: null,
+      spendTargets,
+      networkFeeOption: 'low',
+      customNetworkFee: { fakePrice: '' }
+    })
+    expect(presetTx.networkFeeOption).equals('low')
+    expect(presetTx.requestedCustomFee).equals(undefined)
+    expect(presetTx.feeRateUsed).deep.equals({ fakePrice: 0 })
+  })
+
+  it('custom fee overrides the preset in every spend method', async function () {
+    const { account, wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 100 })
+    const memoryWallet = await account.makeMemoryWallet('wallet:fakecoin', {
+      keys: { fakeKey: 'FakePrivateKey' }
+    })
+
+    // Collect the distinct fee choices the engine receives:
+    const seen = new Set<string>()
+    fakePluginTestConfig.onMakeSpend = spendInfo => {
+      const { customNetworkFee, networkFeeOption } = spendInfo
+      seen.add(JSON.stringify({ customNetworkFee, networkFeeOption }))
+    }
+    const getFees = async (
+      method: (spendInfo: EdgeSpendInfo) => Promise<unknown>,
+      fakePrice: string
+    ): Promise<string[]> => {
+      seen.clear()
+      await method({
+        tokenId: null,
+        spendTargets: [{ nativeAmount: '0', publicAddress: 'somewhere' }],
+        networkFeeOption: 'low',
+        customNetworkFee: { fakePrice }
+      })
+      return [...seen]
+    }
+
+    try {
+      const methods: Array<(spendInfo: EdgeSpendInfo) => Promise<unknown>> = [
+        async spendInfo => await memoryWallet.makeSpend(spendInfo),
+        async spendInfo => await wallet.getMaxSpendable(spendInfo),
+        async spendInfo => await wallet.sweepPrivateKeys(spendInfo)
+      ]
+      for (const method of methods) {
+        expect(await getFees(method, '5')).deep.equals([
+          '{"customNetworkFee":{"fakePrice":"5"},"networkFeeOption":"custom"}'
+        ])
+        expect(await getFees(method, '')).deep.equals([
+          '{"networkFeeOption":"low"}'
+        ])
+      }
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+      await memoryWallet.close()
+    }
+  })
+
+  it('tells a custom fee from an empty template', function () {
+    const base: EdgeSpendInfo = { tokenId: null, spendTargets: [] }
+
+    // Fees with a value set, including the shapes that callers pair
+    // with a preset or send without an option:
+    const customFees: EdgeSpendInfo[] = [
+      { ...base, customNetworkFee: { fakePrice: 0 } },
+      { ...base, customNetworkFee: { fakePrice: false } },
+      {
+        ...base,
+        networkFeeOption: 'high',
+        customNetworkFee: { gasLimit: '80000' }
+      },
+      {
+        ...base,
+        customNetworkFee: { currencyCode: 'FAKE', nativeAmount: '9' }
+      },
+      {
+        ...base,
+        networkFeeOption: 'high',
+        customNetworkFee: {
+          gasLimit: undefined,
+          gasPrice: undefined,
+          maxFeePerGas: '30'
+        }
+      }
+    ]
+    for (const spendInfo of customFees) {
+      const out = applyCustomFee(spendInfo)
+      expect(out.networkFeeOption).equals('custom')
+      expect(out.customNetworkFee).equals(spendInfo.customNetworkFee)
+      expect(applyCustomFee(out)).deep.equals(out)
+    }
+
+    // Fees with nothing set, which keep the caller's option, 'custom' too:
+    const emptyFees = [
+      undefined,
+      {},
+      { fakePrice: null },
+      { fakePrice: undefined },
+      { fakePrice: '' }
+    ]
+    for (const customNetworkFee of emptyFees) {
+      for (const networkFeeOption of ['high', 'custom'] as const) {
+        const out = applyCustomFee({
+          ...base,
+          networkFeeOption,
+          customNetworkFee
+        })
+        expect(out.networkFeeOption).equals(networkFeeOption)
+        expect(out.customNetworkFee).equals(undefined)
+        expect(applyCustomFee(out)).deep.equals(out)
+      }
+    }
   })
 
   it('can save metadata at spend time', async function () {

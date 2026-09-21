@@ -8,6 +8,7 @@ import {
   EdgeTokenMap,
   EdgeWalletInfo
 } from '../../../types/types'
+import { applyCustomFee } from './custom-fee'
 import { upgradeMemos } from './upgrade-memos'
 
 export const getMaxSpendableInner = async (
@@ -17,7 +18,7 @@ export const getMaxSpendableInner = async (
   allTokens: EdgeTokenMap,
   walletInfo: EdgeWalletInfo
 ): Promise<string> => {
-  spendInfo = upgradeMemos(spendInfo, plugin.currencyInfo)
+  spendInfo = applyCustomFee(upgradeMemos(spendInfo, plugin.currencyInfo))
   // Figure out which asset this is:
   const upgradedCurrency = upgradeCurrencyCode({
     allTokens,

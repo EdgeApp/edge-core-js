@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- changed: A `customNetworkFee` with a value set overrides `networkFeeOption` in spends, max spends and sweeps, on memory wallets too.
 - fixed: Closing a memory wallet stops its update timer.
 - fixed: The max-spend fallback prices the caller's whole spend, including pending transactions and fixed extra targets.
 - fixed: Memory wallets pass private keys to engines that need them for `makeSpend` and `broadcastTx`.
