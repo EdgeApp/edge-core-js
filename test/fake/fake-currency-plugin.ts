@@ -97,6 +97,18 @@ export interface FakePluginTestConfig {
   onEngineKill?: (walletId: string) => void
 
   /**
+   * If set, `startEngine` will wait for this promise to resolve,
+   * so tests can close a wallet while its engine is still starting.
+   */
+  startEngineGate?: Promise<void>
+
+  /**
+   * If set, engines have a `syncNetwork` method that calls this.
+   * It returns the delay before the next call, in ms.
+   */
+  onSyncNetwork?: () => number
+
+  /**
    * If set, receives the callbacks handed to each engine, so tests can
    * fire one after its session is gone.
    */
@@ -127,6 +139,8 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   onEngineCreate: undefined,
   failEngineFor: undefined,
   onEngineKill: undefined,
+  startEngineGate: undefined,
+  onSyncNetwork: undefined,
   onEngineCallbacks: undefined,
   stakingStatusHook: undefined,
   onBroadcast: undefined
@@ -230,6 +244,13 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
   get addCustomToken(): ((token: unknown) => Promise<void>) | undefined {
     if (fakePluginTestConfig.legacyTokenPlugin !== true) return
     return async () => {}
+  }
+
+  // Present only when a test watches the sync routine:
+  get syncNetwork(): (() => Promise<number>) | undefined {
+    const { onSyncNetwork } = fakePluginTestConfig
+    if (onSyncNetwork == null) return
+    return async () => onSyncNetwork()
   }
 
   constructor(
@@ -338,6 +359,9 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
 
   // Engine state
   async startEngine(): Promise<void> {
+    if (fakePluginTestConfig.startEngineGate != null) {
+      await fakePluginTestConfig.startEngineGate
+    }
     this.running = true
   }
 

@@ -9,6 +9,7 @@ import {
   EdgeAssetAction,
   EdgeContext,
   EdgeCurrencyConfig,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyWallet,
   EdgeMetadata,
   EdgeToken,
@@ -17,7 +18,12 @@ import {
   EdgeTxSwap,
   makeFakeEdgeWorld
 } from '../../../../src/index'
+import { snooze } from '../../../../src/util/snooze'
 import { expectRejection } from '../../../expect-rejection'
+import {
+  createEngineGate,
+  fakePluginTestConfig
+} from '../../../fake/fake-currency-plugin'
 import { moreTxs, walletTxs } from '../../../fake/fake-transactions'
 import { fakeUser } from '../../../fake/fake-user'
 
@@ -936,6 +942,113 @@ describe('currency wallets', function () {
       category: undefined,
       notes: undefined
     })
+  })
+
+  it('memory wallets report changes to watchers', async function () {
+    const { account } = await makeFakeCurrencyWallet(true)
+    let callbacks: EdgeCurrencyEngineCallbacks | undefined
+    fakePluginTestConfig.onEngineCallbacks = (walletId, engineCallbacks) => {
+      callbacks = engineCallbacks
+    }
+    try {
+      const wallet = await account.makeMemoryWallet('wallet:fakecoin', {
+        keys: { fakeKey: 'FakePrivateKey' }
+      })
+      const syncRatio = new Promise<number>(resolve => {
+        wallet.watch('syncRatio', resolve)
+      })
+      callbacks?.onSyncStatusChanged({ totalRatio: 1 })
+      expect(await syncRatio).equals(1)
+      await wallet.close()
+    } finally {
+      fakePluginTestConfig.onEngineCallbacks = undefined
+    }
+  })
+
+  it('memory wallets leave no timer behind when they close', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    // Our Node typings are older than this method:
+    const nodeProcess = process as unknown as {
+      getActiveResourcesInfo: () => string[]
+    }
+    const countTimers = (): number =>
+      nodeProcess.getActiveResourcesInfo().filter(name => name === 'Timeout')
+        .length
+
+    // The login has its own timers, which come and go,
+    // so use enough wallets to stand out:
+    const start = countTimers()
+    for (let i = 0; i < 10; ++i) {
+      const wallet = await account.makeMemoryWallet('wallet:fakecoin', {
+        keys: { fakeKey: 'FakePrivateKey' }
+      })
+      await wallet.close()
+    }
+    expect(countTimers()).below(start + 5)
+  })
+
+  it('memory wallets stay stopped if they close while starting', async function () {
+    // Pause the account's own wallets, since the hooks below see every engine:
+    const { account } = await makeFakeCurrencyWallet(true)
+    const { gate, release } = createEngineGate()
+    let kills = 0
+    let syncs = 0
+    fakePluginTestConfig.startEngineGate = gate
+    fakePluginTestConfig.onEngineKill = () => ++kills
+    fakePluginTestConfig.onSyncNetwork = () => {
+      ++syncs
+      return 1
+    }
+    try {
+      const wallet = await account.makeMemoryWallet('wallet:fakecoin', {
+        keys: { fakeKey: 'FakePrivateKey' }
+      })
+      const startPromise = wallet.startEngine()
+      const closePromise = wallet.close()
+
+      // An engine is only killed once it has finished starting:
+      await snooze(20)
+      expect(kills).equals(0)
+      release()
+      await startPromise
+      await closePromise
+      expect(kills).equals(1)
+
+      // The sync routine does not come back:
+      const oldSyncs = syncs
+      expect(oldSyncs).at.least(1)
+      await snooze(20)
+      expect(syncs).equals(oldSyncs)
+    } finally {
+      release()
+      fakePluginTestConfig.startEngineGate = undefined
+      fakePluginTestConfig.onEngineKill = undefined
+      fakePluginTestConfig.onSyncNetwork = undefined
+    }
+  })
+
+  it('memory wallets close after a failed start', async function () {
+    const { account } = await makeFakeCurrencyWallet(true)
+    const { gate, fail } = createEngineGate()
+    let kills = 0
+    fakePluginTestConfig.startEngineGate = gate
+    fakePluginTestConfig.onEngineKill = () => ++kills
+    try {
+      const wallet = await account.makeMemoryWallet('wallet:fakecoin', {
+        keys: { fakeKey: 'FakePrivateKey' }
+      })
+      const startPromise = wallet.startEngine()
+      const closePromise = wallet.close()
+      fail(new Error('No network'))
+
+      // Only the caller of `startEngine` gets the error:
+      await expectRejection(startPromise, 'Error: No network')
+      await closePromise
+      expect(kills).equals(1)
+    } finally {
+      fakePluginTestConfig.startEngineGate = undefined
+      fakePluginTestConfig.onEngineKill = undefined
+    }
   })
 
   it('can be paused and un-paused', async function () {
