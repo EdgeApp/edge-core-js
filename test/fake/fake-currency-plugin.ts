@@ -9,6 +9,7 @@ import {
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   EdgeDataDump,
+  EdgeEnginePrivateKeyOptions,
   EdgeFreshAddress,
   EdgeGetReceiveAddressOptions,
   EdgeGetTransactionsOptions,
@@ -124,9 +125,22 @@ export interface FakePluginTestConfig {
   stakingStatusHook?: () => Promise<EdgeStakingStatus>
 
   /**
-   * If set, receives each transaction an engine broadcasts.
+   * If set, receives each transaction an engine broadcasts,
+   * along with the options the core passed.
    */
-  onBroadcast?: (transaction: EdgeTransaction) => void
+  onBroadcast?: (
+    transaction: EdgeTransaction,
+    opts: EdgeEnginePrivateKeyOptions
+  ) => void
+
+  /**
+   * If set, receives the spend info and options of each `makeSpend` call
+   * an engine gets.
+   */
+  onMakeSpend?: (
+    spendInfo: EdgeSpendInfo,
+    opts: EdgeEnginePrivateKeyOptions
+  ) => void
 }
 
 export const fakePluginTestConfig: FakePluginTestConfig = {
@@ -143,7 +157,8 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   onSyncNetwork: undefined,
   onEngineCallbacks: undefined,
   stakingStatusHook: undefined,
-  onBroadcast: undefined
+  onBroadcast: undefined,
+  onMakeSpend: undefined
 }
 
 /**
@@ -449,7 +464,13 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
   }
 
   // Spending:
-  makeSpend(spendInfo: EdgeSpendInfo): Promise<EdgeTransaction> {
+  makeSpend(
+    spendInfo: EdgeSpendInfo,
+    opts: EdgeEnginePrivateKeyOptions = {}
+  ): Promise<EdgeTransaction> {
+    if (fakePluginTestConfig.onMakeSpend != null) {
+      fakePluginTestConfig.onMakeSpend(spendInfo, opts)
+    }
     const { memos = [], spendTargets, tokenId = null } = spendInfo
     const { currencyCode } =
       tokenId == null ? this.currencyInfo : this.allTokens[tokenId]
@@ -492,9 +513,12 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     return Promise.resolve(transaction)
   }
 
-  broadcastTx(transaction: EdgeTransaction): Promise<EdgeTransaction> {
+  broadcastTx(
+    transaction: EdgeTransaction,
+    opts: EdgeEnginePrivateKeyOptions = {}
+  ): Promise<EdgeTransaction> {
     if (fakePluginTestConfig.onBroadcast != null) {
-      fakePluginTestConfig.onBroadcast(transaction)
+      fakePluginTestConfig.onBroadcast(transaction, opts)
     }
     return Promise.resolve(transaction)
   }

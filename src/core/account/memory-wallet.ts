@@ -205,19 +205,17 @@ export const makeMemoryWalletInner = async (
       )
     },
     async makeSpend(spendInfo: EdgeSpendInfo) {
-      return await engine.makeSpend(
-        spendInfo,
-        unsafeMakeSpend ? privateKeys : undefined
-      )
+      return await engine.makeSpend(spendInfo, {
+        privateKeys: unsafeMakeSpend ? privateKeys : undefined
+      })
     },
     async signTx(tx: EdgeTransaction) {
       return await engine.signTx(tx, privateKeys)
     },
     async broadcastTx(tx: EdgeTransaction) {
-      return await engine.broadcastTx(
-        tx,
-        unsafeBroadcastTx ? privateKeys : undefined
-      )
+      return await engine.broadcastTx(tx, {
+        privateKeys: unsafeBroadcastTx ? privateKeys : undefined
+      })
     },
     async saveTx() {},
 

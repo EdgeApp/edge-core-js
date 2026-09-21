@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: Closing a memory wallet stops its update timer.
+- fixed: Memory wallets pass private keys to engines that need them for `makeSpend` and `broadcastTx`.
 
 ## 2.55.1 (2026-11-14)
 

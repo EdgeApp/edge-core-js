@@ -35,5 +35,15 @@ export const allPlugins = {
     pluginId: 'ecashbitcoin',
     walletType: 'wallet:ecashbitcoin'
   }),
+  keycoin: makeFakeCurrencyPlugin({
+    assetDisplayName: 'Key Coin',
+    chainDisplayName: 'Key Chain',
+    currencyCode: 'KEY',
+    displayName: 'Key Coin',
+    pluginId: 'keycoin',
+    unsafeBroadcastTx: true,
+    unsafeMakeSpend: true,
+    walletType: 'wallet:keycoin'
+  }),
   fakeswap: fakeSwapPlugin
 }

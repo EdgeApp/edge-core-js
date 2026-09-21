@@ -1051,6 +1051,50 @@ describe('currency wallets', function () {
     }
   })
 
+  it('memory wallets pass private keys to engines that need them', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true, keycoin: true }
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const keys = { fakeKey: 'FakePrivateKey' }
+
+    const log = makeAssertLog()
+    fakePluginTestConfig.onMakeSpend = (spendInfo, opts) =>
+      log('makeSpend', JSON.stringify(opts.privateKeys))
+    fakePluginTestConfig.onBroadcast = (tx, opts) =>
+      log('broadcastTx', JSON.stringify(opts.privateKeys))
+    const sendFrom = async (walletType: string): Promise<void> => {
+      const wallet = await account.makeMemoryWallet(walletType, { keys })
+      try {
+        const tx = await wallet.makeSpend({
+          tokenId: null,
+          spendTargets: [{ nativeAmount: '0', publicAddress: 'somewhere' }]
+        })
+        await wallet.broadcastTx(await wallet.signTx(tx))
+      } finally {
+        await wallet.close()
+      }
+    }
+
+    try {
+      // This plugin asks for the keys in both methods:
+      await sendFrom('wallet:keycoin')
+      log.assert(
+        'makeSpend {"fakeKey":"FakePrivateKey"}',
+        'broadcastTx {"fakeKey":"FakePrivateKey"}'
+      )
+
+      // This plugin asks for them in neither:
+      await sendFrom('wallet:fakecoin')
+      log.assert('makeSpend undefined', 'broadcastTx undefined')
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+      fakePluginTestConfig.onBroadcast = undefined
+    }
+  })
+
   it('can be paused and un-paused', async function () {
     const { wallet, context } = await makeFakeCurrencyWallet(true)
     const isEngineRunning = async (): Promise<boolean> => {
