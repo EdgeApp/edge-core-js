@@ -34,7 +34,8 @@ import {
   asWalletSettingsFile,
   LegacyTransactionFile,
   TransactionAsset,
-  TransactionFile
+  TransactionFile,
+  TransactionMaxSpend
 } from './currency-wallet-cleaners'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
 import { TxFileNames } from './currency-wallet-reducer'
@@ -615,6 +616,13 @@ export async function setupNewTxMetadata(
     tx.date
   )
 
+  // Save the max-spend summary, minus the one-time follow-up:
+  let maxSpend: TransactionMaxSpend | undefined
+  if (tx.maxSpend != null) {
+    const { isFullAmount, additionalNativeAmount, additionalCost } = tx.maxSpend
+    maxSpend = { isFullAmount, additionalNativeAmount, additionalCost }
+  }
+
   // Basic file template:
   const txFile: TransactionFile = {
     txid: tx.txid,
@@ -628,6 +636,7 @@ export async function setupNewTxMetadata(
   }
   txFile.tokens.set(tx.tokenId, {
     assetAction: tx.assetAction,
+    maxSpend,
     metadata: tx.metadata ?? {},
     nativeAmount: tx.nativeAmount
   })

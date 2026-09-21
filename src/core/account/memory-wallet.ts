@@ -6,6 +6,7 @@ import {
   EdgeCreateCurrencyWalletOptions,
   EdgeCurrencyConfig,
   EdgeCurrencyEngineCallbacks,
+  EdgeMaxSpendInfo,
   EdgeMemoryWallet,
   EdgeSpendInfo,
   EdgeSyncStatus,
@@ -15,7 +16,10 @@ import {
 } from '../../types/types'
 import { makePeriodicTask, PeriodicTask } from '../../util/periodic-task'
 import { applyCustomFee } from '../currency/wallet/custom-fee'
-import { getMaxSpendableInner } from '../currency/wallet/max-spend'
+import {
+  getMaxSpendableInner,
+  makeMaxSpendInner
+} from '../currency/wallet/max-spend'
 import { makeLog } from '../log/log'
 import { getCurrencyTools } from '../plugins/plugins-selectors'
 import { ApiInput } from '../root-pixie'
@@ -208,6 +212,14 @@ export const makeMemoryWalletInner = async (
     async makeSpend(spendInfo: EdgeSpendInfo) {
       return await engine.makeSpend(applyCustomFee(spendInfo), {
         privateKeys: unsafeMakeSpend ? privateKeys : undefined
+      })
+    },
+    async makeMaxSpend(spendInfo: EdgeMaxSpendInfo) {
+      return await makeMaxSpendInner(spendInfo, {
+        allTokens: config.allTokens,
+        engine,
+        plugin,
+        walletInfo
       })
     },
     async signTx(tx: EdgeTransaction) {

@@ -123,6 +123,7 @@ async function sweepEcxWallet(wallet: EdgeCurrencyWallet): Promise<void> {
     networkFeeOption: 'high',
     spendTargets: [{ publicAddress, nativeAmount: '0' }]
   }
+  // An empty wallet makes `makeMaxSpend` throw, but this needs the zero:
   const maxAmount = await wallet.getMaxSpendable(spendInfo)
   if (maxAmount === '0') {
     await ecxProtectionFile.save(wallet.disklet, ECX_PROTECTION_FILE, {
