@@ -473,19 +473,48 @@ function buildPageQuery(query: EdgeAccountTxQuery): BuiltPage {
   return { sql, params, direction, limit }
 }
 
-/** Builds the transactions a page returns, in the order it returned them. */
-function toTransactions(rows: PageRow[]): EdgeTx[] {
+/** Where each connection reports the stored documents it cannot read. */
+const badRowLogs = new WeakMap<EdgeSqlDriver, (message: string) => void>()
+
+/** Sends a connection's unreadable transactions to a log, each one once. */
+export function logUnreadableTxs(
+  driver: EdgeSqlDriver,
+  log: (message: string) => void
+): void {
+  const seen = new Set<string>()
+  badRowLogs.set(driver, message => {
+    if (seen.has(message)) return
+    seen.add(message)
+    log(message)
+  })
+}
+
+/**
+ * Builds the transactions a page returns, in the order it returned them.
+ *
+ * A document that does not parse costs its own transaction and not the page,
+ * since a wallet has to list everything else it holds.
+ */
+function toTransactions(driver: EdgeSqlDriver, rows: PageRow[]): EdgeTx[] {
   const out: EdgeTx[] = []
   for (const row of rows) {
     // An orphan: the user's words about a transaction this device lacks.
     if (row.chain_doc == null) continue
 
-    const tx = asEdgeTx(JSON.parse(row.chain_doc))
-    // What the user wrote, which is stored apart and belongs on the way
-    // out -- a reader wants one transaction, not two halves of one.
-    if (row.meta_doc != null) mergeTxMeta(tx, row.meta_doc)
-    addFiatAmounts(tx, row)
-    out.push(tx)
+    try {
+      const tx = asEdgeTx(JSON.parse(row.chain_doc))
+      // What the user wrote, which is stored apart and belongs on the way
+      // out -- a reader wants one transaction, not two halves of one.
+      if (row.meta_doc != null) mergeTxMeta(tx, row.meta_doc)
+      addFiatAmounts(tx, row)
+      out.push(tx)
+    } catch (error: unknown) {
+      badRowLogs.get(driver)?.(
+        `Cannot read transaction ${row.txid} in wallet ${
+          row.wallet_id
+        }: ${String(error)}`
+      )
+    }
   }
   return out
 }
@@ -546,7 +575,7 @@ export async function queryTxPage(
     await assertIndexed(driver, built.sql, built.params)
     const rows = await driver.query<PageRow>(built.sql, built.params)
 
-    out.transactions = toTransactions(rows)
+    out.transactions = toTransactions(driver, rows)
 
     // Counted in rows rather than returned transactions, because an orphan
     // holds a place in the page without being one.

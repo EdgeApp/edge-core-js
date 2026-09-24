@@ -6,6 +6,7 @@ import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { prepareDatabase } from '../../../src/core/db/db-open'
 import { saveTxMetas } from '../../../src/core/db/meta-writer'
 import {
+  logUnreadableTxs,
   queryTxPage,
   readTx,
   streamTxPages
@@ -801,6 +802,27 @@ describe('query metadata', function () {
         'bc1qexample'
       )
       expect(tx.txSecret).equals('monero-key')
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('lists the rest when one stored document is unreadable', async function () {
+    const driver = await makeDb(makeSeries(3))
+    try {
+      const messages: string[] = []
+      logUnreadableTxs(driver, message => messages.push(message))
+      await driver.exec([
+        {
+          sql: `UPDATE tx_chain SET doc = jsonb_set(doc, '$.memos', 7)
+                 WHERE txid = 'tx001'`
+        }
+      ])
+
+      expect(await txids(driver, {})).deep.equals(['tx002', 'tx000'])
+      expect(await txids(driver, {})).deep.equals(['tx002', 'tx000'])
+      expect(messages.length).equals(1)
+      expect(messages[0]).includes('tx001')
     } finally {
       await driver.close()
     }
