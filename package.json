@@ -74,6 +74,7 @@
     "fix": "npm run lint -- --fix",
     "install": "node scripts/install-addon.js",
     "lint": "eslint .",
+    "nettest": "nyc --check-coverage=false mocha --config .nettest.mocharc.js",
     "precommit": "lint-staged && npm-run-all types test prepare",
     "prepare.dev": "EDGE_MODE=development npm-run-all clean -p build.*",
     "prepare": "husky install && npm-run-all clean -p build.*",

@@ -4,7 +4,7 @@ import { describe, it } from 'mocha'
 import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { prepareDatabase } from '../../../src/core/db/db-open'
 import { asEdgeTx } from '../../../src/core/db/tx-cleaners'
-import { replaceTxs, saveTxs } from '../../../src/core/db/tx-writer'
+import { saveTxs } from '../../../src/core/db/tx-writer'
 import { makeMemorySqlDriver } from '../../../src/io/node/node-sql-driver'
 import { EdgeTx } from '../../../src/types/types'
 
@@ -136,6 +136,81 @@ describe('transaction writer', function () {
     }
   })
 
+  it('keeps every field a later report leaves out', async function () {
+    const driver = await makeDb()
+    try {
+      const first: Partial<EdgeTx> = {
+        signedTx: '0xsigned',
+        txSecret: 'secret',
+        savedAction: {
+          actionType: 'fiat',
+          orderId: 'order',
+          isEstimate: false,
+          fiatPlugin: { providerId: 'p', providerDisplayName: 'P' },
+          fiatAsset: { fiatCurrencyCode: 'iso:USD', fiatAmount: '1' },
+          cryptoAsset: { pluginId: 'ethereum', tokenId: null },
+          payinAddress: 'address'
+        },
+        feeRateUsed: { satPerVByte: 1 },
+        deviceDescription: 'phone',
+        makeTxParams: { networkFeeOption: 'high' }
+      }
+      await saveTxs(driver, [makeTx(first)])
+      await saveTxs(driver, [makeTx({ blockHeight: 5 })])
+
+      const tx = await readTx(driver)
+      expect(tx.blockHeight).equals(5)
+      expect(tx.signedTx).equals('0xsigned')
+      expect(tx.txSecret).equals('secret')
+      expect(tx.savedAction?.actionType).equals('fiat')
+      expect(tx.feeRateUsed).deep.equals({ satPerVByte: 1 })
+      expect(tx.deviceDescription).equals('phone')
+      expect(tx.makeTxParams?.networkFeeOption).equals('high')
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('keeps what an asset report leaves out', async function () {
+    const driver = await makeDb()
+    try {
+      const assetAction = { assetActionType: 'swap' as const }
+      const metadata = { name: 'Alice', notes: 'Lunch' }
+      await saveTxs(driver, [
+        makeTx({ tokenData: new Map([['abc', { assetAction, metadata }]]) })
+      ])
+      await saveTxs(driver, [
+        makeTx({ tokenData: new Map([['abc', { metadata: { name: 'Bob' } }]]) })
+      ])
+
+      const { tokenData } = await readTx(driver)
+      expect(tokenData.get('abc')?.assetAction).deep.equals(assetAction)
+      // The metadata is one field, so the latest report replaces it:
+      expect(tokenData.get('abc')?.metadata?.name).equals('Bob')
+      expect(tokenData.get('abc')?.metadata?.notes).equals(undefined)
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('takes back a verdict the latest report no longer gives', async function () {
+    const driver = await makeDb()
+    try {
+      await saveTxs(driver, [
+        makeTx({ chainStatus: 'confirmed', feeRateUsed: { satPerVByte: 1 } })
+      ])
+      expect((await readTx(driver)).chainStatus).equals('confirmed')
+
+      // Only the verdict goes. Other fields a report omits are kept:
+      await saveTxs(driver, [makeTx()])
+      const tx = await readTx(driver)
+      expect(tx.chainStatus).equals(undefined)
+      expect(tx.feeRateUsed).deep.equals({ satPerVByte: 1 })
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('replaces arrays rather than merging them', async function () {
     const driver = await makeDb()
     try {
@@ -168,18 +243,7 @@ describe('transaction writer', function () {
         makeTx({ nativeAmounts: new Map([[null, '-100']]) })
       ])
 
-      // The merge kept it, which is why `replaceTxs` exists:
       expect([...(await readTx(driver)).nativeAmounts].length).equals(2)
-
-      await replaceTxs(driver, [
-        makeTx({ nativeAmounts: new Map([[null, '-100']]) })
-      ])
-      expect([...(await readTx(driver)).nativeAmounts]).deep.equals([
-        [null, '-100']
-      ])
-      expect(
-        await driver.query('SELECT count(*) AS n FROM tx_asset_idx')
-      ).deep.equals([{ n: 1 }])
     } finally {
       await driver.close()
     }

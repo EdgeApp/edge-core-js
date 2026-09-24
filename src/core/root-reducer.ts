@@ -25,7 +25,7 @@ export interface RootState {
   readonly paused: boolean
   readonly ready: boolean
   readonly skipBlockHeight: boolean
-  readonly transactionDatabase: boolean
+  readonly temporaryDatabase: boolean
   readonly syncServers: string[]
 
   // Children reducers:
@@ -154,8 +154,8 @@ export const reducer = buildReducer<RootState, RootAction, RootState>({
     return action.type === 'INIT' ? action.payload.skipBlockHeight : state
   },
 
-  transactionDatabase(state = false, action): boolean {
-    return action.type === 'INIT' ? action.payload.transactionDatabase : state
+  temporaryDatabase(state = false, action): boolean {
+    return action.type === 'INIT' ? action.payload.temporaryDatabase : state
   },
 
   syncServers(state = [], action): string[] {

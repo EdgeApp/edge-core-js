@@ -806,20 +806,26 @@ export interface EdgeTx {
   blockHeight: number
   isSend: boolean
 
-  /** Computed at read time from the wallet's height; never stored. */
+  /**
+   * Computed at read time from the wallet's height; never stored.
+   *
+   * Only `EdgeTransactionStore` fills this in, and only for a wallet the
+   * account still has. A new block can change it without a
+   * `transactionsChanged` event.
+   */
   confirmations?: EdgeConfirmationState
 
   /**
-   * The chain's own verdict, where it has one that a height cannot imply.
+   * The engine's own final verdict, which outranks the heights.
    *
-   * Everything else `confirmations` reports -- a count, 'confirmed',
-   * 'syncing', 'unconfirmed' -- follows from this transaction's height and
-   * the wallet's, so storing it would stale every transaction in a wallet
-   * each time a block arrived. These two do not: a reverted transaction is
-   * mined, has a height, and still failed. Without somewhere to keep that, a
-   * failed transaction reads back as confirmed.
+   * Everything else `confirmations` reports -- a count, 'syncing',
+   * 'unconfirmed' -- follows from this transaction's height and the wallet's,
+   * so storing it would stale every transaction in a wallet each time a block
+   * arrived. These do not change as blocks arrive, and a height can disagree
+   * with them: a reverted transaction is mined and still failed, and a Dash
+   * InstantSend transaction is confirmed before it is mined.
    */
-  chainStatus?: 'failed' | 'dropped'
+  chainStatus?: 'confirmed' | 'failed' | 'dropped'
 
   /**
    * What each asset was worth, in the account's `defaultIsoFiat`.
@@ -834,6 +840,15 @@ export interface EdgeTx {
    * something false.
    */
   fiatAmounts?: Map<EdgeTokenId, number>
+
+  /**
+   * The currency `fiatAmounts` is in, such as `iso:USD`.
+   *
+   * Present whenever `fiatAmounts` is, and read together with it, so a reader
+   * whose own currency setting has moved on can tell that these amounts have
+   * not caught up yet.
+   */
+  isoFiatCode?: string
 
   /**
    * How this wallet's balance moved, one signed entry per asset the
@@ -872,6 +887,13 @@ export interface EdgeTx {
 
   feeRateUsed?: JsonObject
   deviceDescription?: string
+
+  /**
+   * What goes in the block explorer's address in place of the txid, on a
+   * chain whose explorer cannot search by txid. Engines report it as
+   * `otherParams.explorerPath`.
+   */
+  explorerPath?: string
 
   /** Present only when this device created the transaction. */
   makeTxParams?: EdgeMakeTxParams
@@ -957,11 +979,17 @@ export interface EdgeTableDefinition {
 
 export interface EdgeTableSpec {
   /**
-   * Bumped when the declaration below changes.
+   * Bumped when a row's shape or a table's key changes.
    *
-   * A change **drops the wallet's tables and recreates them empty**: the core
-   * cannot migrate a document shape it does not understand, and a plugin can
-   * refill its cache from the chain.
+   * A new version **drops the wallet's tables and recreates them empty**: the
+   * core cannot migrate a document shape it does not understand, and a plugin
+   * can refill its cache from the chain. Every wallet doing that at once is
+   * real load on the servers behind it, so bump this only when old rows
+   * cannot be read.
+   *
+   * Adding a table, or adding, changing or removing an index, needs no new
+   * version. The core rebuilds just that index and keeps the rows. A unique
+   * index added this way has to hold for the rows already stored.
    */
   version: number
   tables: { [tableName: string]: EdgeTableDefinition }
@@ -1064,15 +1092,18 @@ export interface EdgeTxDatabase {
   /** Complete transactions, merged over whatever is stored. */
   saveTxs: (txs: EdgeTx[]) => Promise<void>
 
-  /** This wallet's transactions. Scoped from the handle, not the query. */
+  /**
+   * This wallet's transactions. Scoped from the handle, not the query.
+   *
+   * Returns every match unless the query sets a `limit`.
+   */
   getTxs: (query?: EdgeAccountTxQuery) => Promise<EdgeTx[]>
 
   /**
-   * The same query, with the cursor that pages it.
+   * The same query one page at a time, with the cursor for the next.
    *
-   * `getTxs` answers "give me some transactions" and is the common case. An
-   * engine reading its whole history needs the other thing: a page is capped
-   * at 500, so without the cursor there is no way to ask for the 501st.
+   * For walking a long history without holding all of it at once. A page has
+   * 50 transactions unless the query says otherwise, and at most 500.
    */
   getTxPage: (query?: EdgeAccountTxQuery) => Promise<EdgeAccountTxPage>
 
@@ -1125,6 +1156,9 @@ export interface EdgeAccountTxQuery {
   /**
    * The chain's smallest unit, as an integer string -- '150000000', not 1.5.
    * Convert from a display amount with the asset's denomination first.
+   *
+   * Compares by size, so a minimum matches sends as well as receives. Use
+   * `direction` to ask for only one of them.
    */
   minNativeAmount?: string
   maxNativeAmount?: string
@@ -1133,7 +1167,10 @@ export interface EdgeAccountTxQuery {
   minNetworkFee?: string
   maxNetworkFee?: string
 
-  /** In the account's `defaultIsoFiat`. There is no per-query fiat. */
+  /**
+   * In the account's `defaultIsoFiat`. There is no per-query fiat. Compares by
+   * size, like the native amounts.
+   */
   minFiatAmount?: number
   maxFiatAmount?: number
 
@@ -1144,11 +1181,13 @@ export interface EdgeAccountTxQuery {
   hasMetadata?: boolean
 
   /**
-   * Free text, matched against the name, notes and category the user wrote.
+   * Free text, matched against the name, notes and category, the txid,
+   * addresses, memos, and the names of swap and fiat providers. A number also
+   * matches amounts, ignoring its decimal separators.
    *
-   * Matches anywhere inside a word, not only at its start. Three characters
-   * or more use the search index; shorter ones fall back to a scan of the
-   * indexed text, which is small.
+   * Matches anywhere inside a word, not only at its start. A search of one or
+   * two characters covers the name, notes, category and amounts only, because
+   * nearly every txid and address would match it.
    */
   searchString?: string
 
@@ -1184,13 +1223,13 @@ export interface EdgeAccountTxQuery {
   after?: string
 
   /**
-   * Rows to skip. Prefer `after`: an offset shifts under an insert, so a
+   * Transactions to skip. Prefer `after`: an offset shifts under an insert, so a
    * reader paging with one can miss a transaction or see it twice. This
    * exists for callers that genuinely index into a result set.
    */
   offset?: number
 
-  /** Defaults to 50, capped at 500. */
+  /** Counts transactions. Defaults to 50, capped at 500. */
   limit?: number
 
   /** What to return. Defaults to `'txs'`. */
@@ -1207,9 +1246,10 @@ export interface EdgeAccountTxPage {
   /**
    * The transactions on this page.
    *
-   * May be shorter than `limit`: the limit counts index rows, and a
-   * transaction touching two assets has two of them. Use `cursor` to tell
-   * whether there is more, never the length of this array.
+   * One entry per transaction in each wallet, however many assets it moved.
+   * With `includeOrphans` a page can be shorter than `limit`, because an
+   * orphan takes a place in it without being returnable. Use `cursor` to tell
+   * whether there is more.
    */
   transactions: EdgeTx[]
 
@@ -1235,6 +1275,9 @@ export interface EdgeTransactionStoreEvents {
    * The reader re-queries whatever it is currently showing.
    */
   transactionsChanged: Array<{ walletId: string; txid: string }>
+
+  /** `EdgeTransactionStore.fiatBackfilling` changed. */
+  fiatBackfilling: boolean
 }
 
 /**
@@ -1270,6 +1313,15 @@ export interface EdgeTransactionStore {
   readonly localSettings: EdgeLocalSettings
 
   /**
+   * True while fiat amounts are still being filled in.
+   *
+   * Until this turns false, a query that filters or sorts by fiat amount
+   * leaves out transactions whose amount has not been worked out yet. An
+   * asset nobody has a rate for stays blank and does not hold it at true.
+   */
+  readonly fiatBackfilling: boolean
+
+  /**
    * Changes the account's fiat currency.
    *
    * A real change empties every stored fiat amount at once -- instant and
@@ -1290,7 +1342,7 @@ export interface EdgeTransactionStore {
   /** Every page of a query, one after another. */
   readonly streamTxs: (
     query: EdgeAccountTxQuery
-  ) => Promise<AsyncIterableIterator<EdgeTx[]>>
+  ) => AsyncIterableIterator<EdgeTx[]>
 
   readonly getTx: (
     walletId: string,
@@ -2474,13 +2526,8 @@ export interface EdgeAccount {
   readonly swapConfig: EdgePluginMap<EdgeSwapConfig>
   readonly dataStore: EdgeDataStore
 
-  /**
-   * Transactions across every wallet in this account.
-   *
-   * Undefined when the platform has no database, so callers feature-detect
-   * rather than catching. It appears once login finishes opening it.
-   */
-  readonly transactions: EdgeTransactionStore | undefined
+  /** Transactions across every wallet in this account. */
+  readonly transactions: EdgeTransactionStore
 
   // What login method was used?
   readonly edgeLogin: boolean
@@ -2670,13 +2717,14 @@ export interface EdgeContextOptions {
   skipBlockHeight?: boolean
 
   /**
-   * True to keep the account's transactions in an encrypted SQLite database.
+   * True to stop using the account database stored on this device.
    *
-   * The database is a cache with nothing in it that cannot be rebuilt, so it
-   * can be turned on and off freely. It needs a platform with a native SQLite
-   * binding -- React Native or Node -- and is ignored where there is none.
+   * Each login gets an empty database that is deleted at logout, so wallets
+   * load their history from the network every time. The stored file is left
+   * alone, and is used again once this is off. This is the switch to reach
+   * for if the stored database ever causes trouble in the field.
    */
-  transactionDatabase?: boolean
+  temporaryDatabase?: boolean
 
   /** @deprecated Use `loginServer` instead. */
   authServer?: string
@@ -2871,7 +2919,24 @@ export interface EdgeFakeContextOptions {
   hideKeys?: boolean
   logSettings?: Partial<EdgeLogSettings>
   plugins?: EdgeCorePluginsInit
-  transactionDatabase?: boolean
+
+  /**
+   * Which fake device this context runs on.
+   *
+   * Contexts naming the same device share its disk and its databases, the
+   * way two runs of the app on one phone do. A context with no device name
+   * is a device of its own.
+   */
+  device?: string
+
+  /**
+   * What the fake device's SQL binding does: the default `'memory'` stores
+   * in memory, `'none'` has no binding at all, and `'failing'` refuses every
+   * open. Acts only where the world was made with a SQL driver constructor.
+   */
+  sqlDriver?: 'memory' | 'none' | 'failing'
+
+  temporaryDatabase?: boolean
 
   // Allows core plugins to access the real network except for login, info,
   // and sync servers, which remain emulated:

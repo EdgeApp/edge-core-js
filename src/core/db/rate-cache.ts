@@ -1,4 +1,8 @@
-import { EdgeInternalIo, EdgeSqlDriver } from './db-driver'
+import {
+  EdgeInternalIo,
+  EdgeSqlDriver,
+  isDamagedDatabaseError
+} from './db-driver'
 
 /**
  * The device-wide rate cache.
@@ -24,15 +28,51 @@ import { EdgeInternalIo, EdgeSqlDriver } from './db-driver'
  * The exposure that buys is worth stating plainly, so nobody rediscovers it as
  * a surprise. The rates are public, but a row exists only because some account
  * on this device wanted that asset at that time -- so the file reveals **which
- * assets this device holds and roughly when it transacted in them**. It does
- * not reveal amounts, addresses, counterparties, txids or balances; those stay
- * in the encrypted account database.
+ * assets this device's accounts hold and roughly when they transacted in
+ * them**, including to somebody logged into a different account. It does not
+ * reveal amounts, addresses, counterparties, txids or balances; those stay in
+ * the encrypted account database.
+ *
+ * "Roughly" is enforced rather than hoped for. A rate is asked for at a time
+ * rounded to the tolerance its transaction's age allows, never at the
+ * transaction's own time, and opening the cache deletes any row finer than
+ * its age needs. So a row says "around this hour" after a day and "around
+ * this half day" after thirty. What the file does hold to five minutes is the
+ * last day, as of the last time it was opened.
  */
 
 export const RATE_DATABASE_NAME = 'rates'
 
 /** The schema alias an account database sees it under. */
 export const RATE_SCHEMA = 'rates'
+
+const MINUTE = 60
+const HOUR = 60 * MINUTE
+const DAY = 24 * HOUR
+
+/**
+ * How close a rate has to be, by how old the transaction is.
+ *
+ * A fixed twelve hours is too loose for a transaction from this morning and no
+ * looser than necessary for one from 2019, so the tolerance narrows with
+ * recency. It is deliberately coarser than the rate server, which buckets
+ * everything to five minutes forever: matching that exactly would mean close
+ * to one fetch per transaction, for a display figure.
+ */
+export const RATE_TOLERANCE = [
+  { olderThan: 0, tolerance: 5 * MINUTE },
+  { olderThan: DAY, tolerance: HOUR },
+  { olderThan: 30 * DAY, tolerance: 12 * HOUR }
+]
+
+/** The window to search for a transaction of a given age, in seconds. */
+export function toleranceForAge(ageSeconds: number): number {
+  let out = RATE_TOLERANCE[0].tolerance
+  for (const tier of RATE_TOLERANCE) {
+    if (ageSeconds >= tier.olderThan) out = tier.tolerance
+  }
+  return Math.min(out, RATE_WINDOW_SECONDS)
+}
 
 /**
  * Keyed by time bucket rather than by transaction.
@@ -66,14 +106,42 @@ export interface EdgeRateCache {
  * for everything that is actually private.
  */
 export async function openRateCache(
-  io: EdgeInternalIo
+  io: EdgeInternalIo,
+  onWarning: (warning: string) => void = () => {}
 ): Promise<EdgeRateCache | undefined> {
-  const { makeSqlDriver } = io
+  const { deleteSqlDatabase, makeSqlDriver } = io
   if (makeSqlDriver == null) return undefined
 
-  const driver = await makeSqlDriver(RATE_DATABASE_NAME, new Uint8Array(0))
-  await driver.exec([{ sql: schema }])
-  return { driver, close: async () => await driver.close() }
+  async function openOnce(
+    makeSqlDriver: NonNullable<EdgeInternalIo['makeSqlDriver']>
+  ): Promise<EdgeRateCache> {
+    const driver = await makeSqlDriver(RATE_DATABASE_NAME, new Uint8Array(0))
+    try {
+      // Overwrites what it deletes, so a pruned row does not linger in a free
+      // page:
+      await driver.query('PRAGMA secure_delete = ON')
+      await driver.exec([{ sql: schema }])
+      // The rates are as usable with the old rows still there:
+      await pruneRates(driver).catch((error: unknown) => {
+        if (isDamagedDatabaseError(error)) throw error
+        onWarning(`cannot prune the rate cache: ${String(error)}`)
+      })
+      return { driver, close: async () => await driver.close() }
+    } catch (error: unknown) {
+      await driver.close().catch(() => undefined)
+      throw error
+    }
+  }
+
+  try {
+    return await openOnce(makeSqlDriver)
+  } catch (error: unknown) {
+    // Every rate can be fetched again, so a damaged file is not worth keeping:
+    if (deleteSqlDatabase == null || !isDamagedDatabaseError(error)) throw error
+    onWarning(`recreating a damaged rate cache: ${String(error)}`)
+    await deleteSqlDatabase(RATE_DATABASE_NAME)
+    return await openOnce(makeSqlDriver)
+  }
 }
 
 export interface EdgeRateRow {
@@ -108,49 +176,25 @@ export async function saveRates(
   )
 }
 
-/** The window `nearestRate` searches, in seconds either side. */
-export const RATE_WINDOW_SECONDS = 12 * 60 * 60
-
 /**
- * The closest rate to a moment, within a window.
+ * Deletes rows that say more about when than their age needs.
  *
- * A transaction rarely sits exactly on a bucket, so this takes the *nearest*
- * rate rather than demanding an exact match. The `BETWEEN` is an index range
- * seek on the primary key, and the sort runs over at most a day of buckets.
- *
- * A gap wider than the window returns nothing, which is what leaves a fiat
- * amount blank rather than silently wrong.
+ * A rate fetched for a transaction from this morning is keyed to five
+ * minutes. Nothing needs it that fine tomorrow, and an unencrypted file that
+ * kept it would hold a record of when each transaction happened.
  */
-export function nearestRateSql(schema: string = 'main'): string {
-  return `
-  SELECT rate FROM ${schema}.fiat_rate
-   WHERE plugin_id = ?1 AND token_id = ?2 AND fiat_code = ?3
-     AND bucket BETWEEN ?4 - ?5 AND ?4 + ?5
-   ORDER BY abs(bucket - ?4)
-   LIMIT 1`
+export async function pruneRates(
+  driver: EdgeSqlDriver,
+  now: number = Math.floor(Date.now() / 1000)
+): Promise<void> {
+  const aged = RATE_TOLERANCE.filter(tier => tier.olderThan > 0)
+  await driver.batch(
+    aged.map(tier => ({
+      sql: 'DELETE FROM fiat_rate WHERE bucket <= ? AND bucket % ? <> 0',
+      params: [now - tier.olderThan, tier.tolerance]
+    }))
+  )
 }
 
-export async function nearestRate(
-  driver: EdgeSqlDriver,
-  opts: {
-    pluginId: string
-    tokenId: string | null
-    fiatCode: string
-    date: number
-    window?: number
-    /** `main` on the cache's own connection, `rates` on an account's. */
-    schema?: string
-  }
-): Promise<number | undefined> {
-  const rows = await driver.query<{ rate: number }>(
-    nearestRateSql(opts.schema),
-    [
-      opts.pluginId,
-      opts.tokenId ?? '',
-      opts.fiatCode,
-      opts.date,
-      opts.window ?? RATE_WINDOW_SECONDS
-    ]
-  )
-  return rows[0]?.rate
-}
+/** The furthest a rate may ever be from a transaction, in seconds. */
+export const RATE_WINDOW_SECONDS = 12 * 60 * 60

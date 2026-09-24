@@ -6,8 +6,9 @@ import { changedTxidHashes } from '../../../src/core/currency/wallet/currency-wa
 import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { prepareDatabase } from '../../../src/core/db/db-open'
 import {
-  clearTxMetaDirty,
+  fileLegacyAssets,
   readDirtyTxMeta,
+  saveSyncedTxMetas,
   saveTxMetas,
   toTxMetaDoc
 } from '../../../src/core/db/meta-writer'
@@ -43,7 +44,7 @@ describe('metadata mirror', function () {
     const doc = JSON.parse(
       toTxMetaDoc(
         makeFile({ tokens: { '': { metadata: { name: 'Alice' } } } }),
-        'BTC',
+        { BTC: '' },
         { fileDirty: false }
       )
     )
@@ -57,11 +58,28 @@ describe('metadata mirror', function () {
     const doc = JSON.parse(
       toTxMetaDoc(
         makeFile({ currencies: { BTC: { metadata: { name: 'Legacy' } } } }),
-        'BTC',
+        { BTC: '' },
         { fileDirty: false }
       )
     )
     expect(doc.tokens[''].metadata.name).equals('Legacy')
+  })
+
+  it('moves legacy metadata for a token under its token id', function () {
+    const doc = JSON.parse(
+      toTxMetaDoc(
+        makeFile({
+          currencies: {
+            REP: { metadata: { name: 'Token note' } },
+            GONE: { metadata: { name: 'Unknown' } }
+          }
+        }),
+        { ETH: '', REP: 'a0b8' },
+        { fileDirty: false }
+      )
+    )
+    expect(Object.keys(doc.tokens)).deep.equals(['a0b8'])
+    expect(doc.tokens.a0b8.metadata.name).equals('Token note')
   })
 
   it('does not let legacy metadata overwrite modern metadata', function () {
@@ -71,7 +89,7 @@ describe('metadata mirror', function () {
           currencies: { BTC: { metadata: { name: 'Legacy' } } },
           tokens: { '': { metadata: { name: 'Modern' } } }
         }),
-        'BTC',
+        { BTC: '' },
         { fileDirty: false }
       )
     )
@@ -81,7 +99,7 @@ describe('metadata mirror', function () {
   it('indexes what the mirror wrote', async function () {
     const driver = await makeDb()
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: makeFile({ tokens: { '': { metadata: { name: 'Alice' } } } })
@@ -107,13 +125,86 @@ describe('metadata mirror', function () {
     }
   })
 
+  it('lets a synced file replace a clean row but not a dirty one', async function () {
+    const driver = await makeDb()
+    try {
+      const file = (name: string): ReturnType<typeof makeFile> =>
+        makeFile({ tokens: { '': { metadata: { name } } } })
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
+        { txid: 'clean', file: file('Old') }
+      ])
+      // A local edit whose file write failed -- newer than any file:
+      await saveTxMetas(
+        driver,
+        'W1',
+        { BTC: '' },
+        [{ txid: 'dirty', file: file('Local') }],
+        { fileDirty: true }
+      )
+
+      await saveSyncedTxMetas(driver, 'W1', { BTC: '' }, [
+        { txid: 'clean', file: file('Synced') },
+        { txid: 'dirty', file: file('Synced') },
+        { txid: 'new', file: file('Synced') }
+      ])
+      await saveSyncedTxMetas(driver, 'W1', { BTC: '' }, [])
+
+      const rows = await driver.query<{ txid: string; doc: string }>(
+        'SELECT txid, json(doc) AS doc FROM tx_meta ORDER BY txid'
+      )
+      const names = rows.map(row => [
+        row.txid,
+        JSON.parse(row.doc).tokens[''].metadata.name,
+        JSON.parse(row.doc).fileDirty
+      ])
+      expect(names).deep.equals([
+        ['clean', 'Synced', 0],
+        ['dirty', 'Local', 1],
+        ['new', 'Synced', 0]
+      ])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('files legacy metadata once its token is known', async function () {
+    const driver = await makeDb()
+    try {
+      const file = makeFile({
+        currencies: {
+          BTC: { metadata: { name: 'Coin' } },
+          REP: { metadata: { name: 'Token note' } }
+        }
+      })
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [{ txid: 'tx1', file }])
+
+      const known = { BTC: '', REP: 'rep-id' }
+      expect(await fileLegacyAssets(driver, 'W2', known)).deep.equals([])
+      expect(await fileLegacyAssets(driver, 'W1', known)).deep.equals(['tx1'])
+      expect(await fileLegacyAssets(driver, 'W1', known)).deep.equals([])
+
+      const [row] = await driver.query<{ doc: string }>(
+        'SELECT json(doc) AS doc FROM tx_meta'
+      )
+      const { tokens } = JSON.parse(row.doc)
+      expect(tokens[''].metadata.name).equals('Coin')
+      expect(tokens['rep-id'].metadata.name).equals('Token note')
+      const indexed = await driver.query(
+        `SELECT has_metadata FROM tx_asset_idx WHERE token_id = 'rep-id'`
+      )
+      expect(indexed).deep.equals([{ has_metadata: 1 }])
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('replaces rather than merging', async function () {
     const driver = await makeDb()
     try {
       // A metadata file is written whole by whoever last edited it, so it is
       // a complete statement rather than one asset's contribution. Merging
       // would make a deleted note un-deletable.
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: makeFile({
@@ -121,7 +212,7 @@ describe('metadata mirror', function () {
           })
         }
       ])
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: makeFile({ tokens: { '': { metadata: { name: 'Alice' } } } })
@@ -143,13 +234,13 @@ describe('metadata mirror', function () {
     const driver = await makeDb()
     try {
       const write = { txid: 'tx1', file: makeFile() }
-      await saveTxMetas(driver, 'W1', 'BTC', [write], { fileDirty: true })
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [write], { fileDirty: true })
 
       expect(
         (await readDirtyTxMeta(driver, 'W1')).map(row => row.txid)
       ).deep.equals(['tx1'])
 
-      await clearTxMetaDirty(driver, 'W1', ['tx1'])
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [write])
       expect(await readDirtyTxMeta(driver, 'W1')).deep.equals([])
     } finally {
       await driver.close()
@@ -159,7 +250,7 @@ describe('metadata mirror', function () {
   it('keeps clean rows out of the flusher', async function () {
     const driver = await makeDb()
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         { txid: 'tx1', file: makeFile() }
       ])
       expect(await readDirtyTxMeta(driver, 'W1')).deep.equals([])
@@ -174,7 +265,7 @@ describe('metadata mirror', function () {
       const file = makeFile({
         tokens: { '': { metadata: { name: 'Alice' } } }
       })
-      await saveTxMetas(driver, 'W1', 'BTC', [{ txid: 'tx1', file }], {
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [{ txid: 'tx1', file }], {
         fileDirty: true
       })
 

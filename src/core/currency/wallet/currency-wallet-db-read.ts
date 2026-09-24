@@ -10,12 +10,13 @@ import {
   EdgeTx
 } from '../../../types/types'
 import { EdgeSqlDriver } from '../../db/db-driver'
-import { queryTxPage } from '../../db/tx-query'
+import { MAX_LIMIT, queryTxPage, streamTxPages } from '../../db/tx-query'
 import {
   determineConfirmations,
   shouldCoreDetermineConfirmations
 } from './currency-wallet-callbacks'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
+import { mergeMetadata } from './metadata'
 
 /**
  * Reading a wallet's transactions out of the database.
@@ -52,6 +53,33 @@ export function streamTxsFromDatabase(
   let exhausted = false
   let isFirst = true
 
+  /** Reads the next `limit` rows, without the ones the caller hides. */
+  async function readPage(
+    limit: number
+  ): Promise<{ cursor?: string; shown: EdgeTransaction[] }> {
+    const { cursor, transactions } = await queryTxPage(driver, {
+      // Scoped from the wallet this stream belongs to, never from opts:
+      walletIds: [walletId],
+      tokenIds: [tokenId],
+      afterDate,
+      beforeDate,
+      searchString,
+      limit,
+      after
+    })
+
+    const shown: EdgeTransaction[] = []
+    for (const tx of transactions) {
+      // A token transfer pays its fee in the chain's own asset, which
+      // does not make it one of that asset's transactions:
+      if (!tx.nativeAmounts.has(tokenId)) continue
+
+      const edgeTx = toEdgeTransaction(input, driver, tx, tokenId, currencyCode)
+      if (!isSpam(edgeTx, spamThreshold)) shown.push(edgeTx)
+    }
+    return { cursor, shown }
+  }
+
   return bridgifyObject({
     async next() {
       const wanted = isFirst ? firstBatchSize : batchSize
@@ -59,25 +87,15 @@ export function streamTxsFromDatabase(
 
       const out: EdgeTransaction[] = []
       while (!exhausted && out.length < wanted) {
-        const page = await queryTxPage(driver, {
-          // Scoped from the wallet this stream belongs to, never from opts:
-          walletIds: [walletId],
-          tokenIds: [tokenId],
-          afterDate,
-          beforeDate,
-          searchString,
-          limit: wanted,
-          after
-        })
+        // Full pages get past a long run of hidden rows quickly. One that
+        // shows more than still fits is read again at a size that cannot:
+        const room = wanted - out.length
+        let page = await readPage(wanted)
+        if (page.shown.length > room) page = await readPage(room)
 
+        out.push(...page.shown)
         after = page.cursor
         if (after == null) exhausted = true
-
-        for (const tx of page.transactions) {
-          const edgeTx = toEdgeTransaction(input, tx, tokenId, currencyCode)
-          if (isSpam(edgeTx, spamThreshold)) continue
-          out.push(edgeTx)
-        }
       }
 
       return { done: out.length === 0, value: out }
@@ -91,12 +109,74 @@ export async function countTxsInDatabase(
   driver: EdgeSqlDriver,
   tokenId: EdgeTokenId
 ): Promise<number> {
-  const page = await queryTxPage(driver, {
-    walletIds: [input.props.walletId],
-    tokenIds: [tokenId],
-    details: 'summary'
-  })
-  return page.summary?.count ?? 0
+  // Without the rows that only hold a fee, which the stream leaves out too:
+  const [row] = await driver.query<{ count: number }>(
+    `SELECT count(*) AS count
+       FROM tx_asset_idx
+      WHERE wallet_id = ? AND token_id = ?
+        AND has_chain = 1 AND native_amount_key IS NOT NULL`,
+    [input.props.walletId, tokenId ?? '']
+  )
+  return row?.count ?? 0
+}
+
+/** A confirmation a reader holds, which a later height can make wrong. */
+interface ShownConfirmation {
+  blockHeight: number
+  confirmations: EdgeTransaction['confirmations']
+  key: TxEventKey
+}
+
+/**
+ * What each wallet's readers were last told about transactions that are in a
+ * block but not confirmed, per connection.
+ *
+ * Every read works confirmations out from the wallet's height, so a new
+ * height makes the answers already given wrong. These are the ones to correct,
+ * whether the transaction came from the engine or was only ever in the
+ * database.
+ */
+const shownConfirmations = new WeakMap<
+  EdgeSqlDriver,
+  Map<string, Map<string, ShownConfirmation>>
+>()
+
+function shownForWallet(
+  driver: EdgeSqlDriver,
+  walletId: string
+): Map<string, ShownConfirmation> {
+  const wallets =
+    shownConfirmations.get(driver) ??
+    new Map<string, Map<string, ShownConfirmation>>()
+  shownConfirmations.set(driver, wallets)
+  const shown = wallets.get(walletId) ?? new Map<string, ShownConfirmation>()
+  wallets.set(walletId, shown)
+  return shown
+}
+
+function shownKey(txid: string, tokenId: EdgeTokenId): string {
+  return `${txid} ${tokenId ?? ''}`
+}
+
+/** The transactions whose confirmations a new height changes. */
+export function findStaleConfirmations(
+  input: CurrencyWalletInput,
+  driver: EdgeSqlDriver,
+  height: number
+): TxEventKey[] {
+  const { walletId, walletState } = input.props
+  const { requiredConfirmations } = walletState.currencyInfo
+  const out: TxEventKey[] = []
+  for (const shown of shownForWallet(driver, walletId).values()) {
+    const { blockHeight, confirmations, key } = shown
+    if (
+      determineConfirmations({ blockHeight }, height, requiredConfirmations) !==
+      confirmations
+    ) {
+      out.push(key)
+    }
+  }
+  return out
 }
 
 /**
@@ -104,32 +184,120 @@ export async function countTxsInDatabase(
  *
  * `confirmations` is worked out here rather than stored, because it follows
  * from this transaction's height and the wallet's -- storing it would stale
- * every transaction in the wallet each time a block arrived. The two states
- * no height implies travel in `chainStatus`, and `fromEdgeTx` has already
- * put those back.
+ * every transaction in the wallet each time a block arrived. The engine's
+ * final verdicts travel in `chainStatus`, and `fromEdgeTx` has already put
+ * those back. An answer a later height can change is remembered, so the
+ * reader can be told when it does.
  */
-export function toEdgeTransaction(
+function toEdgeTransaction(
   input: CurrencyWalletInput,
+  driver: EdgeSqlDriver,
   tx: EdgeTx,
   tokenId: EdgeTokenId,
-  currencyCode: string
+  currencyCode: string,
+  height: number = input.props.walletState.height
 ): EdgeTransaction {
-  const { currencyInfo } = input.props.walletState
+  const { walletId } = input.props
+  const { currencyInfo, txs } = input.props.walletState
 
   const out = fromEdgeTx(tx, tokenId, currencyCode)
-  if (shouldCoreDetermineConfirmations(out.confirmations)) {
-    out.confirmations = determineConfirmations(
-      out,
-      input.props.walletState.height,
-      currencyInfo.requiredConfirmations
-    )
+
+  // Apart from the explorer path, the engine's own details are never stored,
+  // so only a transaction it has reported during this login has them:
+  const { otherParams } = txs[tx.txid] ?? {}
+  if (otherParams != null) {
+    out.otherParams = { ...out.otherParams, ...otherParams }
   }
 
-  // Readers have always been handed an object here rather than nothing, and
-  // a transaction with no metadata is the ordinary case:
-  if (out.metadata == null) out.metadata = {}
+  const { txid } = tx
+  const shown = shownForWallet(driver, walletId)
+  shown.delete(shownKey(txid, tokenId))
+  if (shouldCoreDetermineConfirmations(out.confirmations)) {
+    const { blockHeight } = out
+    const confirmations = determineConfirmations(
+      out,
+      height,
+      currencyInfo.requiredConfirmations
+    )
+    out.confirmations = confirmations
+    if (blockHeight > 0 && confirmations !== 'confirmed') {
+      shown.set(shownKey(txid, tokenId), {
+        blockHeight,
+        confirmations,
+        key: { txid, tokenId, currencyCode, isNew: false }
+      })
+    }
+  }
+
+  // Readers have always been handed metadata in one shape -- every fiat
+  // amount in a map, a token's own fields over its chain asset's -- and a
+  // transaction with no metadata at all is the ordinary case:
+  const parent = tokenId == null ? {} : tx.tokenData.get(null)?.metadata ?? {}
+  out.metadata = mergeMetadata(parent, out.metadata ?? {})
 
   return out
+}
+
+/** One asset of one transaction an event is about. */
+export interface TxEventKey {
+  txid: string
+  tokenId: EdgeTokenId
+  currencyCode: string
+  isNew: boolean
+}
+
+/**
+ * The transactions an event is about, as a query would return them.
+ *
+ * Read back rather than built from what the engine handed over, so an event
+ * carries the user's metadata the same way a page of the transaction list
+ * does -- a reader that overlays a changed transaction on its list would
+ * otherwise blank the name it already showed.
+ *
+ * Every page is followed to its end, in chunks of txids that fit one page's
+ * bound parameters: a batch is whatever the engine accumulated, and an
+ * initial sync or a height change reports thousands.
+ */
+export async function readTxEvents(
+  input: CurrencyWalletInput,
+  driver: EdgeSqlDriver,
+  keys: TxEventKey[],
+  height?: number
+): Promise<{ created: EdgeTransaction[]; changed: EdgeTransaction[] }> {
+  const { walletId } = input.props
+  const stored = new Map<string, EdgeTx>()
+  const txids = [...new Set(keys.map(key => key.txid))]
+  for (let start = 0; start < txids.length; start += MAX_LIMIT) {
+    const pages = streamTxPages(driver, {
+      walletIds: [walletId],
+      txids: txids.slice(start, start + MAX_LIMIT),
+      limit: MAX_LIMIT
+    })
+    for await (const page of pages) {
+      for (const tx of page) stored.set(tx.txid, tx)
+    }
+  }
+
+  const created: EdgeTransaction[] = []
+  const changed: EdgeTransaction[] = []
+  for (const key of keys) {
+    const tx = stored.get(key.txid)
+    if (tx == null) {
+      shownForWallet(driver, walletId).delete(shownKey(key.txid, key.tokenId))
+      continue
+    }
+    const edgeTx = toEdgeTransaction(
+      input,
+      driver,
+      tx,
+      key.tokenId,
+      key.currencyCode,
+      height
+    )
+    if (key.isNew) created.push(edgeTx)
+    else changed.push(edgeTx)
+  }
+  return { created, changed }
 }
 
 /**

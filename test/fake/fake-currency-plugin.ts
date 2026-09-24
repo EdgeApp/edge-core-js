@@ -79,6 +79,9 @@ export interface FakePluginTestConfig {
    */
   publicKeyCheckGate?: Promise<void>
 
+  /** If set, `checkPublicKey` rejects every key this matches. */
+  rejectPublicKey?: (publicKey: JsonObject) => boolean
+
   /**
    * If set, receives each wallet id as its `makeCurrencyEngine` call
    * begins (before any gate), so tests can observe creation order.
@@ -113,6 +116,12 @@ export interface FakePluginTestConfig {
   stakingStatusHook?: () => Promise<EdgeStakingStatus>
 
   /**
+   * If set, engines start out holding these transactions and never report
+   * them, the way an engine with its own storage holds what it saw before.
+   */
+  engineHistory?: Array<Partial<EdgeTransaction> & { txid: string }>
+
+  /**
    * If set, receives each transaction an engine broadcasts.
    */
   onBroadcast?: (transaction: EdgeTransaction) => void
@@ -125,11 +134,13 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   omitEngineOtherMethods: undefined,
   legacyTokenPlugin: undefined,
   publicKeyCheckGate: undefined,
+  rejectPublicKey: undefined,
   onEngineCreate: undefined,
   failEngineFor: undefined,
   onEngineKill: undefined,
   onEngineCallbacks: undefined,
   stakingStatusHook: undefined,
+  engineHistory: undefined,
   onBroadcast: undefined
 }
 
@@ -262,8 +273,36 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
       progress: 0,
       txs: {}
     }
+    for (const tx of fakePluginTestConfig.engineHistory ?? []) {
+      this.state.txs[tx.txid] = this.makeTx(tx)
+    }
     // Fire initial callbacks:
-    this.updateState(this.state)
+    this.updateState({ ...this.state, txs: undefined })
+  }
+
+  private makeTx(
+    incoming: Partial<EdgeTransaction> & { txid: string }
+  ): EdgeTransaction {
+    const { tokenId = null } = upgradeCurrencyCode({
+      allTokens: this.allTokens,
+      currencyCode: incoming.currencyCode,
+      currencyInfo: this.currencyInfo
+    })
+    return {
+      blockHeight: 0,
+      currencyCode: 'FAKE',
+      date: GENESIS_BLOCK,
+      isSend: false,
+      memos: [],
+      nativeAmount: '0',
+      networkFee: '0',
+      networkFees: [],
+      ourReceiveAddresses: [],
+      signedTx: '',
+      tokenId,
+      ...incoming,
+      walletId: this.walletId
+    }
   }
 
   private updateState(settings: Partial<State>): void {
@@ -311,28 +350,7 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     if (settings.txs != null) {
       const txEvents: EdgeTransactionEvent[] = []
       for (const txid of Object.keys(settings.txs)) {
-        const incoming: Partial<EdgeTransaction> = settings.txs[txid]
-        const { tokenId = null } = upgradeCurrencyCode({
-          allTokens: this.allTokens,
-          currencyCode: incoming.currencyCode,
-          currencyInfo: this.currencyInfo
-        })
-        const newTx: EdgeTransaction = {
-          blockHeight: 0,
-          currencyCode: 'FAKE',
-          date: GENESIS_BLOCK,
-          isSend: false,
-          memos: [],
-          nativeAmount: '0',
-          networkFee: '0',
-          networkFees: [],
-          ourReceiveAddresses: [],
-          signedTx: '',
-          tokenId,
-          ...incoming,
-          txid,
-          walletId: this.walletId
-        }
+        const newTx = this.makeTx({ ...settings.txs[txid], txid })
         const oldTx = state.txs[txid]
 
         txEvents.push({ isNew: oldTx == null, transaction: newTx })
@@ -394,7 +412,7 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     opts: EdgeGetTransactionsOptions
   ): Promise<EdgeTransaction[]> {
     return Promise.resolve(
-      Object.keys(this.state.txs).map(txid => this.state.txs[txid])
+      Object.values(this.state.txs).filter(tx => tx.tokenId === opts.tokenId)
     )
   }
 
@@ -518,7 +536,7 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
     if (fakePluginTestConfig.publicKeyCheckGate != null) {
       await fakePluginTestConfig.publicKeyCheckGate
     }
-    return true
+    return fakePluginTestConfig.rejectPublicKey?.(publicKey) !== true
   }
 
   async derivePublicKey(privateWalletInfo: EdgeWalletInfo): Promise<object> {

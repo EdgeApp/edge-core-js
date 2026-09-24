@@ -40,7 +40,7 @@ export const derivedTables: EdgeDerivedTable[] = [
   { name: 'tx_asset_idx', version: 1, rebuild: reindexAssets() },
   // Rebuilding the text table rebuilds the FTS index with it, through the
   // same external-content triggers that maintain it in normal use.
-  { name: 'tx_search_idx', version: 1, rebuild: reindexSearch() }
+  { name: 'tx_search_idx', version: 3, rebuild: reindexSearch() }
 ]
 
 /**
@@ -62,16 +62,6 @@ export async function reindexStale(driver: EdgeSqlDriver): Promise<string[]> {
     out.push(table.name)
   }
   return out
-}
-
-/** Rebuilds one derived table, whatever its recorded version says. */
-export async function reindexTable(
-  driver: EdgeSqlDriver,
-  name: string
-): Promise<void> {
-  const table = derivedTables.find(table => table.name === name)
-  if (table == null) throw new Error(`No derived table named ${name}`)
-  await rebuildTable(driver, table)
 }
 
 async function rebuildTable(

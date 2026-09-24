@@ -305,7 +305,7 @@ describe('transaction schema', function () {
 
       expect(
         plan(`SELECT * FROM tx_asset_idx
-               ORDER BY effective_date DESC, txid DESC, token_id DESC
+               ORDER BY effective_date DESC, txid DESC, wallet_id DESC
                LIMIT 20`)
       ).equals('SCAN tx_asset_idx USING INDEX tx_asset_date_idx')
 
@@ -319,7 +319,7 @@ describe('transaction schema', function () {
 
       expect(
         plan(`SELECT * FROM tx_asset_idx WHERE token_id = 'abc'
-               ORDER BY effective_date DESC, txid DESC
+               ORDER BY effective_date DESC, txid DESC, wallet_id DESC
                LIMIT 20`)
       ).equals(
         'SEARCH tx_asset_idx USING INDEX tx_asset_token_date_idx (token_id=?)'

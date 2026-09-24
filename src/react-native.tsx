@@ -67,8 +67,10 @@ export function MakeEdgeContext(props: EdgeContextProps): JSX.Element {
     osType,
     osVersion,
     plugins,
+    ratesServer,
     skipBlockHeight,
-    syncServer
+    syncServer,
+    temporaryDatabase
   } = props
   if (onLoad == null) {
     throw new TypeError('No onLoad passed to MakeEdgeContext')
@@ -100,8 +102,10 @@ export function MakeEdgeContext(props: EdgeContextProps): JSX.Element {
             osType,
             osVersion,
             plugins,
+            ratesServer,
             skipBlockHeight,
-            syncServer
+            syncServer,
+            temporaryDatabase
           },
           apiSigner == null ? undefined : bridgifyObject(apiSigner)
         )

@@ -21,7 +21,7 @@
  * here is rebuildable, so a version mismatch drops the schema and recreates
  * it rather than trying to move data that can be reconstructed.
  */
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 const documentTables = `
 CREATE TABLE tx_chain (
@@ -186,9 +186,12 @@ CREATE TABLE tx_asset_idx (
 -- column first, and those are the three ways the GUI asks for a page. Drop
 -- any one and the query it served falls back to a scan and a sort.
 
+-- Each ends in what identifies a transaction, so a page can group its rows
+-- and seek to a cursor in index order.
+
 -- Account-wide: every wallet, newest first.
 CREATE INDEX tx_asset_date_idx
-  ON tx_asset_idx (effective_date DESC, txid DESC, token_id DESC);
+  ON tx_asset_idx (effective_date DESC, txid DESC, wallet_id DESC, token_id DESC);
 
 -- One wallet's page, which is the commonest query in the app.
 CREATE INDEX tx_asset_wallet_date_idx
@@ -197,7 +200,7 @@ CREATE INDEX tx_asset_wallet_date_idx
 -- One asset's page. Its cost scales with how *rare* the asset is, since a
 -- scan would run until it had found enough matches.
 CREATE INDEX tx_asset_token_date_idx
-  ON tx_asset_idx (token_id, effective_date DESC, txid DESC);
+  ON tx_asset_idx (token_id, effective_date DESC, txid DESC, wallet_id DESC);
 `
 
 /**
@@ -305,6 +308,18 @@ export function reindexAssets(scope?: ReindexScope): string[] {
 }
 
 /**
+ * The document a plugin wrote, with its identity filled in by the core.
+ *
+ * The index and the returned `EdgeTx` read these fields from the document, so
+ * a wrong one would file the transaction under another wallet or plugin.
+ */
+const scopedDocument = (txid: string): string =>
+  `jsonb_set(NEW.doc,
+    '$.walletId', edge_wallet(),
+    '$.pluginId', edge_plugin(),
+    '$.txid', ${txid})`
+
+/**
  * The only door a plugin has onto the core's transactions.
  *
  * `edge_wallet()` is a native function returning the wallet the current call
@@ -313,9 +328,9 @@ export function reindexAssets(scope?: ReindexScope): string[] {
  * plugin cannot reach another wallet's rows even by naming them, because it
  * has no way to name them.
  *
- * The trigger names matter: the authorizer allows `edge_wallet()` only inside
- * an object whose name starts `tx_chain_scoped`, so renaming one would get it
- * denied by the fence it exists to satisfy.
+ * The trigger names matter: the authorizer allows `edge_wallet()` and
+ * `edge_plugin()` only inside an object whose name starts `tx_chain_scoped`,
+ * so renaming one would get it denied by the fence it exists to satisfy.
  */
 const scopedView = `
 CREATE VIEW tx_chain_scoped AS
@@ -324,14 +339,14 @@ CREATE VIEW tx_chain_scoped AS
 CREATE TRIGGER tx_chain_scoped_ins INSTEAD OF INSERT ON tx_chain_scoped
 BEGIN
   INSERT INTO tx_chain (wallet_id, txid, doc)
-  VALUES (edge_wallet(), NEW.txid, NEW.doc)
+  VALUES (edge_wallet(), NEW.txid, ${scopedDocument('NEW.txid')})
   ON CONFLICT (wallet_id, txid)
   DO UPDATE SET doc = jsonb_patch(doc, excluded.doc);
 END;
 
 CREATE TRIGGER tx_chain_scoped_upd INSTEAD OF UPDATE ON tx_chain_scoped
 BEGIN
-  UPDATE tx_chain SET doc = NEW.doc
+  UPDATE tx_chain SET doc = ${scopedDocument('OLD.txid')}
    WHERE wallet_id = edge_wallet() AND txid = OLD.txid;
 END;
 
@@ -342,15 +357,24 @@ BEGIN
 END;
 `
 
+const SEARCH_COLUMNS = ['name', 'notes', 'category', 'identifiers', 'amounts']
+
+const searchColumns = (prefix: string = ''): string =>
+  SEARCH_COLUMNS.map(column => `${prefix}${column}`).join(', ')
+
 /**
- * Search over the user's own words.
+ * Search over a transaction's words, identifiers and amounts.
  *
  * Two objects, not one. `tx_search_idx` holds the text, keyed by transaction,
- * so a metadata edit deletes its old row by primary key. `tx_search_fts_idx`
- * is the FTS5 index over it, maintained by the external-content triggers FTS5
- * documents -- because FTS5's own columns cannot be deleted by anything but a
- * rowid, and finding the rowid for a transaction would mean scanning the whole
- * index on every write.
+ * so an edit finds its old row by primary key. `tx_search_fts_idx` is the FTS5
+ * index over it, maintained by the external-content triggers FTS5 documents --
+ * because FTS5's own columns cannot be deleted by anything but a rowid, and
+ * finding the rowid for a transaction would mean scanning the whole index on
+ * every write.
+ *
+ * `identifiers` is what a user pastes rather than remembers: the txid,
+ * addresses, memos, and the names of any swap or fiat provider. `amounts` is
+ * apart from it because a search for a number is rewritten to match digits.
  *
  * The tokenizer is `trigram`, which matches anywhere inside a word rather than
  * only at its start. That is what users expect of a search box, and it is why
@@ -359,72 +383,178 @@ END;
  */
 const searchIndex = `
 CREATE TABLE tx_search_idx (
-  wallet_id TEXT NOT NULL,
-  txid      TEXT NOT NULL,
-  name      TEXT,
-  notes     TEXT,
-  category  TEXT,
+  wallet_id   TEXT NOT NULL,
+  txid        TEXT NOT NULL,
+  name        TEXT,
+  notes       TEXT,
+  category    TEXT,
+  identifiers TEXT,
+  amounts     TEXT,
   PRIMARY KEY (wallet_id, txid)
 );
 
 CREATE VIRTUAL TABLE tx_search_fts_idx USING fts5(
-  name, notes, category,
+  ${searchColumns()},
   content = 'tx_search_idx',
   content_rowid = 'rowid',
   tokenize = 'trigram'
 );
 
 CREATE TRIGGER tx_search_ins_fts AFTER INSERT ON tx_search_idx BEGIN
-  INSERT INTO tx_search_fts_idx (rowid, name, notes, category)
-  VALUES (new.rowid, new.name, new.notes, new.category);
+  INSERT INTO tx_search_fts_idx (rowid, ${searchColumns()})
+  VALUES (new.rowid, ${searchColumns('new.')});
 END;
 
 CREATE TRIGGER tx_search_del_fts AFTER DELETE ON tx_search_idx BEGIN
-  INSERT INTO tx_search_fts_idx (tx_search_fts_idx, rowid, name, notes, category)
-  VALUES ('delete', old.rowid, old.name, old.notes, old.category);
+  INSERT INTO tx_search_fts_idx (tx_search_fts_idx, rowid, ${searchColumns()})
+  VALUES ('delete', old.rowid, ${searchColumns('old.')});
 END;
 
 CREATE TRIGGER tx_search_upd_fts AFTER UPDATE ON tx_search_idx BEGIN
-  INSERT INTO tx_search_fts_idx (tx_search_fts_idx, rowid, name, notes, category)
-  VALUES ('delete', old.rowid, old.name, old.notes, old.category);
-  INSERT INTO tx_search_fts_idx (rowid, name, notes, category)
-  VALUES (new.rowid, new.name, new.notes, new.category);
+  INSERT INTO tx_search_fts_idx (tx_search_fts_idx, rowid, ${searchColumns()})
+  VALUES ('delete', old.rowid, ${searchColumns('old.')});
+  INSERT INTO tx_search_fts_idx (rowid, ${searchColumns()})
+  VALUES (new.rowid, ${searchColumns('new.')});
 END;
 `
+
+/** Everything in a JSON array, or one field of each entry, as one string. */
+function listText(doc: string, path: string, field?: string): string {
+  const value = field == null ? 'value' : `value ->> '$.${field}'`
+  return `(SELECT group_concat(${value}, ' ') FROM json_each(${doc}, '${path}'))`
+}
+
+/** The provider and assets an action names, whichever kind of action it is. */
+function actionText(doc: string, path: string): string[] {
+  return [
+    'swapInfo.pluginId',
+    'swapInfo.displayName',
+    'swapInfo.supportEmail',
+    'fromAsset.pluginId',
+    'toAsset.pluginId',
+    'payoutAddress',
+    'fiatPlugin.providerId',
+    'fiatPlugin.providerDisplayName',
+    'fiatPlugin.supportEmail',
+    'pluginId',
+    'orderId'
+  ].map(field => `${doc} ->> '${path}.${field}'`)
+}
+
+function swapText(doc: string, path: string): string[] {
+  return [
+    'plugin.pluginId',
+    'plugin.displayName',
+    'plugin.supportEmail',
+    'payoutAddress',
+    'orderId'
+  ].map(field => `${doc} ->> '${path}.${field}'`)
+}
+
+/** What the user typed as a fiat value, as digits. */
+function exchangeAmountText(doc: string, path: string): string {
+  return `(
+    SELECT group_concat(replace(amount.value, '.', ''), ' ')
+      FROM json_each(${doc}, '${path}') asset,
+           json_each(asset.value, '$.metadata.exchangeAmount') amount
+  )`
+}
+
+const identifierText = [
+  'id.txid',
+  listText('c.doc', '$.ourReceiveAddresses'),
+  listText('c.doc', '$.memos', 'value'),
+  listText('c.doc', '$.makeTxParams.spendTargets', 'publicAddress'),
+  listText('c.doc', '$.makeTxParams.spendTargets', 'memo'),
+  listText('m.doc', '$.payees', 'address'),
+  listText('m.doc', '$.payees', 'tag'),
+  ...swapText('c.doc', '$.swapData'),
+  ...swapText('m.doc', '$.swap'),
+  ...actionText('c.doc', '$.chainAction'),
+  ...actionText('c.doc', '$.savedAction'),
+  ...actionText('m.doc', '$.savedAction')
+]
+
+const amountText = [
+  listText('c.doc', '$.nativeAmounts'),
+  exchangeAmountText('c.doc', '$.tokenData'),
+  exchangeAmountText('m.doc', '$.tokens')
+]
 
 /**
  * Rebuilds the searchable text for a transaction.
  *
  * One row per transaction rather than per asset: a search returns
  * transactions, and a user who labelled one asset of a swap expects to find
- * the swap. `group_concat` skips NULLs, so an asset with no note contributes
- * nothing rather than a gap.
+ * the swap. `group_concat` and `concat_ws` skip NULLs, so an asset with no
+ * note contributes nothing rather than a gap.
+ *
+ * Each asset's words are the ones a reader is shown for it: the user's
+ * metadata where the sync-repo document has that asset, and the plugin's
+ * otherwise -- the same rule `mergeTxMeta` applies when it joins the two. A
+ * transaction the user never touched is still found by the name its plugin
+ * gave it.
+ *
+ * A row whose text did not change is left alone. Most writes only move a
+ * block height, and re-tokenizing every address for those would make the
+ * search index the most expensive part of a sync.
  */
 export function reindexSearch(scope?: ReindexScope): string[] {
-  const where =
+  const where = (alias: string): string =>
     scope == null
       ? ''
-      : `WHERE m.wallet_id = ${scope.wallet} AND m.txid = ${scope.txid}`
+      : `AND ${alias}wallet_id = ${scope.wallet} AND ${alias}txid = ${scope.txid}`
+
   const clear =
     scope == null
       ? 'DELETE FROM tx_search_idx;'
       : `DELETE FROM tx_search_idx
-          WHERE wallet_id = ${scope.wallet} AND txid = ${scope.txid};`
+          WHERE wallet_id = ${scope.wallet} AND txid = ${scope.txid}
+            AND NOT EXISTS (SELECT 1 FROM tx_chain WHERE 1 ${where('')})
+            AND NOT EXISTS (SELECT 1 FROM tx_meta WHERE 1 ${where('')});`
 
   return [
     clear,
-    `INSERT INTO tx_search_idx (wallet_id, txid, name, notes, category)
+    `INSERT INTO tx_search_idx (wallet_id, txid, ${searchColumns()})
      SELECT
-       m.wallet_id, m.txid,
-       group_concat(j.value ->> '$.metadata.name', ' '),
-       group_concat(j.value ->> '$.metadata.notes', ' '),
-       group_concat(j.value ->> '$.metadata.category', ' ')
-     FROM tx_meta m, json_each(m.doc, '$.tokens') j
-     ${where}
-     GROUP BY m.wallet_id, m.txid
-     HAVING group_concat(j.value ->> '$.metadata.name', ' ') IS NOT NULL
-         OR group_concat(j.value ->> '$.metadata.notes', ' ') IS NOT NULL
-         OR group_concat(j.value ->> '$.metadata.category', ' ') IS NOT NULL;`
+       id.wallet_id, id.txid, words.name, words.notes, words.category,
+       concat_ws(' ', ${identifierText.join(',\n         ')}),
+       concat_ws(' ', ${amountText.join(',\n         ')})
+     FROM (
+       SELECT wallet_id, txid FROM tx_chain WHERE 1 ${where('')}
+       UNION
+       SELECT wallet_id, txid FROM tx_meta WHERE 1 ${where('')}
+     ) id
+     LEFT JOIN tx_chain c ON c.wallet_id = id.wallet_id AND c.txid = id.txid
+     LEFT JOIN tx_meta m ON m.wallet_id = id.wallet_id AND m.txid = id.txid
+     LEFT JOIN (
+       SELECT
+         wallet_id, txid,
+         group_concat(metadata ->> '$.name', ' ') AS name,
+         group_concat(metadata ->> '$.notes', ' ') AS notes,
+         group_concat(metadata ->> '$.category', ' ') AS category
+       FROM (
+         SELECT m1.wallet_id, m1.txid, j.value -> '$.metadata' AS metadata
+           FROM tx_meta m1, json_each(m1.doc, '$.tokens') j
+          WHERE j.value -> '$.metadata' IS NOT NULL ${where('m1.')}
+         UNION ALL
+         SELECT c1.wallet_id, c1.txid, j.value -> '$.metadata' AS metadata
+           FROM tx_chain c1, json_each(c1.doc, '$.tokenData') j
+          WHERE j.value -> '$.metadata' IS NOT NULL ${where('c1.')}
+            AND NOT EXISTS (
+              SELECT 1 FROM tx_meta m2, json_each(m2.doc, '$.tokens') j2
+               WHERE m2.wallet_id = c1.wallet_id AND m2.txid = c1.txid
+                 AND j2.key = j.key AND j2.value -> '$.metadata' IS NOT NULL
+            )
+       )
+       GROUP BY wallet_id, txid
+     ) words ON words.wallet_id = id.wallet_id AND words.txid = id.txid
+     WHERE 1
+     ON CONFLICT (wallet_id, txid) DO UPDATE SET
+       ${SEARCH_COLUMNS.map(c => `${c} = excluded.${c}`).join(', ')}
+     WHERE ${SEARCH_COLUMNS.map(
+       c => `tx_search_idx.${c} IS NOT excluded.${c}`
+     ).join(' OR ')};`
   ]
 }
 
@@ -435,11 +565,9 @@ function makeTrigger(
 ): string {
   const row = event === 'DELETE' ? 'OLD' : 'NEW'
   const scope = { wallet: `${row}.wallet_id`, txid: `${row}.txid` }
-  const body = [
-    ...reindexAssets(scope),
-    // Only metadata carries words; chain data has none.
-    ...(table === 'tx_meta' ? reindexSearch(scope) : [])
-  ]
+  // Both documents carry words -- the user's, and the plugin's own -- so
+  // either one changing rebuilds the transaction's text:
+  const body = [...reindexAssets(scope), ...reindexSearch(scope)]
   return `
 CREATE TRIGGER ${name} AFTER ${event} ON ${table} BEGIN
   ${body.join('\n  ')}

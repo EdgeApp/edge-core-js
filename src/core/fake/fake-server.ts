@@ -1,4 +1,5 @@
 import { asMaybe, asObject } from 'cleaners'
+import { base16 } from 'rfc4648'
 import {
   FetchRequest,
   HttpRequest,
@@ -37,6 +38,7 @@ import {
   wasUsernameInfoPayload
 } from '../../types/server-cleaners'
 import { LoginRequestBody, MessagesPayload } from '../../types/server-types'
+import { sha256 } from '../../util/crypto/hashes'
 import { checkTotp } from '../../util/crypto/hotp'
 import { verifyData } from '../../util/crypto/verify'
 import { utf8 } from '../../util/encoding'
@@ -589,6 +591,16 @@ const vouchersRoute = withLogin2(async request => {
   return payloadResponse(wasLoginPayload(makeLoginPayload(db, login)))
 })
 
+const deleteLoginRoute = withLogin2(request => {
+  const { db, login } = request
+  const remove = (login: DbLogin): void => {
+    for (const child of db.getLoginsByParent(login)) remove(child)
+    db.logins = db.logins.filter(other => other !== login)
+  }
+  remove(login)
+  return statusResponse()
+})
+
 // lobby: ------------------------------------------------------------------
 
 const handleMissingLobby: Serverlet<LobbyIdRequest> = request =>
@@ -698,8 +710,14 @@ const withRepo =
   }
 
 const storeReadRoute = withRepo(request => {
-  const { repo } = request
-  return jsonResponse({ changes: wasEdgeRepoDump(repo) })
+  const { path, repo } = request
+  const reply = makeStoreReply(repo)
+
+  // A client that is up to date has nothing to download:
+  const lastHash = path.split('/')[5]
+  return jsonResponse(
+    lastHash === reply.hash ? { changes: {}, hash: reply.hash } : reply
+  )
 })
 
 const storeUpdateRoute = withRepo(request => {
@@ -708,11 +726,18 @@ const storeUpdateRoute = withRepo(request => {
   for (const change of Object.keys(changes)) {
     repo[change] = changes[change]
   }
-  return jsonResponse({
-    changes: wasEdgeRepoDump(repo),
-    hash: '1111111111111111111111111111111111111111'
-  })
+  return jsonResponse(makeStoreReply(repo))
 })
+
+/** The whole repo, with a hash that follows its contents. */
+function makeStoreReply(repo: EdgeRepoDump): {
+  changes: unknown
+  hash: string
+} {
+  const changes = wasEdgeRepoDump(repo)
+  const hash = base16.stringify(sha256(utf8.parse(JSON.stringify(changes))))
+  return { changes, hash: hash.slice(0, 40).toLowerCase() }
+}
 
 const asStoreBody = asObject({
   changes: asObject(asEdgeBox)
@@ -743,6 +768,9 @@ const urls: Serverlet<DbRequest> = pickPath(
     '/api/v2/login/create/?': pickMethod({
       POST: withApiKey(createLoginRoute),
       PUT: withApiKey(createLoginRoute)
+    }),
+    '/api/v2/login/delete/?': pickMethod({
+      POST: withApiKey(deleteLoginRoute)
     }),
     '/api/v2/login/keys/?': pickMethod({
       POST: withApiKey(addKeysRoute)

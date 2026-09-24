@@ -1,18 +1,24 @@
 import { base64 } from 'rfc4648'
 
-import { EdgeWalletInfo } from '../../types/types'
+import { EdgeLog, EdgeWalletInfo } from '../../types/types'
 import { hmacSha256 } from '../../util/crypto/hashes'
 import { base58, utf8 } from '../../util/encoding'
 import { asEdgeStorageKeys } from '../login/storage-keys'
-import { EdgeInternalIo, EdgeSqlDriver } from './db-driver'
+import {
+  EdgeInternalIo,
+  EdgeSqlDriver,
+  isDamagedDatabaseError
+} from './db-driver'
 import { reindexStale } from './db-index'
-import { prepareDatabase } from './db-open'
+import { DirtyTxMeta, prepareDatabase, readDirtyTxMetaRows } from './db-open'
+import { readDefaultIsoFiat } from './fiat-materialize'
 import {
   EdgeRateCache,
   openRateCache,
   RATE_DATABASE_NAME,
   RATE_SCHEMA
 } from './rate-cache'
+import { restoreTxsAside } from './tx-aside'
 
 /**
  * One database file per account, opened on login and closed on logout.
@@ -31,8 +37,27 @@ export interface EdgeTxRef {
   txid: string
 }
 
+/**
+ * Where an account's rows are going for this login.
+ *
+ * - `file` is the account's own database, which the next login reopens.
+ * - `temporary` is a file with a key nobody keeps, deleted at logout.
+ * - `none` means there is no SQL at all. The account still opens, so the
+ *   user can reach their keys, but no engine can start.
+ */
+export type EdgeAccountDatabaseStorage = 'file' | 'temporary' | 'none'
+
 export interface EdgeAccountDatabase {
   driver: EdgeSqlDriver
+  storage: EdgeAccountDatabaseStorage
+  /** The file's name, if there is a file. */
+  name?: string
+  /** Why this is not the account's own file, when a failure is the reason. */
+  openError?: unknown
+  /** What went wrong while opening without stopping it, for the login log. */
+  openWarnings: string[]
+  /** The currency fiat amounts are in, if the user has picked one. */
+  defaultIsoFiat: string | undefined
   /**
    * The device's rate cache, on its own connection.
    *
@@ -55,6 +80,9 @@ export interface EdgeAccountDatabase {
    */
   changed: (refs: EdgeTxRef[]) => void
   onChanged: (f: (refs: EdgeTxRef[]) => void) => () => void
+
+  /** Whether fiat amounts are still being filled in. */
+  fiatBackfill: EdgeBackfillFlag
 
   close: () => Promise<void>
 }
@@ -106,14 +134,199 @@ function makeChangeNotifier(): Pick<
   }
 }
 
+/** Whether a backfill is running, told to whoever listens. */
+export interface EdgeBackfillFlag {
+  get: () => boolean
+  set: (backfilling: boolean) => void
+  onChange: (f: (backfilling: boolean) => void) => () => void
+}
+
+function makeBackfillFlag(): EdgeBackfillFlag {
+  const listeners = new Set<(backfilling: boolean) => void>()
+  let current = false
+
+  return {
+    get: () => current,
+    set(backfilling) {
+      if (backfilling === current) return
+      current = backfilling
+      for (const listener of listeners) listener(backfilling)
+    },
+    onChange(f) {
+      listeners.add(f)
+      return () => listeners.delete(f)
+    }
+  }
+}
+
 /**
- * Every database currently open, keyed by account id.
+ * Every database currently open, under a key unique to its open.
  *
- * The core reaches an account's database through the pixie output; this map
- * exists so tests can reach it too, since the `EdgeAccount` they hold is a
- * yaob bridge with no path back to core internals.
+ * The core reaches an account's database through `getAccountDatabase`; this
+ * map exists so tests can reach it too, since the `EdgeAccount` they hold is
+ * a yaob bridge with no path back to core internals. Not keyed by account id,
+ * because every context numbers its logins from zero.
  */
 export const openAccountDatabases = new Map<string, EdgeAccountDatabase>()
+let openCount = 0
+
+/** One account's open, from the moment it starts until logout. */
+interface OpenEntry {
+  promise: Promise<EdgeAccountDatabase | null>
+
+  /**
+   * Set before `promise` resolves, so every continuation of that promise
+   * finds it here -- which is what lets a synchronous getter answer without
+   * caring which awaiter ran first.
+   */
+  handle: EdgeAccountDatabase | null
+
+  /** Where `openAccountDatabases` lists it. */
+  key: string
+}
+
+/**
+ * The opens in flight or done, per context and then per account.
+ *
+ * Per context first, because account ids are only unique within one: every
+ * context counts its logins from zero, and a test process runs several.
+ */
+const openEntries = new WeakMap<EdgeInternalIo, Map<string, OpenEntry>>()
+
+/** Anything that carries the context's `io`: an API input, a pixie input. */
+interface IoInput {
+  readonly props: { readonly io: EdgeInternalIo }
+}
+
+/** One that can also say what went wrong after the account is gone. */
+interface LogInput extends IoInput {
+  readonly props: { readonly io: EdgeInternalIo; readonly log: EdgeLog }
+}
+
+function entriesFor(io: EdgeInternalIo): Map<string, OpenEntry> {
+  let entries = openEntries.get(io)
+  if (entries == null) {
+    entries = new Map()
+    openEntries.set(io, entries)
+  }
+  return entries
+}
+
+/**
+ * Opens an account's database, once per login.
+ *
+ * Both the login task and the pixie that owns the close await this, and get
+ * the same open. It resolves `null` only when the account logged out while it
+ * was opening, in which case the handle it opened has already been closed
+ * again, since nothing is left to own it.
+ */
+export function openAccountDatabaseOnce(
+  ai: LogInput,
+  accountWalletInfo: EdgeWalletInfo,
+  accountId: string,
+  opts: OpenAccountDatabaseOptions = {}
+): Promise<EdgeAccountDatabase | null> {
+  const { io } = ai.props
+  const entries = entriesFor(io)
+  const existing = entries.get(accountId)
+  if (existing != null) return existing.promise
+
+  const entry: OpenEntry = {
+    promise: Promise.resolve(null),
+    handle: null,
+    key: `${accountId}#${++openCount}`
+  }
+  entry.promise = openAccountDatabase(io, accountWalletInfo, opts).then(
+    async database => {
+      if (entries.get(accountId) !== entry) {
+        await database.close().catch(logCloseError(ai))
+        return null
+      }
+      entry.handle = database
+      openAccountDatabases.set(entry.key, database)
+      return database
+    }
+  )
+  entries.set(accountId, entry)
+  return entry.promise
+}
+
+/**
+ * An account's open database.
+ *
+ * The account is emitted only after its database opens, so nothing that
+ * reaches here from an account API can find it missing. Throwing rather than
+ * returning `undefined` is what makes a read that somehow gets here early a
+ * visible bug instead of a silently empty answer.
+ */
+export function getAccountDatabase(
+  ai: IoInput,
+  accountId: string
+): EdgeAccountDatabase {
+  const handle = entriesFor(ai.props.io).get(accountId)?.handle
+  if (handle == null) throw new Error('Account database is not open')
+  return handle
+}
+
+/**
+ * An account's open database, or `undefined` once it has closed.
+ *
+ * For the one reader that runs during logout itself; everything else uses
+ * `getAccountDatabase`, where a missing database is a bug worth throwing on.
+ */
+export function findAccountDatabase(
+  ai: IoInput,
+  accountId: string
+): EdgeAccountDatabase | undefined {
+  return entriesFor(ai.props.io).get(accountId)?.handle ?? undefined
+}
+
+/**
+ * Ends an account's database, for logout.
+ *
+ * An open still in flight is not waited for: removing its entry is what tells
+ * it, when it finishes, that nothing owns it any more.
+ */
+export function closeAccountDatabase(ai: LogInput, accountId: string): void {
+  const entries = entriesFor(ai.props.io)
+  const entry = entries.get(accountId)
+  if (entry == null) return
+  entries.delete(accountId)
+  const { handle } = entry
+  if (handle == null) return
+  openAccountDatabases.delete(entry.key)
+  handle.close().catch(logCloseError(ai))
+}
+
+/**
+ * Reports a failure to close a database nobody is waiting for. A close can
+ * also delete the file, so a failure means one may still be on the device.
+ */
+const logCloseError =
+  (ai: LogInput) =>
+  (error: unknown): void => {
+    ai.props.log.error(`Cannot close an account database: ${String(error)}`)
+  }
+
+/**
+ * Makes logout remove the account's file, for an account deleted from the
+ * server. The file is still in use until then.
+ */
+export function deleteAccountDatabaseOnLogout(
+  ai: IoInput,
+  accountId: string,
+  accountWalletInfo: EdgeWalletInfo
+): void {
+  const { io } = ai.props
+  const handle = findAccountDatabase(ai, accountId)
+  if (handle == null) return
+  const { close } = handle
+  handle.close = async () => {
+    await close()
+    // By name, since a login on a temporary database still has this file:
+    await io.deleteSqlDatabase?.(accountDatabaseName(accountWalletInfo.id))
+  }
+}
 
 /** The database name for an account, from its storage wallet id. */
 export function accountDatabaseName(accountWalletId: string): string {
@@ -125,94 +338,246 @@ export function accountDatabaseName(accountWalletId: string): string {
  *
  * Derived from the same `dataKey` that protects the account's sync repo, so
  * the local cache is no weaker than the encrypted files it caches, and so
- * there is no second secret to store, back up or rotate. Naming the
- * derivation follows `hashStorageWalletFilename`.
+ * there is no second secret to store, back up or rotate.
+ *
+ * The `dataKey` is the message here and the constant is the HMAC key, the way
+ * `infoKey` is derived. The other way around is `hashStorageWalletFilename`,
+ * which names repo files after strings a plugin chooses, so a plugin could
+ * publish that value as a file name.
  */
 export function accountDatabaseKey(
   accountWalletInfo: EdgeWalletInfo
 ): Uint8Array {
   const { dataKey } = asEdgeStorageKeys(accountWalletInfo.keys)
-  return hmacSha256(utf8.parse('txDatabase'), dataKey)
+  return hmacSha256(dataKey, utf8.parse('txDatabase'))
+}
+
+export interface OpenAccountDatabaseOptions {
+  /** Leaves the account's file alone and uses a temporary one instead. */
+  temporary?: boolean
 }
 
 /**
- * Opens an account's database.
+ * Opens an account's database, whatever state the device is in.
  *
- * The database holds nothing that cannot be rebuilt, so a file that will not
- * open is deleted and recreated rather than repaired -- which also covers the
- * one case that has no other remedy, a file left behind by a previous
- * installation whose key is gone.
+ * A login never fails here, because the account's keys are not in this file
+ * and a user locked out by a cache cannot reach their money. The choices, in
+ * order:
  *
- * A caller that gets `undefined` has a platform with no SQL driver.
+ * 1. The account's own file. One that is damaged, or left behind by an
+ *    installation whose key is gone, is deleted and recreated.
+ * 2. A temporary file, when the real one fails for any other reason. The real
+ *    one is not touched, so a passing problem costs one login its cache.
+ * 3. No storage at all. Every query rejects with the original error, which is
+ *    what each engine then reports.
  */
 export async function openAccountDatabase(
   io: EdgeInternalIo,
-  accountWalletInfo: EdgeWalletInfo
-): Promise<EdgeAccountDatabase | undefined> {
-  const { makeSqlDriver, deleteSqlDatabase } = io
-  if (makeSqlDriver == null) return undefined
+  accountWalletInfo: EdgeWalletInfo,
+  opts: OpenAccountDatabaseOptions = {}
+): Promise<EdgeAccountDatabase> {
+  let openError: unknown
+  const salvage: Salvage = { rescued: [], warnings: [] }
 
-  const name = accountDatabaseName(accountWalletInfo.id)
-  const key = accountDatabaseKey(accountWalletInfo)
-
-  const open = async (): Promise<EdgeAccountDatabase> => {
-    const driver = await makeSqlDriver(name, key)
+  if (opts.temporary !== true) {
     try {
-      // This is also what proves the key was right: the codec only reports a
-      // bad key when something reads a page, so an open on its own has not
-      // established anything yet.
-      await prepareDatabase(driver)
-      const reindexed = await reindexStale(driver)
-      const notifier = makeChangeNotifier()
-
-      /*
-       * The rate cache is shared and optional. An account that cannot open it
-       * works exactly as before, minus fiat amounts -- so a failure here is
-       * logged by the caller rather than failing a login.
-       */
-      let rates: EdgeRateCache | undefined
-      try {
-        rates = await openRateCache(io)
-        if (rates != null) await driver.attach(RATE_DATABASE_NAME, RATE_SCHEMA)
-      } catch (error) {
-        await rates?.close().catch(() => undefined)
-        rates = undefined
-      }
-
-      return {
-        driver,
-        rateDriver: rates?.driver,
-        reindexed,
-        changed: notifier.changed,
-        onChanged: notifier.onChanged,
-        close: async () => {
-          notifier.stop()
-          await driver.close()
-          await rates?.close().catch(() => undefined)
-        }
-      }
-    } catch (error) {
-      // Do not leak the handle when the check is what failed:
-      await driver.close().catch(() => undefined)
-      throw error
+      return await openAccountFile(io, accountWalletInfo, salvage)
+    } catch (error: unknown) {
+      openError = error
     }
   }
 
   try {
-    return await open()
-  } catch (error) {
-    if (deleteSqlDatabase == null) throw error
-    await deleteSqlDatabase(name)
-    return await open()
+    const database = await openTemporaryFile(io, accountWalletInfo, salvage)
+    return { ...database, openError }
+  } catch (error: unknown) {
+    const database = makeMissingDatabase(openError ?? error)
+    database.openWarnings.push(...salvage.warnings)
+    if (openError != null) {
+      database.openWarnings.push(
+        `cannot open a temporary database either: ${String(error)}`
+      )
+    }
+    return database
   }
 }
 
-/** Removes an account's database, for account deletion. */
-export async function deleteAccountDatabase(
+/**
+ * What came out of a damaged file. The temporary database gets it when the
+ * account's own file cannot be recreated either.
+ */
+interface Salvage {
+  /** Metadata edits that never reached the sync repo. */
+  rescued: DirtyTxMeta[]
+  warnings: string[]
+}
+
+/** Opens the account's own file, recreating it only if it is damaged. */
+async function openAccountFile(
   io: EdgeInternalIo,
-  accountWalletId: string
-): Promise<void> {
+  accountWalletInfo: EdgeWalletInfo,
+  salvage: Salvage
+): Promise<EdgeAccountDatabase> {
   const { deleteSqlDatabase } = io
-  if (deleteSqlDatabase == null) return
-  await deleteSqlDatabase(accountDatabaseName(accountWalletId))
+  const name = accountDatabaseName(accountWalletInfo.id)
+  const key = accountDatabaseKey(accountWalletInfo)
+
+  // Metadata edits that never reached the sync repo exist only in this file,
+  // so whatever is still readable follows the user into the new one:
+  const { warnings } = salvage
+  try {
+    return await openPreparedFile(io, name, key, {
+      async onError(driver, error) {
+        if (!isDamagedDatabaseError(error)) return
+        try {
+          salvage.rescued = await readDirtyTxMetaRows(driver)
+        } catch (error: unknown) {
+          warnings.push(`cannot rescue unsynced metadata: ${String(error)}`)
+        }
+      }
+    })
+  } catch (error: unknown) {
+    if (deleteSqlDatabase == null || !isDamagedDatabaseError(error)) throw error
+    warnings.unshift(
+      `recreating a damaged database, with ${salvage.rescued.length} metadata ` +
+        `edits rescued: ${String(error)}`
+    )
+    await deleteSqlDatabase(name)
+    const { rescued } = salvage
+    const database = await openPreparedFile(io, name, key, { rescued })
+    database.openWarnings.unshift(...warnings)
+    return database
+  }
+}
+
+let temporaryCount = 0
+
+/**
+ * Opens a file that lasts one login.
+ *
+ * Its key is random and never stored. The name counts up from one in each
+ * process, so a file that a crash left behind is replaced by a later login
+ * rather than joined by another.
+ */
+async function openTemporaryFile(
+  io: EdgeInternalIo,
+  accountWalletInfo: EdgeWalletInfo,
+  salvage: Salvage
+): Promise<EdgeAccountDatabase> {
+  const { deleteSqlDatabase } = io
+  const { rescued, warnings } = salvage
+  const name = `${accountDatabaseName(
+    accountWalletInfo.id
+  )}-temporary${++temporaryCount}`
+
+  if (deleteSqlDatabase != null) await deleteSqlDatabase(name)
+  const database = await openPreparedFile(io, name, io.random(32), { rescued })
+  database.openWarnings.unshift(...warnings)
+  const { close } = database
+  database.storage = 'temporary'
+  database.close = async () => {
+    await close()
+    if (deleteSqlDatabase != null) await deleteSqlDatabase(name)
+  }
+  return database
+}
+
+/** Stands in for a database on a device that cannot open one. */
+function makeMissingDatabase(openError: unknown): EdgeAccountDatabase {
+  const notifier = makeChangeNotifier()
+  const refuse = async (): Promise<never> => {
+    throw new Error(`Cannot open the account database: ${String(openError)}`)
+  }
+  return {
+    driver: {
+      attach: refuse,
+      batch: refuse,
+      close: async () => {},
+      exec: refuse,
+      query: refuse,
+      queryScoped: refuse
+    },
+    storage: 'none',
+    openError,
+    openWarnings: [],
+    defaultIsoFiat: undefined,
+    reindexed: [],
+    changed: notifier.changed,
+    onChanged: notifier.onChanged,
+    fiatBackfill: makeBackfillFlag(),
+    close: async () => notifier.stop()
+  }
+}
+
+async function openPreparedFile(
+  io: EdgeInternalIo,
+  name: string,
+  key: Uint8Array,
+  opts: {
+    /** Runs on a failure, before the connection closes. */
+    onError?: (driver: EdgeSqlDriver, error: unknown) => Promise<void>
+    /** Metadata to start the database with. */
+    rescued?: DirtyTxMeta[]
+  } = {}
+): Promise<EdgeAccountDatabase> {
+  const { makeSqlDriver } = io
+  if (makeSqlDriver == null) throw new Error('no SQL driver')
+
+  const driver = await makeSqlDriver(name, key)
+  try {
+    // This is also what proves the key was right: the codec only reports a
+    // bad key when something reads a page, so an open on its own has not
+    // established anything yet.
+    await prepareDatabase(driver, opts.rescued)
+    const reindexed = await reindexStale(driver)
+    const defaultIsoFiat = await readDefaultIsoFiat(driver)
+    const notifier = makeChangeNotifier()
+    const openWarnings: string[] = []
+
+    // The rows stay where they are when this fails, for the next login:
+    try {
+      await restoreTxsAside(driver)
+    } catch (error: unknown) {
+      if (isDamagedDatabaseError(error)) throw error
+      openWarnings.push(`cannot undo an interrupted resync: ${String(error)}`)
+    }
+
+    /*
+     * The rate cache is shared and optional. An account that cannot open it
+     * works exactly as before, minus fiat amounts -- so a failure here is
+     * logged by the caller rather than failing a login.
+     */
+    let rates: EdgeRateCache | undefined
+    try {
+      rates = await openRateCache(io, warning => openWarnings.push(warning))
+      if (rates != null) await driver.attach(RATE_DATABASE_NAME, RATE_SCHEMA)
+    } catch (error: unknown) {
+      openWarnings.push(`no fiat rates this session: ${String(error)}`)
+      await rates?.close().catch(() => undefined)
+      rates = undefined
+    }
+
+    return {
+      driver,
+      storage: 'file',
+      name,
+      rateDriver: rates?.driver,
+      openWarnings,
+      defaultIsoFiat,
+      reindexed,
+      changed: notifier.changed,
+      onChanged: notifier.onChanged,
+      fiatBackfill: makeBackfillFlag(),
+      close: async () => {
+        notifier.stop()
+        await driver.close()
+        await rates?.close().catch(() => undefined)
+      }
+    }
+  } catch (error: unknown) {
+    await opts.onError?.(driver, error)
+    // Do not leak the handle when the check is what failed:
+    await driver.close().catch(() => undefined)
+    throw error
+  }
 }

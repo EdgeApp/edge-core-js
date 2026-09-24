@@ -1,4 +1,5 @@
 import { expect } from 'chai'
+import { asArray, asJSON, asObject, asOptional, asString } from 'cleaners'
 import { rmSync } from 'fs'
 import { describe, it } from 'mocha'
 import { tmpdir } from 'os'
@@ -7,6 +8,7 @@ import { join } from 'path'
 import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { prepareDatabase } from '../../../src/core/db/db-open'
 import {
+  materializeFiat,
   saveTokens,
   writeDefaultIsoFiat
 } from '../../../src/core/db/fiat-materialize'
@@ -16,7 +18,12 @@ import {
   RATE_SCHEMA,
   saveRates
 } from '../../../src/core/db/rate-cache'
-import { rateBucket, RATES_BATCH_SIZE } from '../../../src/core/db/rate-client'
+import {
+  fetchRates,
+  rateBucket,
+  rateRequestDate,
+  RATES_BATCH_SIZE
+} from '../../../src/core/db/rate-client'
 import { fillFiatAmounts, findRateGaps } from '../../../src/core/db/rate-fill'
 import { saveTxs } from '../../../src/core/db/tx-writer'
 import { makeNodeIo } from '../../../src/index'
@@ -91,33 +98,66 @@ async function setup(): Promise<Fixture> {
   }
 }
 
-/** A rate server that answers everything it is asked, and counts requests. */
-function makeFakeServer(): {
+const asRatesRequest = asJSON(
+  asObject({
+    targetFiat: asString,
+    crypto: asArray(
+      asObject({
+        isoDate: asString,
+        asset: asObject({
+          pluginId: asString,
+          tokenId: asOptional(asString)
+        })
+      })
+    )
+  })
+)
+
+/**
+ * Answers the way the live `/v3/rates` does: under `crypto`, echoing each
+ * question, with the `rate` left out when there is none. A currency spelled
+ * `iso:USD` is one it has no rates for.
+ */
+function makeRatesReply(
+  request: ReturnType<typeof asRatesRequest>,
+  unpriced: string[] = []
+): unknown {
+  const { crypto, targetFiat } = request
+  return {
+    targetFiat,
+    crypto: crypto.map(({ asset, isoDate }) => {
+      const hasRate =
+        /^[A-Z]{3}$/.test(targetFiat) && !unpriced.includes(asset.pluginId)
+      return hasRate ? { isoDate, asset, rate: 68000 } : { isoDate, asset }
+    }),
+    fiat: []
+  }
+}
+
+interface FakeServer {
   fetch: EdgeFetchFunction
   requests: number
   assets: number
-} {
-  const state = { requests: 0, assets: 0 }
-  const fetch: EdgeFetchFunction = async (uri, opts) => {
+  dates: string[]
+}
+
+/** A rate server that counts what it is asked. */
+function makeFakeServer(opts: { unpriced?: string[] } = {}): FakeServer {
+  const state = { requests: 0, assets: 0, dates: new Array<string>() }
+  const fetch: EdgeFetchFunction = async (uri, fetchOpts) => {
     state.requests++
-    const body: { crypto: unknown[] } = JSON.parse(
-      String(opts?.body ?? '{"crypto":[]}')
-    )
+    const body = asRatesRequest(String(fetchOpts?.body))
     state.assets += body.crypto.length
+    state.dates.push(...body.crypto.map(entry => entry.isoDate))
     return {
       ok: true,
       status: 200,
-      json: async () => ({
-        data: (body.crypto as any[]).map(entry => ({
-          isoDate: entry.isoDate,
-          asset: entry.asset,
-          rate: 68000
-        }))
-      })
+      json: async () => makeRatesReply(body, opts.unpriced)
     } as any
   }
   return {
     fetch,
+    dates: state.dates,
     get requests() {
       return state.requests
     },
@@ -136,6 +176,14 @@ describe('rate buckets', function () {
     const now = 1717243500
     expect(rateBucket(1717243499, now)).equals(1717243440)
     expect(rateBucket(1717000000, now)).equals(1717000000 - (1717000000 % 300))
+  })
+
+  it('asks about a rounded time, not the transaction time', function () {
+    const date = NOON + 2 * HOUR + 1234
+    expect(rateRequestDate(date, date + HOUR)).equals(date - (date % 300))
+    expect(rateRequestDate(date, date + 2 * DAY)).equals(NOON + 2 * HOUR)
+    // 14:20 is nearer to noon than to midnight:
+    expect(rateRequestDate(date, date + 60 * DAY)).equals(NOON)
   })
 })
 
@@ -232,6 +280,65 @@ describe('rate fill', function () {
     }
   })
 
+  it('reports a transaction whose other asset only paid a fee', async function () {
+    const fixture = await setup()
+    try {
+      // The fee is in the chain's own asset, which has no amount of its own
+      // and so never gets a fiat one:
+      await saveTokens(fixture.driver, [
+        {
+          pluginId: 'bitcoin',
+          tokenId: 'token',
+          currencyCode: 'TOKEN',
+          multiplier: '100'
+        }
+      ])
+      await saveTxs(fixture.driver, [
+        {
+          ...makeTx('tx1', NOON),
+          nativeAmounts: new Map([['token', '-100']]),
+          networkFees: new Map([[null, '10']])
+        }
+      ])
+      const fill = async (): Promise<string[]> => {
+        const result = await fillFiatAmounts({
+          driver: fixture.driver,
+          rateDriver: fixture.rateDriver,
+          fetch: makeFakeServer().fetch,
+          server: 'https://rates.example',
+          now: NOON + 365 * DAY
+        })
+        return result.changed.map(row => row.txid)
+      }
+      expect(await fill()).deep.equals(['tx1'])
+      expect(await fill()).deep.equals([])
+      // Nothing is left that a rate could fill:
+      expect(
+        await materializeFiat(fixture.driver, { now: NOON + 365 * DAY })
+      ).deep.equals({ fromUser: 0, fromRates: 0 })
+    } finally {
+      await fixture.driver.close()
+      await fixture.rateDriver.close()
+      fixture.close()
+    }
+  })
+
+  it('gives up on a server that never answers', async function () {
+    const errors: unknown[] = []
+    const rates = await fetchRates(
+      (async () => await new Promise(() => {})) as any,
+      {
+        server: 'https://rates.example',
+        targetFiat: 'iso:USD',
+        requests: [{ pluginId: 'bitcoin', tokenId: null, date: NOON }],
+        timeoutMs: 5,
+        onError: error => errors.push(error)
+      }
+    )
+    expect(rates).deep.equals([])
+    expect(errors.map(String)).deep.equals(['Error: Timeout of 5ms exceeded'])
+  })
+
   it('survives a server that refuses', async function () {
     const fixture = await setup()
     try {
@@ -241,7 +348,11 @@ describe('rate fill', function () {
       const result = await fillFiatAmounts({
         driver: fixture.driver,
         rateDriver: fixture.rateDriver,
-        fetch: (async () => ({ ok: false, status: 503 })) as any,
+        fetch: (async () => ({
+          ok: false,
+          status: 503,
+          text: async () => 'Down for repairs'
+        })) as any,
         server: 'https://rates.example',
         now: NOON + 365 * DAY,
         onError: error => errors.push(error)
@@ -250,7 +361,10 @@ describe('rate fill', function () {
       // A missing rate is a blank amount, which the next pass retries. It is
       // never an error the user sees.
       expect(result.rates).equals(0)
-      expect(errors.length).equals(1)
+      expect(errors.map(String)).deep.equals([
+        'Error: Rate server said 503 for requests 1 to 1 of 1: Down for repairs'
+      ])
+      expect(result.complete).equals(false)
       expect(
         await fixture.driver.query('SELECT fiat_amount FROM tx_asset_idx')
       ).deep.equals([{ fiat_amount: null }])
@@ -281,7 +395,7 @@ describe('rate fill', function () {
           fetch: server.fetch,
           server: 'https://rates.example'
         })
-      ).deep.equals({ rates: 0, changed: [] })
+      ).deep.equals({ rates: 0, changed: [], complete: true })
       expect(server.requests).equals(0)
 
       await driver.close()
@@ -322,5 +436,209 @@ describe('rate fill', function () {
       await fixture.rateDriver.close()
       fixture.close()
     }
+  })
+
+  async function fill(
+    fixture: Fixture,
+    server: FakeServer,
+    opts: Partial<Parameters<typeof fillFiatAmounts>[0]> = {}
+  ): ReturnType<typeof fillFiatAmounts> {
+    return await fillFiatAmounts({
+      driver: fixture.driver,
+      rateDriver: fixture.rateDriver,
+      fetch: server.fetch,
+      server: 'https://rates.example',
+      now: NOON + 365 * DAY,
+      ...opts
+    })
+  }
+
+  async function withFixture(
+    f: (fixture: Fixture) => Promise<void>
+  ): Promise<void> {
+    const fixture = await setup()
+    try {
+      await f(fixture)
+    } finally {
+      await fixture.driver.close()
+      await fixture.rateDriver.close()
+      fixture.close()
+    }
+  }
+
+  const readAmounts = async (
+    fixture: Fixture
+  ): Promise<Array<number | null>> => {
+    const rows = await fixture.driver.query<{ fiat_amount: number | null }>(
+      'SELECT fiat_amount FROM tx_asset_idx ORDER BY txid'
+    )
+    return rows.map(row => row.fiat_amount)
+  }
+
+  it('fills from rates another account already fetched', async function () {
+    await withFixture(async fixture => {
+      await saveRates(fixture.rateDriver, [
+        {
+          pluginId: 'bitcoin',
+          tokenId: null,
+          fiatCode: 'iso:USD',
+          bucket: NOON,
+          rate: 68000
+        }
+      ])
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+
+      const server = makeFakeServer()
+      expect(await fill(fixture, server)).deep.equals({
+        rates: 0,
+        changed: [{ walletId: 'W1', txid: 'tx1' }],
+        complete: true
+      })
+      expect(server.requests).equals(0)
+      expect(await readAmounts(fixture)).deep.equals([68000])
+    })
+  })
+
+  it('never sends or stores the time of an old transaction', async function () {
+    await withFixture(async fixture => {
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON + 1234)])
+      const server = makeFakeServer()
+      await fill(fixture, server)
+
+      expect(server.dates).deep.equals([new Date(NOON * 1000).toISOString()])
+      expect(
+        await fixture.rateDriver.query('SELECT bucket FROM fiat_rate')
+      ).deep.equals([{ bucket: NOON }])
+      expect(await readAmounts(fixture)).deep.equals([68000])
+    })
+  })
+
+  it('registers an asset nobody has registered', async function () {
+    await withFixture(async fixture => {
+      const tx = makeTx('tx1', NOON)
+      tx.pluginId = 'litecoin'
+      await saveTxs(fixture.driver, [tx])
+
+      const server = makeFakeServer()
+      await fill(fixture, server)
+      // An amount cannot be worked out without the multiplier, so asking for
+      // the rate would be a wasted request:
+      expect(server.requests).equals(0)
+
+      const asked: unknown[] = []
+      const result = await fill(fixture, server, {
+        lookupToken(pluginId, tokenId) {
+          asked.push([pluginId, tokenId])
+          return { currencyCode: 'LTC', multiplier: '10000000' }
+        }
+      })
+      expect(asked).deep.equals([['litecoin', null]])
+      expect(result.changed.length).equals(1)
+      expect(await readAmounts(fixture)).deep.equals([680000])
+    })
+  })
+
+  it('stops asking about an asset with no rate', async function () {
+    await withFixture(async fixture => {
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+      const server = makeFakeServer({ unpriced: ['bitcoin'] })
+      const missing = new Set<string>()
+
+      const first = await fill(fixture, server, { missing })
+      expect(first).deep.equals({ rates: 0, changed: [], complete: true })
+      expect(server.requests).equals(1)
+      await fill(fixture, server, { missing })
+      expect(server.requests).equals(1)
+
+      // Another currency is another question:
+      await writeDefaultIsoFiat(fixture.driver, 'iso:EUR')
+      await fill(fixture, server, { missing })
+      expect(server.requests).equals(2)
+    })
+  })
+
+  it('asks again about a rate that may only be late', async function () {
+    await withFixture(async fixture => {
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+      const server = makeFakeServer({ unpriced: ['bitcoin'] })
+      const missing = new Set<string>()
+      await fill(fixture, server, { missing, now: NOON + HOUR })
+      await fill(fixture, server, { missing, now: NOON + HOUR })
+      expect(server.requests).equals(2)
+    })
+  })
+
+  it('says when there is more to fill', async function () {
+    await withFixture(async fixture => {
+      await saveTxs(fixture.driver, [
+        makeTx('tx1', NOON),
+        makeTx('tx2', NOON - 10 * DAY)
+      ])
+      const server = makeFakeServer()
+      let fetches = 0
+      const opts = { limit: 1, onFetch: () => ++fetches }
+
+      // Newest first, one question at a time:
+      expect((await fill(fixture, server, opts)).complete).equals(false)
+      expect(await readAmounts(fixture)).deep.equals([68000, null])
+      await fill(fixture, server, opts)
+      expect(await readAmounts(fixture)).deep.equals([68000, 68000])
+      expect((await fill(fixture, server, opts)).complete).equals(true)
+      expect(fetches).equals(2)
+    })
+  })
+
+  it('is not done when the currency changes under it', async function () {
+    await withFixture(async fixture => {
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+      const server = makeFakeServer()
+      const result = await fill(fixture, server, {
+        async fetch(uri, opts) {
+          await writeDefaultIsoFiat(fixture.driver, 'iso:EUR')
+          return await server.fetch(uri, opts)
+        }
+      })
+      // The dollar rates that came back must not become euro amounts:
+      expect(result.complete).equals(false)
+      expect(await readAmounts(fixture)).deep.equals([null])
+    })
+  })
+
+  it('is not done when the currency changes on its last read', async function () {
+    await withFixture(async fixture => {
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+      let blankReads = 0
+      const driver: EdgeSqlDriver = {
+        ...fixture.driver,
+        async query(sql: string, params?: any): Promise<any> {
+          const isBlankRead = sql.includes('SELECT wallet_id, txid, token_id')
+          if (isBlankRead && ++blankReads === 2) {
+            await writeDefaultIsoFiat(fixture.driver, 'iso:EUR')
+          }
+          return await fixture.driver.query(sql, params)
+        }
+      }
+      const server = makeFakeServer()
+      const result = await fill({ ...fixture, driver }, server)
+      expect(blankReads).equals(2)
+      expect(result.complete).equals(false)
+    })
+  })
+
+  it('reports a reply it cannot read', async function () {
+    await withFixture(async fixture => {
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+      const errors: unknown[] = []
+      const result = await fill(fixture, makeFakeServer(), {
+        fetch: (async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ data: [] })
+        })) as any,
+        onError: error => errors.push(error)
+      })
+      expect(errors.length).equals(1)
+      expect(result.complete).equals(false)
+    })
   })
 })

@@ -22,9 +22,12 @@ import { makePeriodicTask, PeriodicTask } from '../../../util/periodic-task'
 import { snooze } from '../../../util/snooze'
 import { makeTokenInfo } from '../../account/custom-tokens'
 import { Dispatch } from '../../actions'
+import { getAccountDatabase } from '../../db/account-database'
 import { ensureWalletPrefix } from '../../db/plugin-tables'
 import { makeScratchDatabase } from '../../db/scratch-database'
 import { makeTxDatabase } from '../../db/tx-database-api'
+import { mirrorAllTxMeta } from '../../db/tx-meta-mirror'
+import { stopWalletTxWriteQueue } from '../../db/tx-write-queue'
 import { makeLog } from '../../log/log'
 import { ecxWalletTypes, resumeEcxProtection } from '../../login/ecx-protection'
 import { getCurrencyTools } from '../../plugins/plugins-selectors'
@@ -60,6 +63,7 @@ import {
   initialWalletSettings
 } from './currency-wallet-reducer'
 import { tokenIdsToCurrencyCodes, uniqueStrings } from './enabled-tokens'
+import { importEngineHistory } from './engine-history'
 import { getEngineScheduler } from './engine-scheduler'
 import {
   loadWalletCacheSeed,
@@ -253,12 +257,16 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           if (accountState.loadFailure != null) throw accountState.loadFailure
         })
 
+        // The callbacks take the wallet's write queue, and after a teardown
+        // that could be the queue of the pixie that replaced this one:
+        if (destroyed) return
+        const callbacks = makeCurrencyWalletCallbacks(startupInput)
         const engine = await plugin.makeCurrencyEngine(publicWalletInfo, {
           // The engine keeps firing between `destroy` and the moment
           // `killEngine` finishes, and the next login already has a
           // wallet under this same id, so these dispatches go through
           // the guarded input as well:
-          callbacks: makeCurrencyWalletCallbacks(startupInput),
+          callbacks,
           txDatabase: await makeWalletDatabase(startupInput),
 
           // Engine state kept by the core:
@@ -347,6 +355,30 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         await loadFiatFile(startupInput)
         await loadNameFile(startupInput)
         await loadAddressFiles(startupInput)
+
+        // Copy the wallet's existing metadata files into the database, the
+        // one time it has not seen them. Not awaited, so the wallet's boot
+        // is not behind it:
+        mirrorAllTxMeta(startupInput).catch(error => {
+          if (!destroyed) input.props.onError(error)
+        })
+
+        // Copy in the history the engine already has. Some engines load it
+        // as they are created, and others as they start, so ask both times:
+        importEngineHistory(startupInput, engine, callbacks)
+          .then(
+            async () =>
+              await input.waitFor(props =>
+                props.walletOutput?.engineStarted ? true : undefined
+              )
+          )
+          .then(
+            async () =>
+              await importEngineHistory(startupInput, engine, callbacks)
+          )
+          .catch(error => {
+            if (!destroyed) input.props.onError(error)
+          })
       } catch (error: unknown) {
         // A logout mid-startup makes the remaining awaits fail for a
         // wallet that no longer exists; that is teardown, not an error:
@@ -373,6 +405,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         // Idempotent, so the startup block's own release stays the
         // normal path and this only matters for a logout mid-startup:
         if (releaseSlot != null) releaseSlot()
+        stopWalletTxWriteQueue(input.props.io, input.props.walletId)
       }
     }
   },
@@ -777,10 +810,9 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
  */
 async function makeWalletDatabase(
   input: CurrencyWalletInput
-): Promise<EdgeTxDatabase | undefined> {
+): Promise<EdgeTxDatabase> {
   const { accountId, pluginId } = input.props.walletState
-  const database = input.props.output.accounts[accountId]?.database
-  if (database == null) return undefined
+  const database = getAccountDatabase(input, accountId)
 
   const { io, walletId } = input.props
   const prefix = await ensureWalletPrefix(database.driver, walletId, pluginId)

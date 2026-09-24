@@ -1,5 +1,17 @@
+import {
+  asArray,
+  asDate,
+  asEither,
+  asNull,
+  asNumber,
+  asObject,
+  asOptional,
+  asString
+} from 'cleaners'
+
 import { EdgeFetchFunction } from '../../types/types'
-import { EdgeRateRow } from './rate-cache'
+import { timeout } from '../../util/promise'
+import { EdgeRateRow, RATE_TOLERANCE, toleranceForAge } from './rate-cache'
 
 /**
  * Fetching rates.
@@ -11,6 +23,9 @@ import { EdgeRateRow } from './rate-cache'
 
 /** What the GUI uses, and a reasonable starting point here. */
 export const RATES_BATCH_SIZE = 100
+
+/** How long one batch may take before the fill gives up on it. */
+export const RATES_TIMEOUT_MS = 30 * 1000
 
 const MINUTE = 60
 const FIVE_MINUTES = 5 * MINUTE
@@ -36,12 +51,78 @@ export interface EdgeRateRequest {
   date: number
 }
 
-interface ServerReply {
-  data?: Array<{
-    isoDate?: string
-    asset?: { pluginId?: string; tokenId?: string | null }
-    rate?: number | string
-  }>
+/** One string per asset and moment, for sets of requests. */
+export function rateRequestKey(request: EdgeRateRequest): string {
+  const { pluginId, tokenId, date } = request
+  return `${pluginId}\u001f${tokenId ?? ''}\u001f${date}`
+}
+
+/**
+ * The moment to ask about, for a transaction at `date`.
+ *
+ * Rounded to the tolerance the transaction's age allows, so neither the
+ * request nor the row it becomes carries the transaction's own time. The
+ * rounding moves it by at most half the tolerance, which leaves the rate well
+ * inside the window that looks for it.
+ */
+export function rateRequestDate(date: number, now: number): number {
+  const age = now - date
+  if (age < RATE_TOLERANCE[1].olderThan) return rateBucket(date, now)
+  const tolerance = toleranceForAge(age)
+  return Math.round(date / tolerance) * tolerance
+}
+
+/**
+ * What `/v3/rates` answers with.
+ *
+ * Each entry echoes the question. `tokenId` is left out for a chain's own
+ * asset, and `rate` for anything the server has no rate for.
+ */
+const asRatesReply = asObject({
+  crypto: asArray(
+    asObject({
+      isoDate: asDate,
+      asset: asObject({
+        pluginId: asString,
+        tokenId: asOptional(asEither(asString, asNull), null)
+      }),
+      rate: asOptional(asNumber)
+    })
+  )
+})
+
+/**
+ * A fiat currency as the server spells it.
+ *
+ * The core writes `iso:USD`. The server wants `USD`, and answers the longer
+ * form with no rates rather than an error.
+ */
+function toServerFiat(fiatCode: string): string {
+  return fiatCode.replace(/^iso:/, '')
+}
+
+async function askServer(
+  fetch: EdgeFetchFunction,
+  server: string,
+  body: string,
+  /** Names the batch in an error. */
+  batchName: string
+): Promise<ReturnType<typeof asRatesReply>> {
+  const response = await fetch(`${server}/v3/rates`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body
+  })
+  if (!response.ok) {
+    const text = await response.text().catch((error: unknown) => String(error))
+    throw new Error(
+      `Rate server said ${response.status} for ${batchName}: ${text.slice(
+        0,
+        200
+      )}`
+    )
+  }
+  return asRatesReply(await response.json())
 }
 
 /**
@@ -59,47 +140,58 @@ export async function fetchRates(
     targetFiat: string
     requests: EdgeRateRequest[]
     now?: number
+    timeoutMs?: number
     onError?: (error: unknown) => void
+    /** Told each request the server answered without a rate. */
+    onMissing?: (request: EdgeRateRequest) => void
   }
 ): Promise<EdgeRateRow[]> {
-  const { server, targetFiat, requests, now = Date.now() / 1000 } = opts
+  const {
+    server,
+    targetFiat,
+    requests,
+    now = Date.now() / 1000,
+    timeoutMs = RATES_TIMEOUT_MS
+  } = opts
   const out: EdgeRateRow[] = []
 
   for (let i = 0; i < requests.length; i += RATES_BATCH_SIZE) {
     const batch = requests.slice(i, i + RATES_BATCH_SIZE)
     try {
-      const response = await fetch(`${server}/v3/rates`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          targetFiat,
-          crypto: batch.map(request => ({
-            isoDate: new Date(request.date * 1000).toISOString(),
-            asset: { pluginId: request.pluginId, tokenId: request.tokenId }
-          })),
-          fiat: []
-        })
-      })
-      if (!response.ok) throw new Error(`Rate server said ${response.status}`)
-
-      const reply: ServerReply = await response.json()
-      for (const row of reply.data ?? []) {
-        const rate = Number(row.rate)
-        if (row.isoDate == null || row.asset?.pluginId == null) continue
-        if (!Number.isFinite(rate)) continue
-
-        const date = Math.floor(new Date(row.isoDate).valueOf() / 1000)
-        if (isNaN(date)) continue
-
+      // The body can stall as well as the headers, so both are timed:
+      const reply = await timeout(
+        askServer(
+          fetch,
+          server,
+          JSON.stringify({
+            targetFiat: toServerFiat(targetFiat),
+            crypto: batch.map(request => ({
+              isoDate: new Date(request.date * 1000).toISOString(),
+              asset: { pluginId: request.pluginId, tokenId: request.tokenId }
+            })),
+            fiat: []
+          }),
+          `requests ${i + 1} to ${i + batch.length} of ${requests.length}`
+        ),
+        timeoutMs
+      )
+      const answered = new Set<string>()
+      for (const { asset, isoDate, rate } of reply.crypto) {
+        if (rate == null) continue
+        const date = Math.floor(isoDate.valueOf() / 1000)
+        answered.add(rateRequestKey({ ...asset, date }))
         out.push({
-          pluginId: row.asset.pluginId,
-          tokenId: row.asset.tokenId ?? null,
+          pluginId: asset.pluginId,
+          tokenId: asset.tokenId,
           fiatCode: targetFiat,
           bucket: rateBucket(date, now),
           rate
         })
       }
-    } catch (error) {
+      for (const request of batch) {
+        if (!answered.has(rateRequestKey(request))) opts.onMissing?.(request)
+      }
+    } catch (error: unknown) {
       // One bad batch must not lose the others. A missing rate is a blank
       // amount, and the next pass asks again.
       opts.onError?.(error)

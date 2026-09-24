@@ -1,4 +1,4 @@
-import { EdgeSqlDriver } from './db-driver'
+import { EdgeSqlDriver, EdgeSqlStatement } from './db-driver'
 import { derivedTables } from './db-index'
 import { SCHEMA_VERSION, schemaStatements } from './db-schema'
 
@@ -8,6 +8,32 @@ import { SCHEMA_VERSION, schemaStatements } from './db-schema'
  */
 export type EdgePrepareResult = 'created' | 'reused' | 'rebuilt'
 
+/** One `tx_meta` row whose edit has not reached the sync repo. */
+export interface DirtyTxMeta {
+  wallet_id: string
+  txid: string
+  doc: string
+}
+
+/**
+ * Reads the metadata edits that exist only in this database.
+ *
+ * Everything else in the file can be rebuilt, but a row marked `fileDirty`
+ * is waiting for a file write that failed, so this copy is the only one.
+ */
+export async function readDirtyTxMetaRows(
+  driver: EdgeSqlDriver
+): Promise<DirtyTxMeta[]> {
+  const tables = await driver.query<{ name: string }>(
+    `SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'tx_meta'`
+  )
+  if (tables.length === 0) return []
+  return await driver.query<DirtyTxMeta>(
+    `SELECT wallet_id, txid, json(doc) AS doc FROM tx_meta
+      WHERE doc ->> '$.fileDirty' = 1`
+  )
+}
+
 /**
  * Brings a freshly-opened connection up to the current schema.
  *
@@ -15,17 +41,26 @@ export type EdgePrepareResult = 'created' | 'reused' | 'rebuilt'
  * from a network resync -- so a schema change never needs a migration.
  * Anything not at `SCHEMA_VERSION` is dropped and recreated, which is both
  * simpler and less risky than migrating storage that can be reconstructed.
+ *
+ * The exception is metadata the sync repo does not have yet, which is carried
+ * across. The drop, the create and those rows are one transaction, so being
+ * interrupted leaves the old database whole.
  */
 export async function prepareDatabase(
-  driver: EdgeSqlDriver
+  driver: EdgeSqlDriver,
+  /** Unsaved metadata from a file this one replaces. */
+  rescued: DirtyTxMeta[] = []
 ): Promise<EdgePrepareResult> {
   const version = await readSchemaVersion(driver)
   if (version === SCHEMA_VERSION) return 'reused'
 
   const fresh = version === 0 && (await countSchemaObjects(driver)) === 0
-  if (!fresh) await dropAllObjects(driver)
+  const carried = fresh
+    ? rescued
+    : [...rescued, ...(await readDirtyTxMetaRows(driver))]
 
   await driver.batch([
+    ...(fresh ? [] : await dropAllStatements(driver)),
     ...schemaStatements.map(sql => ({ sql })),
     // A schema built from scratch is already at every derived table's current
     // version, so record that rather than making the next step rebuild empty
@@ -33,6 +68,11 @@ export async function prepareDatabase(
     ...derivedTables.map(table => ({
       sql: 'INSERT INTO index_version (name, version) VALUES (?, ?)',
       params: [table.name, table.version]
+    })),
+    ...carried.map(row => ({
+      sql: `INSERT INTO tx_meta (wallet_id, txid, doc) VALUES (?, ?, jsonb(?))
+            ON CONFLICT (wallet_id, txid) DO UPDATE SET doc = excluded.doc`,
+      params: [row.wallet_id, row.txid, row.doc]
     })),
     { sql: `PRAGMA user_version = ${SCHEMA_VERSION}` }
   ])
@@ -55,10 +95,13 @@ async function countSchemaObjects(driver: EdgeSqlDriver): Promise<number> {
 }
 
 /**
- * Drops every object this package created. Triggers go first, so that
- * dropping a table cannot fire one against a table that is already gone.
+ * The statements that drop every object this package created. Triggers go
+ * first, so that dropping a table cannot fire one against a table that is
+ * already gone.
  */
-async function dropAllObjects(driver: EdgeSqlDriver): Promise<void> {
+async function dropAllStatements(
+  driver: EdgeSqlDriver
+): Promise<EdgeSqlStatement[]> {
   const rows = await driver.query<{ type: string; name: string }>(
     `SELECT type, name FROM sqlite_schema
       WHERE type IN ('trigger', 'index', 'view', 'table')
@@ -69,11 +112,9 @@ async function dropAllObjects(driver: EdgeSqlDriver): Promise<void> {
     (a, b) => order.indexOf(a.type) - order.indexOf(b.type)
   )
 
-  await driver.batch(
-    sorted.map(row => ({
-      // Identifiers cannot be bound, and these names come from the database's
-      // own catalog rather than from anything a caller supplied.
-      sql: `DROP ${row.type.toUpperCase()} IF EXISTS "${row.name}"`
-    }))
-  )
+  return sorted.map(row => ({
+    // Identifiers cannot be bound, and these names come from the database's
+    // own catalog rather than from anything a caller supplied.
+    sql: `DROP ${row.type.toUpperCase()} IF EXISTS "${row.name}"`
+  }))
 }

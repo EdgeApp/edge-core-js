@@ -1,9 +1,21 @@
+import { abs } from 'biggystring'
+import {
+  asEither,
+  asJSON,
+  asNumber,
+  asObject,
+  asString,
+  asTuple,
+  asValue
+} from 'cleaners'
+
 import {
   EdgeAccountTxPage,
   EdgeAccountTxQuery,
   EdgeAccountTxSummary,
   EdgeTx
 } from '../../types/types'
+import { asTokenIdMap } from '../../util/asMap'
 import { EdgeSqlDriver, EdgeSqlValue } from './db-driver'
 import { asEdgeTx } from './tx-cleaners'
 import { mergeTxMeta } from './tx-meta-merge'
@@ -12,17 +24,17 @@ import { mergeTxMeta } from './tx-meta-merge'
  * The account-wide transaction query.
  *
  * Every query is answered from `tx_asset_idx`, whose grain is one row per
- * (wallet, transaction, asset). Callers want transactions, so the rows are
- * collapsed on the way out -- a transaction that moved two assets is one
- * `EdgeTx`, not two.
+ * (wallet, transaction, asset). Callers want transactions, so the index rows
+ * are grouped into transactions *before* the limit applies: `limit`, `offset`
+ * and `cursor` all count transactions, and one that moved two assets can
+ * neither come back twice nor be split across two pages.
  *
- * One consequence: **a page can return fewer transactions than `limit`**,
- * because the limit applies to index rows. `cursor` is what signals
- * exhaustion, never the count.
+ * The same txid in two wallets is two transactions, because each wallet saw
+ * its own amounts. That is why the wallet is part of the page order.
  */
 
 const DEFAULT_LIMIT = 50
-const MAX_LIMIT = 500
+export const MAX_LIMIT = 500
 
 /** The columns a sort can name, and the index column each one reads. */
 const SORT_COLUMNS = {
@@ -51,16 +63,30 @@ const NULLABLE_SORTS = new Set([
   'block_height'
 ])
 
+/**
+ * The sorts whose value is the same on every index row of a transaction.
+ *
+ * Those can group in index order and stop at the limit. The others are per
+ * asset, so a transaction ranks by whichever of its matching assets comes
+ * first, which takes reading all of them.
+ */
+const TRANSACTION_SORTS = new Set(['effective_date', 'block_height'])
+
 interface PageRow {
   wallet_id: string
   txid: string
-  token_id: string
-  sort_key: EdgeSqlValue
-  effective_date: number
-  fiat_amount: number | null
+  sort_key: number | string
+  /** `{ [tokenId]: amount }`, over every asset whose amount is known. */
+  fiat_amounts: string
+  iso_fiat: string | null
   chain_doc: string | null
   meta_doc: string | null
 }
+
+/** The currency every stored fiat amount is in. */
+const ISO_FIAT_SQL = `(SELECT value FROM setting WHERE key = 'defaultIsoFiat')`
+
+const asFiatAmounts = asJSON(asTokenIdMap(asNumber))
 
 interface WhereClause {
   sql: string
@@ -81,9 +107,17 @@ interface WhereClause {
 interface Cursor {
   sort: string
   direction: 'asc' | 'desc'
-  /** The last row's sort value, txid and token, in index order. */
-  key: [EdgeSqlValue, string, string]
+  /** The last transaction's sort value, txid and wallet, in page order. */
+  key: [number | string, string, string]
 }
+
+const asCursor = asJSON(
+  asObject<Cursor>({
+    sort: asString,
+    direction: asValue('asc', 'desc'),
+    key: asTuple(asEither(asNumber, asString), asString, asString)
+  })
+)
 
 function encodeCursor(cursor: Cursor): string {
   return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64')
@@ -91,10 +125,16 @@ function encodeCursor(cursor: Cursor): string {
 
 function decodeCursor(text: string): Cursor {
   try {
-    return JSON.parse(Buffer.from(text, 'base64').toString('utf8'))
-  } catch (error) {
+    return asCursor(Buffer.from(text, 'base64').toString('utf8'))
+  } catch (error: unknown) {
     throw new TypeError('Invalid transaction query cursor')
   }
+}
+
+/** The same size, on the negative side of zero. */
+function negate(amount: string): string {
+  const size = abs(amount)
+  return size === '0' ? size : `-${size}`
 }
 
 /** `EdgeTokenId` is `null` for the chain's own asset; SQL spells that `''`. */
@@ -155,32 +195,44 @@ function buildWhere(query: EdgeAccountTxQuery, alias = ''): WhereClause {
     params.push(Math.floor(query.beforeDate.valueOf() / 1000))
   }
 
-  // Amounts compare through the sort key, using the same function that wrote
-  // the column -- so a bound and a stored value cannot be encoded differently.
-  if (query.minNativeAmount != null) {
-    parts.push(`${at('native_amount_key')} >= edge_native_amount_key(?)`)
-    params.push(query.minNativeAmount)
+  /*
+   * Amounts compare by size, whichever way the money went. A send is stored
+   * as a negative amount, so a signed comparison would answer "over 1.5 BTC"
+   * with receives alone; `direction` is how a caller asks for one of them.
+   *
+   * They go through the sort key, using the same function that wrote the
+   * column, so a bound and a stored value cannot be encoded differently.
+   */
+  const amountRange = (column: string, min?: string, max?: string): void => {
+    if (min != null) {
+      parts.push(
+        `(${column} >= edge_native_amount_key(?)
+          OR ${column} <= edge_native_amount_key(?))`
+      )
+      params.push(abs(min), negate(min))
+    }
+    if (max != null) {
+      parts.push(
+        `${column} BETWEEN edge_native_amount_key(?)
+                       AND edge_native_amount_key(?)`
+      )
+      params.push(negate(max), abs(max))
+    }
   }
-  if (query.maxNativeAmount != null) {
-    parts.push(`${at('native_amount_key')} <= edge_native_amount_key(?)`)
-    params.push(query.maxNativeAmount)
-  }
-  if (query.minNetworkFee != null) {
-    parts.push(`${at('network_fee_key')} >= edge_native_amount_key(?)`)
-    params.push(query.minNetworkFee)
-  }
-  if (query.maxNetworkFee != null) {
-    parts.push(`${at('network_fee_key')} <= edge_native_amount_key(?)`)
-    params.push(query.maxNetworkFee)
-  }
+  amountRange(
+    at('native_amount_key'),
+    query.minNativeAmount,
+    query.maxNativeAmount
+  )
+  amountRange(at('network_fee_key'), query.minNetworkFee, query.maxNetworkFee)
 
   if (query.minFiatAmount != null) {
-    parts.push(`${at('fiat_amount')} >= ?`)
-    params.push(query.minFiatAmount)
+    parts.push(`abs(${at('fiat_amount')}) >= ?`)
+    params.push(Math.abs(query.minFiatAmount))
   }
   if (query.maxFiatAmount != null) {
-    parts.push(`${at('fiat_amount')} <= ?`)
-    params.push(query.maxFiatAmount)
+    parts.push(`abs(${at('fiat_amount')}) <= ?`)
+    params.push(Math.abs(query.maxFiatAmount))
   }
   if (query.minBlockHeight != null) {
     parts.push(`${at('block_height')} >= ?`)
@@ -196,12 +248,13 @@ function buildWhere(query: EdgeAccountTxQuery, alias = ''): WhereClause {
   }
 
   if (query.searchString != null && query.searchString !== '') {
+    const search = buildSearch(query.searchString)
     parts.push(
-      `(${at('wallet_id')}, ${at('txid')}) IN (${searchSubquery(
-        query.searchString
-      )})`
+      `(${at('wallet_id')}, ${at('txid')}) IN (
+         SELECT wallet_id, txid FROM tx_search_idx WHERE ${search.sql}
+       )`
     )
-    params.push(...searchParams(query.searchString))
+    params.push(...search.params)
   }
 
   // A row with metadata but no chain data yet is an orphan: the user
@@ -215,46 +268,92 @@ function buildWhere(query: EdgeAccountTxQuery, alias = ''): WhereClause {
   }
 }
 
+/** The trigram tokenizer cannot answer anything shorter than this. */
+const TRIGRAM_LENGTH = 3
+
+/** Quoted as an FTS5 string literal, so nothing in it reads as syntax. */
+function quoteFts(text: string): string {
+  return `"${text.replace(/"/g, '""')}"`
+}
+
+function likePattern(text: string): string {
+  return `%${text.replace(/[\\%_]/g, '\\$&')}%`
+}
+
 /**
- * The transactions matching a search string.
+ * The digits of a search that could be an amount, or undefined.
+ *
+ * Amounts are stored as whole numbers of the smallest unit, so "1.50" can
+ * only match one once its separators and leading zeros are gone.
+ */
+function amountDigits(search: string): string | undefined {
+  if (!/^[\d.,]*\d[\d.,]*$/.test(search)) return
+  return search.replace(/[.,]/g, '').replace(/^0+(?=[1-9])/, '')
+}
+
+/**
+ * The rows of `tx_search_idx` matching a search string.
  *
  * The trigram tokenizer indexes three characters at a time, so it cannot
- * answer a query shorter than that at all. Those fall back to `LIKE` over the
- * text table, which is a scan -- but of one small table holding only what the
- * user typed, not of every transaction document.
+ * answer a query shorter than that at all. Those fall back to `LIKE` over
+ * what the user reads: the name, notes and category, plus the amounts for a
+ * number. Identifiers stay out of the short search, because one or two
+ * characters match nearly every txid and address there is.
  */
-function searchSubquery(search: string): string {
-  if (search.length >= 3) {
-    return `SELECT wallet_id, txid FROM tx_search_idx
-             WHERE rowid IN (
-               SELECT rowid FROM tx_search_fts_idx
-                WHERE tx_search_fts_idx MATCH ?
-             )`
-  }
-  return `SELECT wallet_id, txid FROM tx_search_idx
-           WHERE name LIKE ?1 OR notes LIKE ?1 OR category LIKE ?1`
-}
+function buildSearch(search: string): WhereClause {
+  const digits = amountDigits(search)
+  const parts: string[] = []
+  const params: EdgeSqlValue[] = []
 
-function searchParams(search: string): EdgeSqlValue[] {
-  if (search.length >= 3) {
-    // Quoted as an FTS5 string literal, so punctuation in a note cannot be
-    // read as query syntax -- a search for "a-b" is a search, not an
-    // expression with a NOT in it.
-    return [`"${search.replace(/"/g, '""')}"`]
+  const terms: string[] = []
+  if (Array.from(search).length >= TRIGRAM_LENGTH) {
+    terms.push(quoteFts(search))
+  } else {
+    for (const column of ['name', 'notes', 'category']) {
+      parts.push(`${column} LIKE ? ESCAPE '\\'`)
+      params.push(likePattern(search))
+    }
   }
-  return [`%${search.replace(/[\\%_]/g, '\\$&')}%`]
+
+  if (digits != null) {
+    if (digits.length >= TRIGRAM_LENGTH) {
+      terms.push(`amounts : ${quoteFts(digits)}`)
+    } else {
+      parts.push(`amounts LIKE ? ESCAPE '\\'`)
+      params.push(likePattern(digits))
+    }
+  }
+
+  if (terms.length > 0) {
+    parts.push(
+      `rowid IN (
+         SELECT rowid FROM tx_search_fts_idx WHERE tx_search_fts_idx MATCH ?
+       )`
+    )
+    params.push(terms.join(' OR '))
+  }
+  return { sql: `(${parts.join(' OR ')})`, params }
 }
 
 /**
- * The one table a scan is allowed over.
+ * What a scan is allowed over.
  *
- * `tx_search_idx` holds one row per *annotated* transaction, carrying only
- * the words the user typed -- so it is a fraction of the size of the index it
- * sits beside, and scanning it is what lets a one- or two-character search
- * work at all. The trigram index cannot answer those, and refusing them
- * outright would be worse than a small scan.
+ * `tx_search_idx` holds only a transaction's searchable text, so scanning it
+ * is far cheaper than reading the documents, and it is what lets a one- or
+ * two-character search work at all.
+ *
+ * `page` is the page itself, already cut to the limit.
  */
-const SCANNABLE = new Set(['tx_search_idx'])
+const SCANNABLE = new Set(['tx_search_idx', 'page'])
+
+/**
+ * The queries each connection has already been cleared to run.
+ *
+ * A plan depends on the SQL and not on its parameters, so checking a query
+ * once is enough, and scrolling does not pay for a second round trip per
+ * page.
+ */
+const indexedQueries = new WeakMap<EdgeSqlDriver, Set<string>>()
 
 /**
  * Refuses a query no index can answer.
@@ -269,14 +368,21 @@ async function assertIndexed(
   sql: string,
   params: EdgeSqlValue[]
 ): Promise<void> {
+  const cleared = indexedQueries.get(driver) ?? new Set<string>()
+  if (cleared.has(sql)) return
+
   const plan = await driver.query<{ detail: string }>(
     `EXPLAIN QUERY PLAN ${sql}`,
     params
   )
   for (const { detail } of plan) {
     // "SCAN t USING INDEX i" is an ordered walk of an index, which is what
-    // an unfiltered page looks like. A bare "SCAN t" is the table itself.
-    const scan = /^SCAN (\w+)$/.exec(detail)
+    // an unfiltered page looks like. A bare "SCAN t" is the table itself, and
+    // so is a walk of its primary key, which is in no order a page asks for.
+    const scan =
+      /^SCAN (\w+)(?: USING (?:COVERING )?INDEX sqlite_autoindex_\w+)?$/.exec(
+        detail
+      )
     if (scan != null && !SCANNABLE.has(scan[1])) {
       throw new Error(
         `This transaction query cannot use an index: ${detail}. ` +
@@ -285,12 +391,14 @@ async function assertIndexed(
       )
     }
   }
+
+  cleared.add(sql)
+  indexedQueries.set(driver, cleared)
 }
 
 interface BuiltPage {
   sql: string
   params: EdgeSqlValue[]
-  sortColumn: string
   direction: 'asc' | 'desc'
   limit: number
 }
@@ -299,13 +407,20 @@ function buildPageQuery(query: EdgeAccountTxQuery): BuiltPage {
   const where = buildWhere(query, 'i.')
   const sortField = query.sort?.field ?? 'date'
   const direction = query.sort?.direction ?? 'desc'
-  const sortColumn = SORT_COLUMNS[sortField]
-  const limit = Math.min(query.limit ?? DEFAULT_LIMIT, MAX_LIMIT)
+  const sortColumn = `i.${SORT_COLUMNS[sortField]}`
+  const limit = Math.max(1, Math.min(query.limit ?? DEFAULT_LIMIT, MAX_LIMIT))
+  const order = direction === 'desc' ? 'DESC' : 'ASC'
 
   const params = [...where.params]
-  const sortable = NULLABLE_SORTS.has(sortColumn)
-    ? ` AND i.${sortColumn} IS NOT NULL`
+  const sortable = NULLABLE_SORTS.has(SORT_COLUMNS[sortField])
+    ? ` AND ${sortColumn} IS NOT NULL`
     : ''
+
+  const perTransaction = TRANSACTION_SORTS.has(SORT_COLUMNS[sortField])
+  const sortKey = perTransaction
+    ? sortColumn
+    : `${direction === 'desc' ? 'max' : 'min'}(${sortColumn})`
+
   let keyset = ''
   if (query.after != null) {
     const cursor = decodeCursor(query.after)
@@ -317,72 +432,79 @@ function buildPageQuery(query: EdgeAccountTxQuery): BuiltPage {
     // A row-value comparison, which SQLite turns into a seek on the same
     // index the ORDER BY uses rather than a filter over the whole range.
     const operator = direction === 'desc' ? '<' : '>'
-    keyset = ` AND (i.${sortColumn}, i.txid, i.token_id) ${operator} (?, ?, ?)`
+    keyset = `(${sortKey}, i.txid, i.wallet_id) ${operator} (?, ?, ?)`
     params.push(...cursor.key)
   }
 
-  const order = direction === 'desc' ? 'DESC' : 'ASC'
+  // An asset's amount is only comparable to the cursor once its transaction
+  // is whole. Before that, the smaller half of a two-asset transaction would
+  // pass on its own and bring the transaction back on a later page.
+  const filter = perTransaction
+    ? `${keyset === '' ? '' : ` AND ${keyset}`}
+       GROUP BY ${sortColumn}, i.txid, i.wallet_id`
+    : `GROUP BY i.wallet_id, i.txid
+       ${keyset === '' ? '' : `HAVING ${keyset}`}`
+
   const sql = `
     SELECT
-      i.wallet_id, i.txid, i.token_id, i.effective_date,
-      i.${sortColumn} AS sort_key,
-      i.fiat_amount,
+      page.wallet_id, page.txid, page.sort_key,
+      (SELECT json_group_object(fiat.token_id, fiat.fiat_amount)
+         FROM tx_asset_idx fiat
+        WHERE fiat.wallet_id = page.wallet_id AND fiat.txid = page.txid
+          AND fiat.fiat_amount IS NOT NULL) AS fiat_amounts,
+      ${ISO_FIAT_SQL} AS iso_fiat,
       json(c.doc) AS chain_doc,
       json(m.doc) AS meta_doc
-    FROM tx_asset_idx i
+    FROM (
+      SELECT i.wallet_id, i.txid, ${sortKey} AS sort_key
+        FROM tx_asset_idx i
+       WHERE ${where.sql}${sortable} ${filter}
+       ORDER BY ${sortKey} ${order}, i.txid ${order}, i.wallet_id ${order}
+       LIMIT ?${query.offset != null ? ' OFFSET ?' : ''}
+    ) page
     LEFT JOIN tx_chain c
-           ON c.wallet_id = i.wallet_id AND c.txid = i.txid
+           ON c.wallet_id = page.wallet_id AND c.txid = page.txid
     LEFT JOIN tx_meta m
-           ON m.wallet_id = i.wallet_id AND m.txid = i.txid
-    WHERE ${where.sql}${sortable}${keyset}
-    ORDER BY i.${sortColumn} ${order}, i.txid ${order}, i.token_id ${order}
-    LIMIT ?${query.offset != null ? ' OFFSET ?' : ''}`
+           ON m.wallet_id = page.wallet_id AND m.txid = page.txid
+    ORDER BY page.sort_key ${order}, page.txid ${order}, page.wallet_id ${order}`
 
-  const tail: EdgeSqlValue[] =
-    query.offset != null ? [limit, query.offset] : [limit]
-  return { sql, params: [...params, ...tail], sortColumn, direction, limit }
+  params.push(limit)
+  if (query.offset != null) params.push(query.offset)
+  return { sql, params, direction, limit }
+}
+
+/** Builds the transactions a page returns, in the order it returned them. */
+function toTransactions(rows: PageRow[]): EdgeTx[] {
+  const out: EdgeTx[] = []
+  for (const row of rows) {
+    // An orphan: the user's words about a transaction this device lacks.
+    if (row.chain_doc == null) continue
+
+    const tx = asEdgeTx(JSON.parse(row.chain_doc))
+    // What the user wrote, which is stored apart and belongs on the way
+    // out -- a reader wants one transaction, not two halves of one.
+    if (row.meta_doc != null) mergeTxMeta(tx, row.meta_doc)
+    addFiatAmounts(tx, row)
+    out.push(tx)
+  }
+  return out
 }
 
 /**
- * Collapses index rows into transactions.
+ * Attaches the fiat amounts, which live on the index rows rather than in the
+ * document.
  *
- * Rows for one transaction arrive adjacently under a date sort, but not under
- * an amount sort, so this keys a map rather than relying on adjacency --
- * while still returning them in the order the index produced.
+ * An asset with no rate yet is left out entirely, which is what makes "not
+ * yet known" distinguishable from zero.
  */
-function collapse(rows: PageRow[]): EdgeTx[] {
-  const out: EdgeTx[] = []
-  const byKey = new Map<string, EdgeTx>()
-  for (const row of rows) {
-    const key = `${row.wallet_id}|${row.txid}`
-
-    let tx = byKey.get(key)
-    if (tx == null) {
-      if (row.chain_doc == null) continue
-      tx = asEdgeTx(JSON.parse(row.chain_doc))
-      // What the user wrote, which is stored apart and belongs on the way
-      // out -- a reader wants one transaction, not two halves of one.
-      if (row.meta_doc != null) mergeTxMeta(tx, row.meta_doc)
-      byKey.set(key, tx)
-      out.push(tx)
-    }
-
-    /*
-     * The fiat amount is per asset and lives on the index row, not in the
-     * document -- so it is gathered as the rows collapse rather than read
-     * back out of the transaction. An asset with no rate yet is left out
-     * entirely, which is what makes "not yet known" distinguishable from
-     * zero.
-     */
-    if (row.fiat_amount != null) {
-      if (tx.fiatAmounts == null) tx.fiatAmounts = new Map()
-      tx.fiatAmounts.set(
-        row.token_id === '' ? null : row.token_id,
-        row.fiat_amount
-      )
-    }
-  }
-  return out
+function addFiatAmounts(
+  tx: EdgeTx,
+  row: { fiat_amounts: string; iso_fiat: string | null }
+): void {
+  const fiatAmounts = asFiatAmounts(row.fiat_amounts)
+  if (fiatAmounts.size === 0 || row.iso_fiat == null) return
+  tx.fiatAmounts = fiatAmounts
+  tx.isoFiatCode = row.iso_fiat
 }
 
 async function readSummary(
@@ -424,17 +546,16 @@ export async function queryTxPage(
     await assertIndexed(driver, built.sql, built.params)
     const rows = await driver.query<PageRow>(built.sql, built.params)
 
-    out.transactions = collapse(rows)
+    out.transactions = toTransactions(rows)
 
-    // Exhaustion is "the index had no more rows", not "we returned fewer
-    // transactions than asked for" -- those differ whenever a transaction
-    // touched more than one asset.
+    // Counted in rows rather than returned transactions, because an orphan
+    // holds a place in the page without being one.
     if (rows.length === built.limit) {
       const last = rows[rows.length - 1]
       out.cursor = encodeCursor({
         sort: query.sort?.field ?? 'date',
         direction: built.direction,
-        key: [last.sort_key, last.txid, last.token_id]
+        key: [last.sort_key, last.txid, last.wallet_id]
       })
     }
   }
@@ -449,8 +570,18 @@ export async function readTx(
   walletId: string,
   txid: string
 ): Promise<EdgeTx | undefined> {
-  const rows = await driver.query<{ doc: string; meta_doc: string | null }>(
-    `SELECT json(c.doc) AS doc, json(m.doc) AS meta_doc
+  const rows = await driver.query<{
+    doc: string
+    fiat_amounts: string
+    iso_fiat: string | null
+    meta_doc: string | null
+  }>(
+    `SELECT json(c.doc) AS doc, json(m.doc) AS meta_doc,
+            (SELECT json_group_object(fiat.token_id, fiat.fiat_amount)
+               FROM tx_asset_idx fiat
+              WHERE fiat.wallet_id = c.wallet_id AND fiat.txid = c.txid
+                AND fiat.fiat_amount IS NOT NULL) AS fiat_amounts,
+            ${ISO_FIAT_SQL} AS iso_fiat
        FROM tx_chain c
        LEFT JOIN tx_meta m
               ON m.wallet_id = c.wallet_id AND m.txid = c.txid
@@ -460,6 +591,7 @@ export async function readTx(
   if (rows.length === 0) return undefined
   const out = asEdgeTx(JSON.parse(rows[0].doc))
   if (rows[0].meta_doc != null) mergeTxMeta(out, rows[0].meta_doc)
+  addFiatAmounts(out, rows[0])
   return out
 }
 
