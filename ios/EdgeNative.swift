@@ -2,6 +2,9 @@ class EdgeNative {
   let disklet = Disklet()
   let queue = DispatchQueue(label: "app.edge.reactnative.core")
 
+  /** Databases get their own thread, so a query never waits behind a file. */
+  let sqlQueue = DispatchQueue(label: "app.edge.reactnative.core.sql")
+
   /**
    * Handles a native method call on a separate worker thread.
    *
@@ -13,6 +16,7 @@ class EdgeNative {
     args: NSArray,
     promise: PendingCall
   ) {
+    let queue = name.hasPrefix("sql") ? self.sqlQueue : self.queue
     return queue.async {
       do {
         try self.handleCall(name, args: args, promise: promise)
@@ -165,15 +169,19 @@ class EdgeNative {
       return promise.resolve(nil)
     }
 
-    if name == "sqlSetScope", let handle = args[0] as? Int {
+    if name == "sqlQueryScoped",
+      let handle = args[0] as? Int,
+      let pluginId = args[1] as? String,
+      let walletPrefix = args[2] as? String,
+      let sql = args[4] as? String
+    {
+      let walletId = args[3] as? String
+      let params = args[5] as? String
       var error: UnsafeMutablePointer<CChar>?
-      if edgeSqlSetScope(
-        Int32(handle), args[1] as? String, args[2] as? String,
-        args[3] as? String, &error) != 0
-      {
-        return promise.reject(takeError(&error, "Cannot scope the database"))
-      }
-      return promise.resolve(nil)
+      return resolveJson(
+        edgeSqlQueryScoped(
+          Int32(handle), pluginId, walletPrefix, walletId, sql, params, &error),
+        &error, promise)
     }
 
     if name == "sqlClose", let handle = args[0] as? Int {

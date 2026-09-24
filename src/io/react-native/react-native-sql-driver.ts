@@ -1,13 +1,11 @@
 import { base64 } from 'rfc4648'
 
 import {
-  connectStatement,
   EdgeSqlDriver,
   EdgeSqlScope,
   EdgeSqlStatement,
   EdgeSqlValue,
-  makeSerializer,
-  VIRTUAL_TABLES_SQL
+  makeSerializer
 } from '../../core/db/db-driver'
 import { NativeBridge } from './native-bridge'
 
@@ -93,36 +91,19 @@ export function makeReactNativeSqlDriver(
       params?: EdgeSqlValue[]
     ): Promise<T[]> {
       assertOpen()
-      return await serialize(async () => {
-        const run = async (
-          text: string,
-          values?: EdgeSqlValue[]
-        ): Promise<any[]> =>
-          JSON.parse(
-            await nativeBridge.call(
-              'sqlQuery',
-              handle,
-              text,
-              toJsonParams(values)
-            )
+      return await serialize(async () =>
+        JSON.parse(
+          await nativeBridge.call(
+            'sqlQueryScoped',
+            handle,
+            scope.pluginId,
+            scope.walletPrefix,
+            scope.walletId,
+            sql,
+            toJsonParams(params)
           )
-
-        for (const { name } of await run(VIRTUAL_TABLES_SQL)) {
-          await run(connectStatement(name))
-        }
-        await nativeBridge.call(
-          'sqlSetScope',
-          handle,
-          scope.pluginId,
-          scope.walletPrefix,
-          scope.walletId
         )
-        try {
-          return await run(sql, params)
-        } finally {
-          await nativeBridge.call('sqlSetScope', handle, null, null, null)
-        }
-      })
+      )
     },
 
     async close() {

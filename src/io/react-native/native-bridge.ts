@@ -58,16 +58,15 @@ interface NativeMethods {
   /** Attaches another database by name, read-only, under a schema alias. */
   sqlAttach: (handle: number, name: string, alias: string) => Promise<void>
 
-  /**
-   * Fences later statements to one plugin and one wallet. A null `pluginId`
-   * restores core access.
-   */
-  sqlSetScope: (
+  /** Runs one query fenced to one plugin and one wallet. */
+  sqlQueryScoped: (
     handle: number,
-    pluginId: string | null,
-    walletPrefix: string | null,
-    walletId: string | null
-  ) => Promise<void>
+    pluginId: string,
+    walletPrefix: string,
+    walletId: string | null,
+    sql: string,
+    paramsJson: string | undefined
+  ) => Promise<string>
   sqlClose: (handle: number) => Promise<void>
   sqlDelete: (name: string) => Promise<void>
 }

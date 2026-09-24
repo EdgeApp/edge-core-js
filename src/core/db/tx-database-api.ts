@@ -140,12 +140,10 @@ export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
       })
 
       /*
-       * The fence goes on for this call and comes off after it.
-       *
-       * Only this one. Every other method composes its own SQL from validated
-       * inputs and never interpolates plugin text, so scoping them would mean
-       * paying two extra native calls to have the authorizer check statements
-       * the core wrote itself.
+       * Only this call is fenced. Every other method composes its own SQL
+       * from validated inputs and never interpolates plugin text, so there is
+       * nothing in it for the authorizer to check -- and a batch cannot run
+       * fenced at all, since the fence refuses the transaction it opens.
        */
       return await driver.queryScoped<T>(
         { pluginId, walletPrefix: prefix, walletId },

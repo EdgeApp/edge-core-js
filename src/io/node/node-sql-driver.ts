@@ -2,13 +2,11 @@ import { mkdirSync } from 'fs'
 import { dirname, join } from 'path'
 
 import {
-  connectStatement,
   EdgeSqlDriver,
   EdgeSqlScope,
   EdgeSqlStatement,
   EdgeSqlValue,
-  makeSerializer,
-  VIRTUAL_TABLES_SQL
+  makeSerializer
 } from '../../core/db/db-driver'
 import { RATE_DATABASE_NAME } from '../../core/db/rate-cache'
 
@@ -34,12 +32,14 @@ interface EdgeSqlAddon {
   batch: (handle: number, statementsJson: string) => string
   query: (handle: number, sql: string, paramsJson: string | null) => string
   attach: (handle: number, path: string, alias: string) => void
-  setScope: (
+  queryScoped: (
     handle: number,
-    pluginId: string | null,
-    walletPrefix: string | null,
-    walletId: string | null
-  ) => void
+    pluginId: string,
+    walletPrefix: string,
+    walletId: string | null,
+    sql: string,
+    paramsJson: string | null
+  ) => string
   close: (handle: number) => void
   remove: (path: string) => void
 }
@@ -162,18 +162,16 @@ export function makeNodeSqlDriver(
     ): Promise<T[]> {
       return await serialize(async () => {
         assertOpen()
-        const run = (text: string, values?: EdgeSqlValue[]): any[] =>
-          JSON.parse(sql.query(handle, text, toJsonParams(values)))
-
-        for (const { name } of run(VIRTUAL_TABLES_SQL)) {
-          run(connectStatement(name))
-        }
-        sql.setScope(handle, scope.pluginId, scope.walletPrefix, scope.walletId)
-        try {
-          return run(sqlText, params)
-        } finally {
-          sql.setScope(handle, null, null, null)
-        }
+        return JSON.parse(
+          sql.queryScoped(
+            handle,
+            scope.pluginId,
+            scope.walletPrefix,
+            scope.walletId,
+            sqlText,
+            toJsonParams(params)
+          )
+        )
       })
     },
 

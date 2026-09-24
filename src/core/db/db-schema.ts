@@ -313,9 +313,10 @@ export function reindexAssets(scope?: ReindexScope): string[] {
  * plugin cannot reach another wallet's rows even by naming them, because it
  * has no way to name them.
  *
- * The trigger names matter: the authorizer allows `edge_wallet()` only inside
- * an object whose name starts `tx_chain_scoped`, so renaming one would get it
- * denied by the fence it exists to satisfy.
+ * The trigger names matter: the authorizer allows `edge_wallet()` and
+ * `edge_plugin()` only inside this view and the triggers `gCoreTriggers` lists
+ * in `edge-sql.c`. Any trigger a plugin's write can fire has to be on that
+ * list, so adding or renaming one here means changing it there.
  */
 const scopedView = `
 CREATE VIEW tx_chain_scoped AS
