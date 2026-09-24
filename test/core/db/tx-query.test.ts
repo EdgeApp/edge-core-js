@@ -6,6 +6,7 @@ import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { prepareDatabase } from '../../../src/core/db/db-open'
 import { saveTxMetas } from '../../../src/core/db/meta-writer'
 import {
+  logUnreadableTxs,
   queryTxPage,
   readTx,
   streamTxPages
@@ -203,15 +204,17 @@ describe('account transaction query', function () {
       await queryTxPage(spy, { limit: 1, after: cursor })
       await queryTxPage(spy, { walletIds: ['W1'] })
       await queryTxPage(spy, { tokenIds: [null] })
-      expect(plans.length).equals(4)
+      await queryTxPage(spy, { sort: { field: 'date', direction: 'asc' } })
+      await queryTxPage(spy, { direction: 'send' })
+      expect(plans.length).equals(6)
       for (const plan of plans) {
         expect(plan).matches(/tx_asset_(wallet_|token_)?date_idx/)
-        expect(plan).does.not.include('GROUP BY')
+        expect(plan).does.not.include('TEMP B-TREE')
       }
 
       // The same query again is already known to be fine:
       await queryTxPage(spy, { limit: 1, after: cursor })
-      expect(plans.length).equals(4)
+      expect(plans.length).equals(6)
     } finally {
       await driver.close()
     }
@@ -606,6 +609,29 @@ describe('account transaction query', function () {
     }
   })
 
+  it('applies an offset once while streaming', async function () {
+    const driver = await makeDb(makeSeries(7))
+    try {
+      const seen: string[] = []
+      for await (const batch of streamTxPages(driver, {
+        limit: 2,
+        offset: 1
+      })) {
+        seen.push(...batch.map(tx => tx.txid))
+      }
+      expect(seen).deep.equals([
+        'tx005',
+        'tx004',
+        'tx003',
+        'tx002',
+        'tx001',
+        'tx000'
+      ])
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('pages by offset for callers that index', async function () {
     const driver = await makeDb(makeSeries(5))
     try {
@@ -697,7 +723,7 @@ describe('query metadata', function () {
   it('returns what the user wrote, not only what the chain said', async function () {
     const driver = await makeDb([makeTx()])
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: file({
@@ -734,7 +760,7 @@ describe('query metadata', function () {
       })
     ])
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: file({ tokens: { '': { metadata: { name: 'What I typed' } } } })
@@ -754,7 +780,7 @@ describe('query metadata', function () {
       // The index takes the earlier of the two dates, and every sort and
       // date predicate runs against that -- so returning the chain's date
       // would order a list by one number and label it with another.
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         { txid: 'tx1', file: file({ creationDate: 1717000000 }) }
       ])
 
@@ -768,7 +794,7 @@ describe('query metadata', function () {
   it('keeps the chain date when the metadata is later', async function () {
     const driver = await makeDb([makeTx({ date: '2024-06-01T12:00:00.000Z' })])
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         { txid: 'tx1', file: file({ creationDate: 1799999999 }) }
       ])
 
@@ -782,7 +808,7 @@ describe('query metadata', function () {
   it('carries the swap record and what the sender asked for', async function () {
     const driver = await makeDb([makeTx()])
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: file({
@@ -801,6 +827,47 @@ describe('query metadata', function () {
         'bc1qexample'
       )
       expect(tx.txSecret).equals('monero-key')
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('starts at one bound and stops before the other', async function () {
+    const driver = await makeDb([
+      makeTx({ txid: 'early', date: '2024-06-01T00:00:00.000Z' }),
+      makeTx({ txid: 'late', date: '2024-06-02T00:00:00.000Z' })
+    ])
+    try {
+      expect(
+        await txids(driver, {
+          afterDate: new Date('2024-06-01T00:00:00.000Z'),
+          beforeDate: new Date('2024-06-02T00:00:00.000Z')
+        })
+      ).deep.equals(['early'])
+      expect(
+        await txids(driver, { afterDate: new Date('2024-06-01T00:00:00.001Z') })
+      ).deep.equals(['late'])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('lists the rest when one stored document is unreadable', async function () {
+    const driver = await makeDb(makeSeries(3))
+    try {
+      const messages: string[] = []
+      logUnreadableTxs(driver, message => messages.push(message))
+      await driver.exec([
+        {
+          sql: `UPDATE tx_chain SET doc = jsonb_set(doc, '$.memos', 7)
+                 WHERE txid = 'tx001'`
+        }
+      ])
+
+      expect(await txids(driver, {})).deep.equals(['tx002', 'tx000'])
+      expect(await txids(driver, {})).deep.equals(['tx002', 'tx000'])
+      expect(messages.length).equals(1)
+      expect(messages[0]).includes('tx001')
     } finally {
       await driver.close()
     }

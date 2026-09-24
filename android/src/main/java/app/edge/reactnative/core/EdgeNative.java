@@ -10,6 +10,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -110,38 +111,45 @@ class EdgeNative {
       case "sqlOpen":
         {
           byte[] key = Base64.decode(args.getString(1), Base64.DEFAULT);
-          promise.resolve(sqlOpen(databasePath(args.getString(0)), key));
+          promise.resolve(sqlOpen(toUtf8(databasePath(args.getString(0))), key));
         }
         break;
 
       case "sqlExec":
-        promise.resolve(sqlExec(args.getInt(0), args.getString(1)));
+        promise.resolve(fromUtf8(sqlExec(args.getInt(0), toUtf8(args.getString(1)))));
         break;
 
       case "sqlBatch":
-        promise.resolve(sqlBatch(args.getInt(0), args.getString(1)));
+        promise.resolve(fromUtf8(sqlBatch(args.getInt(0), toUtf8(args.getString(1)))));
         break;
 
       case "sqlQuery":
         promise.resolve(
-            sqlQuery(
-                args.getInt(0),
-                args.getString(1),
-                args.isNull(2) ? null : args.getString(2)));
+            fromUtf8(
+                sqlQuery(
+                    args.getInt(0),
+                    toUtf8(args.getString(1)),
+                    args.isNull(2) ? null : toUtf8(args.getString(2)))));
         break;
 
       case "sqlAttach":
-        sqlAttach(args.getInt(0), databasePath(args.getString(1)), args.getString(2));
+        sqlAttach(
+            args.getInt(0),
+            toUtf8(databasePath(args.getString(1))),
+            toUtf8(args.getString(2)));
         promise.resolve(null);
         break;
 
-      case "sqlSetScope":
-        sqlSetScope(
-            args.getInt(0),
-            args.isNull(1) ? null : args.getString(1),
-            args.isNull(2) ? null : args.getString(2),
-            args.isNull(3) ? null : args.getString(3));
-        promise.resolve(null);
+      case "sqlQueryScoped":
+        promise.resolve(
+            fromUtf8(
+                sqlQueryScoped(
+                    args.getInt(0),
+                    toUtf8(args.getString(1)),
+                    toUtf8(args.getString(2)),
+                    args.isNull(3) ? null : toUtf8(args.getString(3)),
+                    toUtf8(args.getString(4)),
+                    args.isNull(5) ? null : toUtf8(args.getString(5)))));
         break;
 
       case "sqlClose":
@@ -150,7 +158,7 @@ class EdgeNative {
         break;
 
       case "sqlDelete":
-        sqlDelete(databasePath(args.getString(0)));
+        sqlDelete(toUtf8(databasePath(args.getString(0))));
         promise.resolve(null);
         break;
 
@@ -255,24 +263,40 @@ class EdgeNative {
     return new File(folder, name + ".db").getAbsolutePath();
   }
 
+  /**
+   * Text for the SQL library, which reads UTF-8 up to a zero byte.
+   *
+   * <p>The JNI specification gives its own string functions a different encoding for emoji. Android
+   * does not follow it today, but calls that a bug, and a change would alter the text we store.
+   */
+  private static byte[] toUtf8(String text) {
+    if (text == null) return null;
+    byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+    return Arrays.copyOf(bytes, bytes.length + 1);
+  }
+
+  private static String fromUtf8(byte[] bytes) {
+    return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
+  }
+
   // See android/src/main/cpp/edge-sql.h. These throw on failure, which `call`
-  // turns into a rejected promise like any other error.
-  private native int sqlOpen(String path, byte[] key);
+  // turns into a rejected promise like any other error. All text is `toUtf8`.
+  private native int sqlOpen(byte[] path, byte[] key);
 
-  private native String sqlExec(int handle, String statements);
+  private native byte[] sqlExec(int handle, byte[] statements);
 
-  private native String sqlBatch(int handle, String statements);
+  private native byte[] sqlBatch(int handle, byte[] statements);
 
-  private native String sqlQuery(int handle, String sql, String params);
+  private native byte[] sqlQuery(int handle, byte[] sql, byte[] params);
 
-  private native void sqlAttach(int handle, String path, String alias);
+  private native void sqlAttach(int handle, byte[] path, byte[] alias);
 
-  private native void sqlSetScope(
-      int handle, String pluginId, String walletPrefix, String walletId);
+  private native byte[] sqlQueryScoped(
+      int handle, byte[] pluginId, byte[] walletPrefix, byte[] walletId, byte[] sql, byte[] params);
 
   private native void sqlClose(int handle);
 
-  private native void sqlDelete(String path);
+  private native void sqlDelete(byte[] path);
 
   static {
     System.loadLibrary("edge-core-jni");

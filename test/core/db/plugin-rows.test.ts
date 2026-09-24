@@ -407,4 +407,103 @@ describe('plugin rows', function () {
       await driver.close()
     }
   })
+
+  it('finds rows by a null', async function () {
+    const { driver, prefix } = await setup()
+    try {
+      await putRows(driver, prefix, spec, [
+        {
+          table: 'utxo',
+          rows: [
+            { id: 'missing', scriptPubkey: 'a' },
+            { id: 'null', spent: null, scriptPubkey: 'a' },
+            { id: 'set', spent: true, scriptPubkey: 'a' }
+          ]
+        }
+      ])
+      const rows = await findRows(driver, prefix, spec, 'utxo', {
+        equals: { '$.spent': null }
+      })
+      expect(rows.map((row: any) => row.id)).has.members(['missing', 'null'])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('crosses the bridge once per read', async function () {
+    const { driver, prefix } = await setup()
+    try {
+      await putRows(driver, prefix, spec, [
+        { table: 'address', rows: [address('a', 0), address('b', 1)] },
+        { table: 'utxo', rows: [{ id: 'u1', spent: false }] }
+      ])
+      let queries = 0
+      const counted: EdgeSqlDriver = {
+        ...driver,
+        async query(sql, params) {
+          ++queries
+          return await driver.query(sql, params)
+        }
+      }
+
+      // Two requests for one table stay two answers:
+      const results = await getRows(counted, prefix, spec, [
+        { table: 'address', keys: ['a', 'nope'] },
+        { table: 'utxo', keys: ['u1'] },
+        { table: 'address', keys: ['b'] }
+      ])
+      expect(queries).equals(1)
+      expect(
+        results.map(({ rows }) =>
+          rows.map((row: any) => row?.scriptPubkey ?? row?.id)
+        )
+      ).deep.equals([['a', undefined], ['u1'], ['b']])
+
+      // The first query of a shape also checks that an index answers it:
+      const query = { equals: { '$.spent': false } }
+      await findRows(counted, prefix, spec, 'utxo', query)
+      queries = 0
+      await findRows(counted, prefix, spec, 'utxo', query)
+      expect(queries).equals(1)
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('removes more rows than a statement can bind', async function () {
+    const fixture = await setup()
+    try {
+      const ids = Array.from({ length: 33000 }, (_, i) => `u${i}`)
+      await putRows(fixture.driver, fixture.prefix, spec, [
+        {
+          table: 'utxo',
+          rows: [{ id: 'keep' }, { id: 'u0' }, { id: 'u32999' }]
+        }
+      ])
+      await removeRows(fixture.driver, fixture.prefix, spec, [
+        { table: 'utxo', keys: ids }
+      ])
+      expect(
+        await findRows(fixture.driver, fixture.prefix, spec, 'utxo', {})
+      ).deep.equals([{ id: 'keep' }])
+    } finally {
+      await fixture.driver.close()
+    }
+  })
+
+  it('names the missing key field without quoting the row', async function () {
+    const fixture = await setup()
+    try {
+      const error = await putRows(fixture.driver, fixture.prefix, spec, [
+        { table: 'utxo', rows: [{ secret: 'L1aW' }] }
+      ]).then(
+        () => undefined,
+        (error: unknown) => error
+      )
+      expect(String(error)).includes('id')
+      expect(String(error)).does.not.include('L1aW')
+    } finally {
+      await fixture.driver.close()
+    }
+  })
 })

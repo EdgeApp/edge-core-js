@@ -29,15 +29,6 @@ export interface EdgeSqlScope {
   walletId: string | null
 }
 
-/** Names every virtual table, for `connectStatement`. */
-export const VIRTUAL_TABLES_SQL = `SELECT name FROM sqlite_schema
-  WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'`
-
-/** A statement that connects one virtual table and reads nothing. */
-export function connectStatement(name: string): string {
-  return `SELECT 1 FROM "${name.replace(/"/g, '""')}" LIMIT 0`
-}
-
 export interface EdgeSqlDriver {
   /** Runs statements one at a time. Returns rows changed per statement. */
   exec: (statements: EdgeSqlStatement[]) => Promise<number[]>
@@ -65,16 +56,10 @@ export interface EdgeSqlDriver {
   /**
    * Runs one query fenced to a plugin and a wallet.
    *
-   * One unit on this driver: nothing else runs between the fence going on
-   * and coming off, so no other caller's statement is ever compiled under a
-   * plugin's scope. Enforcement is native, at statement-compile time, so it
-   * costs no bridge traffic per row.
-   *
-   * Every virtual table is connected first, in core mode. SQLite connects one
-   * the first time a statement reaches it, and FTS5 does that by reading its
-   * own shadow tables -- reads the fence cannot tell from the plugin's. A
-   * plugin statement that was the first on a connection to fire a
-   * search-index trigger would otherwise be refused.
+   * One native call: the fence goes on and comes off inside it, so no other
+   * caller's statement is ever compiled under a plugin's scope. Enforcement
+   * is at statement-compile time, and `edge-sql.h` says what it does and does
+   * not protect against.
    */
   queryScoped: <T>(
     scope: EdgeSqlScope,
@@ -149,3 +134,32 @@ export type SqlDriverFactory = Pick<
   EdgeInternalIo,
   'makeSqlDriver' | 'deleteSqlDatabase'
 >
+
+/** Spells parameters for a native side that takes them as JSON text. */
+export function toJsonParams(
+  params: EdgeSqlValue[] | undefined
+): string | undefined {
+  if (params == null || params.length === 0) return undefined
+  return JSON.stringify(params)
+}
+
+/** Spells statements for a native side that takes them as JSON text. */
+export function toJsonStatements(statements: EdgeSqlStatement[]): string {
+  return JSON.stringify(
+    statements.map(({ sql, params }) => ({ sql, params: params ?? [] }))
+  )
+}
+
+/**
+ * True when SQLite says the bytes on disk are not a database this key opens.
+ *
+ * These are the messages for `SQLITE_NOTADB` and `SQLITE_CORRUPT`, which is
+ * all that crosses the native bridge. Anything else, such as a full disk, a
+ * locked file or a missing library, says nothing about the file. Neither does
+ * "malformed JSON", which is about one value a statement read.
+ */
+export function isDamagedDatabaseError(error: unknown): boolean {
+  return /file is not a database|database disk image is malformed|malformed database schema/i.test(
+    String(error)
+  )
+}

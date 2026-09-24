@@ -8,6 +8,7 @@
 
 #include "edge-sql.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +60,8 @@ typedef struct {
    * first time a write reaches it on a connection.
    */
   int stepping;
+  /* How much more this fenced query may do; see `limitWork`. */
+  int ticksLeft;
 } EdgeSqlScope;
 
 /*
@@ -68,6 +71,11 @@ typedef struct {
  * `edge_wallet()` are handed `&slot->scope` when the connection opens, so a
  * growable array of structs would leave those pointers dangling the first time
  * it reallocated. An array of pointers grows safely.
+ *
+ * The array itself does move, and calls for different databases arrive on
+ * different threads, so every read of `gSlots` or `gCapacity` holds the lock.
+ * What a slot points at needs none: the driver above runs one call at a time
+ * per handle.
  */
 typedef struct {
   sqlite3 *db;
@@ -76,26 +84,28 @@ typedef struct {
 
 static EdgeSqlSlot **gSlots;
 static int gCapacity;
-static sqlite3_mutex *gMutex;
 
-static void edgeSqlInit(void) {
-  if (gMutex == NULL) gMutex = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);
+/*
+ * A static mutex, which SQLite creates before anyone can ask for it. One
+ * allocated on first use would itself be a race between two first opens.
+ */
+static sqlite3_mutex *slotMutex(void) {
+  return sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
 }
 
-static sqlite3 *lookup(int handle) {
-  if (handle < 0 || handle >= gCapacity || gSlots[handle] == NULL) return NULL;
-  return gSlots[handle]->db;
-}
-
-/** The scope belonging to an open connection, by identity. */
-static EdgeSqlScope *scopeFor(sqlite3 *db) {
-  for (int i = 0; i < gCapacity; ++i) {
-    if (gSlots[i] != NULL && gSlots[i]->db == db) return &gSlots[i]->scope;
+/** The open slot a handle names, or NULL. */
+static EdgeSqlSlot *lookup(int handle) {
+  sqlite3_mutex *mutex = slotMutex();
+  EdgeSqlSlot *slot = NULL;
+  sqlite3_mutex_enter(mutex);
+  if (handle >= 0 && handle < gCapacity && gSlots[handle] != NULL &&
+      gSlots[handle]->db != NULL) {
+    slot = gSlots[handle];
   }
-  return NULL;
+  sqlite3_mutex_leave(mutex);
+  return slot;
 }
 
-/** Reserves a handle for `db`, growing the table if every slot is busy. */
 /** Fills an empty slot, allocating it if this is its first use. */
 static int fillSlot(int i, sqlite3 *db) {
   if (gSlots[i] == NULL) {
@@ -107,6 +117,11 @@ static int fillSlot(int i, sqlite3 *db) {
   return i;
 }
 
+/**
+ * Reserves a handle for `db`, growing the table if every slot is busy.
+ *
+ * The caller holds the lock.
+ */
 static int takeHandle(sqlite3 *db) {
   /*
    * Any slot that is free, allocated or not. Skipping the never-allocated
@@ -364,19 +379,19 @@ static void edgeNativeAmountKeyFunc(
  * parser to disagree with the one the query layer uses.
  */
 static int bindParams(
-    sqlite3 *db,
+    EdgeSqlSlot *slot,
     sqlite3_stmt *statement,
     const char *paramsJson,
     char **error
 ) {
   if (paramsJson == NULL || paramsJson[0] == 0) return SQLITE_OK;
 
+  sqlite3 *db = slot->db;
   sqlite3_stmt *iterator = NULL;
-  EdgeSqlScope *scope = scopeFor(db);
-  if (scope != NULL) ++scope->internal;
+  ++slot->scope.internal;
   int status = sqlite3_prepare_v2(
       db, "SELECT type, value FROM json_each(?1)", -1, &iterator, NULL);
-  if (scope != NULL) --scope->internal;
+  --slot->scope.internal;
   if (status != SQLITE_OK) {
     failDb(error, db);
     return status;
@@ -422,7 +437,7 @@ typedef struct {
  * read cursor is open on the connection while the batch writes to it.
  */
 static int readStatements(
-    sqlite3 *db,
+    EdgeSqlSlot *slot,
     const char *statementsJson,
     EdgeStatement **out,
     int *count,
@@ -431,15 +446,15 @@ static int readStatements(
   *out = NULL;
   *count = 0;
 
+  sqlite3 *db = slot->db;
   sqlite3_stmt *iterator = NULL;
-  EdgeSqlScope *scope = scopeFor(db);
-  if (scope != NULL) ++scope->internal;
+  ++slot->scope.internal;
   int status = sqlite3_prepare_v2(
       db,
       "SELECT json_extract(value, '$.sql'), json_extract(value, '$.params')"
       "  FROM json_each(?1)",
       -1, &iterator, NULL);
-  if (scope != NULL) --scope->internal;
+  --slot->scope.internal;
   if (status != SQLITE_OK) {
     failDb(error, db);
     return status;
@@ -492,12 +507,13 @@ static void freeStatements(EdgeStatement *list, int count) {
 
 /* Runs every statement, appending each one's change count to `out`. */
 static int runStatements(
-    sqlite3 *db,
+    EdgeSqlSlot *slot,
     EdgeStatement *list,
     int count,
     sqlite3_str *out,
     char **error
 ) {
+  sqlite3 *db = slot->db;
   for (int i = 0; i < count; ++i) {
     /*
      * One entry may hold several statements -- a schema block, for instance.
@@ -521,7 +537,7 @@ static int runStatements(
       if (statement == NULL) continue;
 
       if (first) {
-        status = bindParams(db, statement, list[i].params, error);
+        status = bindParams(slot, statement, list[i].params, error);
         if (status != SQLITE_OK) {
           sqlite3_finalize(statement);
           return status;
@@ -572,6 +588,27 @@ static void edgeWalletFunc(
   }
 }
 
+/*
+ * `edge_plugin()` -- the plugin a statement is currently fenced to.
+ *
+ * The scoped view's triggers stamp it onto every document they write, under
+ * the same rules as `edge_wallet()`.
+ */
+static void edgePluginFunc(
+    sqlite3_context *context,
+    int argc,
+    sqlite3_value **argv
+) {
+  (void)argc;
+  (void)argv;
+  const EdgeSqlScope *scope = sqlite3_user_data(context);
+  if (scope == NULL || scope->pluginId == NULL) {
+    sqlite3_result_null(context);
+  } else {
+    sqlite3_result_text(context, scope->pluginId, -1, SQLITE_TRANSIENT);
+  }
+}
+
 static int isCoreTable(const char *name) {
   return strcmp(name, "tx_chain") == 0 || strcmp(name, "tx_meta") == 0 ||
          strcmp(name, "tx_asset_idx") == 0 ||
@@ -584,6 +621,120 @@ static int isCoreTable(const char *name) {
 
 static int hasPrefix(const char *text, const char *prefix) {
   return strncmp(text, prefix, strlen(prefix)) == 0;
+}
+
+/* The view a plugin's transactions come through. */
+#define SCOPED_VIEW "tx_chain_scoped"
+
+/*
+ * Every trigger in the core's schema, by exact name.
+ *
+ * The tests compare this list to the schema, so a new trigger cannot be
+ * forgotten here.
+ */
+static const char *const gCoreTriggers[] = {
+    "tx_chain_scoped_ins", "tx_chain_scoped_upd", "tx_chain_scoped_del",
+    "tx_search_ins_fts",   "tx_search_del_fts",   "tx_search_upd_fts",
+    "tx_chain_ins_idx",    "tx_chain_upd_idx",    "tx_chain_del_idx",
+    "tx_meta_ins_idx",     "tx_meta_upd_idx",     "tx_meta_del_idx",
+};
+#define CORE_TRIGGER_COUNT \
+  ((int)(sizeof(gCoreTriggers) / sizeof(gCoreTriggers[0])))
+
+static int isCoreTrigger(const char *name) {
+  for (int i = 0; i < CORE_TRIGGER_COUNT; ++i) {
+    if (strcmp(name, gCoreTriggers[i]) == 0) return 1;
+  }
+  return 0;
+}
+
+static int isNameChar(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+         c == '$' || c >= 0x80;
+}
+
+/* True when `sql` spells `word` as a whole name, in any case. */
+static int spellsName(const char *sql, const char *word) {
+  const int length = (int)strlen(word);
+  for (const char *p = sql; *p != 0; ++p) {
+    if (sqlite3_strnicmp(p, word, length) != 0) continue;
+    const unsigned char after = (unsigned char)p[length];
+    if (isNameChar(after) || (after >= '0' && after <= '9')) continue;
+    if (p > sql && isNameChar((unsigned char)p[-1])) continue;
+    return 1;
+  }
+  return 0;
+}
+
+/*
+ * Finds a name that plugin SQL may not spell, or returns NULL.
+ *
+ * SQLite tells the authorizer which view or trigger is responsible for an
+ * access, and the authorizer trusts the core's own names there. Two pieces of
+ * plugin text reach it under such a name: a `WITH` clause that takes the name
+ * for itself, and the `WHERE` clause of a write through the scoped view,
+ * which SQLite compiles as part of the view. Neither works without spelling
+ * one of these names, so the text may not contain them.
+ *
+ * This looks at the raw text, strings and comments included, because a
+ * second tokenizer that disagreed with SQLite's would be a hole. A value that
+ * holds one of these names belongs in a parameter.
+ */
+static const char *findReservedName(const char *sql) {
+  static const char *const reserved[] = {"tx_chain", "edge_wallet",
+                                         "edge_plugin"};
+  for (int i = 0; i < 3; ++i) {
+    if (spellsName(sql, reserved[i])) return reserved[i];
+  }
+  for (int i = 0; i < CORE_TRIGGER_COUNT; ++i) {
+    if (spellsName(sql, gCoreTriggers[i])) return gCoreTriggers[i];
+  }
+  return NULL;
+}
+
+/*
+ * The SQL functions a plugin's own text may call, besides `json*`.
+ *
+ * A list of what is allowed, because the build registers more than plain SQL:
+ * the cipher's own functions report the account file's salt and change the
+ * cipher settings of this connection, and the full-text index has functions
+ * that read its storage. A function SQLite gains later stays out until it is
+ * added here.
+ */
+static const char *const gPluginFunctions[] = {
+    "->",           "->>",          "abs",
+    "avg",          "char",         "coalesce",
+    "concat",       "concat_ws",    "count",
+    "cume_dist",    "current_date", "current_time",
+    "current_timestamp",            "date",
+    "datetime",     "dense_rank",   "edge_native_amount_key",
+    "first_value",  "format",       "glob",
+    "group_concat", "hex",          "if",
+    "ifnull",       "iif",          "instr",
+    "julianday",    "lag",          "last_value",
+    "lead",         "length",       "like",
+    "likelihood",   "likely",       "lower",
+    "ltrim",        "max",          "min",
+    "nth_value",    "ntile",        "nullif",
+    "octet_length", "percent_rank", "printf",
+    "quote",        "random",       "randomblob",
+    "rank",         "replace",      "round",
+    "row_number",   "rtrim",        "sign",
+    "strftime",     "string_agg",   "substr",
+    "substring",    "sum",          "time",
+    "timediff",     "total",        "trim",
+    "typeof",       "unhex",        "unicode",
+    "unixepoch",    "unlikely",     "upper",
+    "zeroblob",
+};
+
+static int isPluginFunction(const char *name) {
+  if (sqlite3_strnicmp(name, "json", 4) == 0) return 1;
+  const int count = (int)(sizeof(gPluginFunctions) / sizeof(char *));
+  for (int i = 0; i < count; ++i) {
+    if (sqlite3_stricmp(name, gPluginFunctions[i]) == 0) return 1;
+  }
+  return 0;
 }
 
 /*
@@ -657,17 +808,24 @@ static int authorize(
       return SQLITE_DENY;
 
     case SQLITE_FUNCTION:
+      if (arg2 == NULL) return SQLITE_DENY;
+      /* A core trigger is the core's own text. */
+      if (arg4 != NULL && isCoreTrigger(arg4)) return SQLITE_OK;
       /*
-       * `edge_wallet` is ours. The scoped view and its triggers call it on the
-       * plugin's behalf, which `arg4` identifies; the plugin's own SQL may
-       * not, or it could read back the scope it is fenced by.
+       * These two are ours. The scoped view calls them on the plugin's
+       * behalf; the plugin's own SQL may not, or it could read back the scope
+       * it is fenced by.
        */
-      if (arg2 != NULL && strcmp(arg2, "edge_wallet") == 0) {
-        return arg4 != NULL && hasPrefix(arg4, "tx_chain_scoped")
-                   ? SQLITE_OK
-                   : SQLITE_DENY;
+      if (strcmp(arg2, "edge_wallet") == 0 ||
+          strcmp(arg2, "edge_plugin") == 0) {
+        return arg4 != NULL && strcmp(arg4, SCOPED_VIEW) == 0 ? SQLITE_OK
+                                                              : SQLITE_DENY;
       }
-      return SQLITE_OK;
+      /*
+       * The view's name is no reason to trust anything else: the filter of a
+       * write through the view arrives under it.
+       */
+      return isPluginFunction(arg2) ? SQLITE_OK : SQLITE_DENY;
 
     case SQLITE_READ:
     case SQLITE_INSERT:
@@ -679,15 +837,26 @@ static int authorize(
       /*
        * Anything SQLite reaches on our behalf.
        *
-       * `arg4` names the innermost trigger or view responsible, and is NULL
-       * when the statement named the object itself. Every trigger and view
-       * here is core-authored -- plugins cannot create either, see the DENY
-       * list above -- so a non-NULL `arg4` means SQLite is executing schema we
-       * wrote rather than SQL they wrote, and what it touches underneath is
-       * our business, not theirs. A write through `tx_chain_scoped` fires the
-       * index triggers, which expand `json_each` and update `tx_asset_idx`.
+       * `arg4` names the innermost trigger, view or `WITH` clause
+       * responsible, and is NULL when the statement named the object itself.
+       * A trigger here is core-authored, since plugins cannot create one, so
+       * what it touches underneath is our business and not theirs. A write
+       * through the scoped view fires the index triggers, which expand
+       * `json_each` and update `tx_asset_idx`.
+       *
+       * The view's name covers one read, of the table behind it. It also
+       * arrives with the filter of a write through the view, which is the
+       * plugin's own text, so everything else gets the rules below. Any other
+       * name is one the plugin made up. `findReservedName` has already
+       * refused a statement that spells the core's.
        */
-      if (arg4 != NULL) return SQLITE_OK;
+      if (arg4 != NULL) {
+        if (isCoreTrigger(arg4)) return SQLITE_OK;
+        if (!writing && strcmp(arg4, SCOPED_VIEW) == 0 &&
+            strcmp(arg1, "tx_chain") == 0) {
+          return SQLITE_OK;
+        }
+      }
 
       /*
        * The full-text index's own storage, and only while a statement that
@@ -704,7 +873,7 @@ static int authorize(
       if (hasPrefix(arg1, "sqlite_")) return SQLITE_DENY;
 
       /* The scoped view is the only door onto the core's transactions. */
-      if (strcmp(arg1, "tx_chain_scoped") == 0) return SQLITE_OK;
+      if (strcmp(arg1, SCOPED_VIEW) == 0) return SQLITE_OK;
 
       /*
        * Named directly. Reads of `token` are allowed because plugins need
@@ -752,34 +921,59 @@ static void clearScope(EdgeSqlScope *scope) {
   scope->stepping = 0;
 }
 
-int edgeSqlSetScope(
-    int handle,
+/*
+ * Limits on one fenced query.
+ *
+ * Every wallet in the account shares this connection, so a plugin query that
+ * never finishes would stall them all. Work is counted in SQLite's own
+ * virtual machine steps rather than in time: a query is stopped for what it
+ * asks, not for running on a slow phone. A hundred million steps is some
+ * thousand times what reading a 20,000-address table takes.
+ */
+#define STEPS_PER_TICK 100000
+#define MAX_TICKS 1000
+
+/* One value, one row or one whole answer, in bytes. */
+#define MAX_SCOPED_LENGTH (64 * 1024 * 1024)
+#define MAX_SCOPED_SQL_LENGTH (1024 * 1024)
+
+/*
+ * Rows in one answer.
+ *
+ * Short rows cost far more as JavaScript objects than as text, so the size
+ * limit alone would let millions through. A query that returns transaction
+ * documents meets the size limit first.
+ */
+#define MAX_SCOPED_ROWS 200000
+
+/** Stops a fenced query that has used up its steps. Core work has no limit. */
+static int limitWork(void *userData) {
+  EdgeSqlScope *scope = userData;
+  if (scope->pluginId == NULL) return 0;
+  return --scope->ticksLeft <= 0;
+}
+
+/*
+ * Fences every statement compiled from here on to one plugin and one wallet.
+ *
+ * `clearScope` restores core mode. The authorizer stays installed and returns
+ * OK for everything there, so there is one code path rather than two.
+ */
+static int setScope(
+    EdgeSqlScope *scope,
     const char *pluginId,
     const char *walletPrefix,
     const char *walletId,
     char **error
 ) {
-  sqlite3 *db = lookup(handle);
-  if (db == NULL) {
-    fail(error, "this database is closed");
-    return -1;
-  }
-  EdgeSqlScope *scope = &gSlots[handle]->scope;
   clearScope(scope);
-
-  if (pluginId == NULL) {
-    /*
-     * Core mode. The authorizer stays installed and returns OK for
-     * everything, so there is one code path rather than two.
-     */
-    return 0;
-  }
-
+  scope->ticksLeft = MAX_TICKS;
   scope->pluginId = copyString(pluginId);
   scope->walletId = walletId == NULL ? NULL : copyString(walletId);
-  scope->ownPrefix = copyString(walletPrefix == NULL ? "p_" : walletPrefix);
+  scope->ownPrefix = copyString(walletPrefix);
 
-  if (scope->pluginId == NULL || scope->ownPrefix == NULL) {
+  if (scope->pluginId == NULL || scope->ownPrefix == NULL ||
+      (walletId != NULL && scope->walletId == NULL)) {
     clearScope(scope);
     fail(error, "out of memory");
     return -1;
@@ -795,8 +989,6 @@ int edgeSqlOpen(
     int keyLength,
     char **error
 ) {
-  edgeSqlInit();
-
   sqlite3 *db = NULL;
   if (sqlite3_open(path, &db) != SQLITE_OK) {
     failDb(error, db);
@@ -888,28 +1080,32 @@ int edgeSqlOpen(
                           SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
                           edgeNativeAmountKeyFunc, NULL, NULL);
 
-  sqlite3_mutex_enter(gMutex);
+  sqlite3_mutex *mutex = slotMutex();
+  sqlite3_mutex_enter(mutex);
   int handle = takeHandle(db);
-  sqlite3_mutex_leave(gMutex);
+  EdgeSqlScope *scope = handle < 0 ? NULL : &gSlots[handle]->scope;
+  sqlite3_mutex_leave(mutex);
 
-  if (handle < 0) {
+  if (scope == NULL) {
     fail(error, "out of memory");
     sqlite3_close(db);
     return -1;
   }
 
   /*
-   * The scope is per handle and starts empty, which is core mode. Both hooks
+   * The scope is per handle and starts empty, which is core mode. The hooks
    * are installed once, here, rather than being swapped in and out per call --
    * `sqlite3_set_authorizer` replaces any previous authorizer, and a statement
    * already prepared is not re-checked, so toggling it under a statement cache
    * would be a way to lose the fence silently.
    */
-  EdgeSqlScope *scope = &gSlots[handle]->scope;
   clearScope(scope);
   sqlite3_create_function(db, "edge_wallet", 0, SQLITE_UTF8, scope,
                           edgeWalletFunc, NULL, NULL);
+  sqlite3_create_function(db, "edge_plugin", 0, SQLITE_UTF8, scope,
+                          edgePluginFunc, NULL, NULL);
   sqlite3_set_authorizer(db, authorize, scope);
+  sqlite3_progress_handler(db, STEPS_PER_TICK, limitWork, scope);
 
   return handle;
 }
@@ -920,11 +1116,12 @@ int edgeSqlAttach(
     const char *alias,
     char **error
 ) {
-  sqlite3 *db = lookup(handle);
-  if (db == NULL) {
+  EdgeSqlSlot *slot = lookup(handle);
+  if (slot == NULL) {
     fail(error, "this database is closed");
     return -1;
   }
+  sqlite3 *db = slot->db;
 
   /*
    * The alias is built into the statement rather than bound, because SQLite
@@ -983,15 +1180,16 @@ static char *execInternal(
     int transactional,
     char **error
 ) {
-  sqlite3 *db = lookup(handle);
-  if (db == NULL) {
+  EdgeSqlSlot *slot = lookup(handle);
+  if (slot == NULL) {
     fail(error, "this database is closed");
     return NULL;
   }
+  sqlite3 *db = slot->db;
 
   EdgeStatement *list = NULL;
   int count = 0;
-  if (readStatements(db, statementsJson, &list, &count, error) != SQLITE_OK) {
+  if (readStatements(slot, statementsJson, &list, &count, error) != SQLITE_OK) {
     return NULL;
   }
 
@@ -1003,7 +1201,7 @@ static char *execInternal(
 
   sqlite3_str *out = sqlite3_str_new(db);
   sqlite3_str_appendchar(out, 1, '[');
-  int status = runStatements(db, list, count, out, error);
+  int status = runStatements(slot, list, count, out, error);
   freeStatements(list, count);
 
   if (status != SQLITE_OK) {
@@ -1030,24 +1228,39 @@ char *edgeSqlBatch(int handle, const char *statementsJson, char **error) {
   return execInternal(handle, statementsJson, 1, error);
 }
 
-char *edgeSqlQuery(
-    int handle,
+/** True when nothing but space and comments follows a statement. */
+static int isLastStatement(sqlite3 *db, const char *tail) {
+  while (tail != NULL && *tail != 0) {
+    sqlite3_stmt *extra = NULL;
+    const char *next = NULL;
+    const int status = sqlite3_prepare_v2(db, tail, -1, &extra, &next);
+    sqlite3_finalize(extra);
+    if (status != SQLITE_OK || extra != NULL) return 0;
+    tail = next;
+  }
+  return 1;
+}
+
+/** Runs one query on an open slot, under whatever fence is up. */
+static char *queryInternal(
+    EdgeSqlSlot *slot,
     const char *sql,
     const char *paramsJson,
     char **error
 ) {
-  sqlite3 *db = lookup(handle);
-  if (db == NULL) {
-    fail(error, "this database is closed");
-    return NULL;
-  }
-
+  sqlite3 *db = slot->db;
   sqlite3_stmt *statement = NULL;
-  if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) != SQLITE_OK) {
+  const char *tail = NULL;
+  if (sqlite3_prepare_v2(db, sql, -1, &statement, &tail) != SQLITE_OK) {
     failDb(error, db);
     return NULL;
   }
-  if (bindParams(db, statement, paramsJson, error) != SQLITE_OK) {
+  if (!isLastStatement(db, tail)) {
+    fail(error, "a query is one statement, and this has more after it");
+    sqlite3_finalize(statement);
+    return NULL;
+  }
+  if (bindParams(slot, statement, paramsJson, error) != SQLITE_OK) {
     sqlite3_finalize(statement);
     return NULL;
   }
@@ -1058,8 +1271,8 @@ char *edgeSqlQuery(
 
   int status;
   int row = 0;
-  EdgeSqlScope *scope = scopeFor(db);
-  if (scope != NULL) ++scope->stepping;
+  const int scoped = slot->scope.pluginId != NULL;
+  ++slot->scope.stepping;
   while ((status = sqlite3_step(statement)) == SQLITE_ROW) {
     if (row++ > 0) sqlite3_str_appendchar(out, 1, ',');
     sqlite3_str_appendchar(out, 1, '{');
@@ -1071,31 +1284,143 @@ char *edgeSqlQuery(
       appendColumn(out, statement, i);
     }
     sqlite3_str_appendchar(out, 1, '}');
+
+    /*
+     * An answer over a limit is refused whole. Interrupting makes the next
+     * step fail and undo whatever the statement wrote.
+     */
+    if (scoped && (row > MAX_SCOPED_ROWS ||
+                   sqlite3_str_errcode(out) != SQLITE_OK)) {
+      sqlite3_interrupt(db);
+    }
   }
   sqlite3_finalize(statement);
-  if (scope != NULL) --scope->stepping;
+  --slot->scope.stepping;
 
   if (status != SQLITE_DONE) {
-    failDb(error, db);
+    if (scoped && row > MAX_SCOPED_ROWS) {
+      fail(error, "this query returns too many rows");
+    } else if (sqlite3_str_errcode(out) != SQLITE_OK) {
+      fail(error, "this query returns too much data");
+    } else if (status == SQLITE_INTERRUPT) {
+      fail(error, "this query does too much work, and was stopped");
+    } else {
+      failDb(error, db);
+    }
     sqlite3_free(sqlite3_str_finish(out));
     return NULL;
   }
 
   sqlite3_str_appendchar(out, 1, ']');
+  if (sqlite3_str_errcode(out) != SQLITE_OK) {
+    fail(error, "this query returns too much data");
+    sqlite3_free(sqlite3_str_finish(out));
+    return NULL;
+  }
   return sqlite3_str_finish(out);
 }
 
-void edgeSqlClose(int handle) {
-  edgeSqlInit();
-  sqlite3_mutex_enter(gMutex);
-  sqlite3 *db = lookup(handle);
-  if (db != NULL) {
-    /* The slot itself is kept and reused; only its contents are released. */
-    gSlots[handle]->db = NULL;
-    clearScope(&gSlots[handle]->scope);
+char *edgeSqlQuery(
+    int handle,
+    const char *sql,
+    const char *paramsJson,
+    char **error
+) {
+  EdgeSqlSlot *slot = lookup(handle);
+  if (slot == NULL) {
+    fail(error, "this database is closed");
+    return NULL;
   }
-  sqlite3_mutex_leave(gMutex);
-  if (db != NULL) sqlite3_close(db);
+  return queryInternal(slot, sql, paramsJson, error);
+}
+
+/*
+ * Connects every virtual table, in core mode.
+ *
+ * SQLite connects one the first time a statement reaches it, and FTS5 does
+ * that by reading its own shadow tables -- reads the fence cannot tell from
+ * the plugin's. A plugin statement that was the first on a connection to fire
+ * a search-index trigger would otherwise be refused.
+ */
+static int connectVirtualTables(sqlite3 *db, char **error) {
+  sqlite3_stmt *tables = NULL;
+  int status = sqlite3_prepare_v2(
+      db,
+      "SELECT 'SELECT 1 FROM \"' || replace(name, '\"', '\"\"') ||"
+      "       '\" LIMIT 0'"
+      "  FROM sqlite_schema"
+      " WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'",
+      -1, &tables, NULL);
+  while (status == SQLITE_OK && sqlite3_step(tables) == SQLITE_ROW) {
+    status = sqlite3_exec(db, (const char *)sqlite3_column_text(tables, 0),
+                          NULL, NULL, NULL);
+  }
+  if (status != SQLITE_OK) failDb(error, db);
+  sqlite3_finalize(tables);
+  return status;
+}
+
+char *edgeSqlQueryScoped(
+    int handle,
+    const char *pluginId,
+    const char *walletPrefix,
+    const char *walletId,
+    const char *sql,
+    const char *paramsJson,
+    char **error
+) {
+  EdgeSqlSlot *slot = lookup(handle);
+  if (slot == NULL) {
+    fail(error, "this database is closed");
+    return NULL;
+  }
+  if (pluginId == NULL || walletPrefix == NULL) {
+    fail(error, "a scoped query needs a plugin");
+    return NULL;
+  }
+  const char *reserved = findReservedName(sql);
+  if (reserved != NULL) {
+    char *message = sqlite3_mprintf(
+        "not authorized: a query cannot spell the name %s, so pass a value "
+        "that holds it as a parameter",
+        reserved);
+    fail(error, message == NULL ? "not authorized" : message);
+    sqlite3_free(message);
+    return NULL;
+  }
+  sqlite3 *db = slot->db;
+
+  if (connectVirtualTables(db, error) != SQLITE_OK) return NULL;
+  if (setScope(&slot->scope, pluginId, walletPrefix, walletId, error) != 0) {
+    return NULL;
+  }
+  int length = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, MAX_SCOPED_LENGTH);
+  int sqlLength =
+      sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, MAX_SCOPED_SQL_LENGTH);
+
+  char *out = queryInternal(slot, sql, paramsJson, error);
+
+  sqlite3_limit(db, SQLITE_LIMIT_LENGTH, length);
+  sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, sqlLength);
+  clearScope(&slot->scope);
+  return out;
+}
+
+void edgeSqlClose(int handle) {
+  EdgeSqlSlot *slot = lookup(handle);
+  if (slot == NULL) return;
+
+  /*
+   * Closed before the slot is given up: the connection holds pointers into
+   * it, and a freed slot can be taken by another thread at once. The slot
+   * itself is kept and reused; only its contents are released.
+   */
+  sqlite3_close(slot->db);
+  clearScope(&slot->scope);
+  sqlite3_mutex *mutex = slotMutex();
+  sqlite3_mutex_enter(mutex);
+  slot->db = NULL;
+  sqlite3_mutex_leave(mutex);
 }
 
 int edgeSqlDelete(const char *path, char **error) {
@@ -1108,9 +1433,16 @@ int edgeSqlDelete(const char *path, char **error) {
       return -1;
     }
     snprintf(name, size, "%s%s", path, suffixes[i]);
-    /* A missing sibling is the normal case, not a failure. */
-    remove(name);
+    /*
+     * A missing sibling is the normal case, not a failure. Anything else
+     * stops here, so a database that stays also keeps its journal.
+     */
+    int code = remove(name) == 0 ? 0 : errno;
     sqlite3_free(name);
+    if (code != 0 && code != ENOENT) {
+      fail(error, strerror(code));
+      return -1;
+    }
   }
   return 0;
 }

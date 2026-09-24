@@ -1,14 +1,14 @@
 import { base64 } from 'rfc4648'
 
 import {
-  connectStatement,
   EdgeSqlDriver,
   EdgeSqlScope,
-  EdgeSqlStatement,
   EdgeSqlValue,
   makeSerializer,
-  VIRTUAL_TABLES_SQL
+  toJsonParams,
+  toJsonStatements
 } from '../../core/db/db-driver'
+import { UNKEYED_DATABASE_NAMES } from '../../core/db/db-open'
 import { NativeBridge } from './native-bridge'
 
 /**
@@ -20,18 +20,6 @@ import { NativeBridge } from './native-bridge'
  * because it keeps the native surface a handful of methods wide rather than a
  * value protocol that iOS and Android could implement differently.
  */
-
-/** `EdgeSqlValue` already matches what JSON carries, minus `undefined`. */
-function toJsonParams(params: EdgeSqlValue[] | undefined): string | undefined {
-  if (params == null || params.length === 0) return undefined
-  return JSON.stringify(params)
-}
-
-function toJsonStatements(statements: EdgeSqlStatement[]): string {
-  return JSON.stringify(
-    statements.map(({ sql, params }) => ({ sql, params: params ?? [] }))
-  )
-}
 
 export function makeReactNativeSqlDriver(
   nativeBridge: NativeBridge,
@@ -93,36 +81,19 @@ export function makeReactNativeSqlDriver(
       params?: EdgeSqlValue[]
     ): Promise<T[]> {
       assertOpen()
-      return await serialize(async () => {
-        const run = async (
-          text: string,
-          values?: EdgeSqlValue[]
-        ): Promise<any[]> =>
-          JSON.parse(
-            await nativeBridge.call(
-              'sqlQuery',
-              handle,
-              text,
-              toJsonParams(values)
-            )
+      return await serialize(async () =>
+        JSON.parse(
+          await nativeBridge.call(
+            'sqlQueryScoped',
+            handle,
+            scope.pluginId,
+            scope.walletPrefix,
+            scope.walletId,
+            sql,
+            toJsonParams(params)
           )
-
-        for (const { name } of await run(VIRTUAL_TABLES_SQL)) {
-          await run(connectStatement(name))
-        }
-        await nativeBridge.call(
-          'sqlSetScope',
-          handle,
-          scope.pluginId,
-          scope.walletPrefix,
-          scope.walletId
         )
-        try {
-          return await run(sql, params)
-        } finally {
-          await nativeBridge.call('sqlSetScope', handle, null, null, null)
-        }
-      })
+      )
     },
 
     async close() {
@@ -139,6 +110,11 @@ export function makeReactNativeSqlDriverFactory(nativeBridge: NativeBridge): {
 } {
   return {
     async makeSqlDriver(name, key) {
+      // A file with no key would be a plaintext account database, so only
+      // the named device-wide databases may open without one:
+      if (key.length === 0 && !UNKEYED_DATABASE_NAMES.includes(name)) {
+        throw new Error('Refusing to open a database file without a key')
+      }
       const handle = await nativeBridge.call(
         'sqlOpen',
         name,

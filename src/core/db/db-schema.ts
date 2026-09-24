@@ -21,7 +21,7 @@
  * here is rebuildable, so a version mismatch drops the schema and recreates
  * it rather than trying to move data that can be reconstructed.
  */
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 6
 
 const documentTables = `
 CREATE TABLE tx_chain (
@@ -32,6 +32,17 @@ CREATE TABLE tx_chain (
   date         INTEGER GENERATED ALWAYS AS (unixepoch(doc ->> '$.date'))   VIRTUAL,
   block_height INTEGER GENERATED ALWAYS AS (doc ->> '$.blockHeight')       VIRTUAL,
   is_send      INTEGER GENERATED ALWAYS AS (doc ->> '$.isSend')            VIRTUAL,
+  PRIMARY KEY (wallet_id, txid)
+);
+
+-- The rows of a wallet whose engine is starting over, until it has.
+--
+-- Empty except during a resync. Rows found here when the file opens belong to
+-- a resync that never finished, and go back into tx_chain.
+CREATE TABLE tx_aside (
+  wallet_id TEXT NOT NULL,
+  txid      TEXT NOT NULL,
+  doc       BLOB NOT NULL,
   PRIMARY KEY (wallet_id, txid)
 );
 
@@ -107,7 +118,8 @@ CREATE TABLE wallet (
                      CHECK (staking_status IS NULL OR json_valid(staking_status)),
   wallet_state       TEXT CONSTRAINT wallet_state_json
                      CHECK (wallet_state IS NULL OR json_valid(wallet_state)),
-  meta_mirrored      INTEGER NOT NULL DEFAULT 0
+  meta_hash          TEXT,              -- the repo version tx_meta matches
+  history_imported   INTEGER NOT NULL DEFAULT 0
 );
 
 -- A wallet's balances, one row per asset.
@@ -203,6 +215,21 @@ CREATE INDEX tx_asset_token_date_idx
   ON tx_asset_idx (token_id, effective_date DESC, txid DESC, wallet_id DESC);
 `
 
+/** The account's fiat currency, or NULL before anything has chosen one. */
+export const DEFAULT_FIAT_SQL = `(SELECT value FROM setting WHERE key = 'defaultIsoFiat')`
+
+/**
+ * What the user typed for one asset, in the account's currency.
+ *
+ * `EdgeMetadata.exchangeAmount` is keyed by fiat code. The code is quoted
+ * inside the JSON path because SQLite reads an unquoted dot as another level
+ * of nesting, and would return NULL for a currency whose code contains one.
+ */
+export const userFiatAmount = (assetDoc: string): string =>
+  `json_extract(
+    ${assetDoc}, '$.metadata.exchangeAmount."' || ${DEFAULT_FIAT_SQL} || '"'
+  )`
+
 /**
  * Every asset a transaction touches, from both documents.
  *
@@ -234,14 +261,15 @@ function assetRows(scope?: ReindexScope): string {
       wallet_id, txid, token_id,
       max(native_amount) AS native_amount,
       max(network_fee)   AS network_fee,
-      max(has_metadata)  AS has_metadata
+      max(has_metadata)  AS has_metadata,
+      max(user_fiat)     AS user_fiat
     FROM (
       SELECT c.wallet_id, c.txid, key AS token_id, value AS native_amount,
-             NULL AS network_fee, 0 AS has_metadata
+             NULL AS network_fee, 0 AS has_metadata, NULL AS user_fiat
         FROM tx_chain c, json_each(c.doc, '$.nativeAmounts')
        ${chainWhere}
       UNION ALL
-      SELECT c.wallet_id, c.txid, key, NULL, value, 0
+      SELECT c.wallet_id, c.txid, key, NULL, value, 0, NULL
         FROM tx_chain c, json_each(c.doc, '$.networkFees')
        ${chainWhere}
       UNION ALL
@@ -250,7 +278,8 @@ function assetRows(scope?: ReindexScope): string {
                     OR value ->> '$.metadata.notes'    IS NOT NULL
                     OR value ->> '$.metadata.category' IS NOT NULL
                     OR value ->> '$.metadata.bizId'    IS NOT NULL
-                  THEN 1 ELSE 0 END
+                  THEN 1 ELSE 0 END,
+             ${userFiatAmount('value')}
         FROM tx_meta m, json_each(m.doc, '$.tokens')
        ${metaWhere}
     )
@@ -263,6 +292,18 @@ interface ReindexScope {
   txid: string
 }
 
+/** Every asset key one transaction's documents name. */
+const assetKeys = (scope: ReindexScope): string => {
+  const chainKeys = (path: string): string => `
+      SELECT key FROM tx_chain c, json_each(c.doc, '${path}')
+       WHERE c.wallet_id = ${scope.wallet} AND c.txid = ${scope.txid}`
+  return `${chainKeys('$.nativeAmounts')}
+      UNION ALL ${chainKeys('$.networkFees')}
+      UNION ALL
+      SELECT key FROM tx_meta m, json_each(m.doc, '$.tokens')
+       WHERE m.wallet_id = ${scope.wallet} AND m.txid = ${scope.txid}`
+}
+
 /**
  * Rebuilds satellite rows from whichever documents currently exist.
  *
@@ -271,13 +312,20 @@ interface ReindexScope {
  * asset, a delete that leaves metadata behind as an orphan, and a first insert
  * are all the same operation from here -- and so is rebuilding the entire
  * table, which is the same SQL with the scope left off.
+ *
+ * The one column the documents cannot supply is a looked-up `fiat_amount`.
+ * A row keeps it for as long as the amount and date it was worked out from
+ * stay the same, so an ordinary write, such as a new confirmation, does not
+ * blank a figure the rate cache would only have to fill in again. A figure the
+ * user typed is in the metadata document, so that one is read from there.
  */
 export function reindexAssets(scope?: ReindexScope): string[] {
   const clear =
     scope == null
       ? 'DELETE FROM tx_asset_idx;'
       : `DELETE FROM tx_asset_idx
-          WHERE wallet_id = ${scope.wallet} AND txid = ${scope.txid};`
+          WHERE wallet_id = ${scope.wallet} AND txid = ${scope.txid}
+            AND token_id NOT IN (${assetKeys(scope)});`
 
   return [
     clear,
@@ -285,7 +333,8 @@ export function reindexAssets(scope?: ReindexScope): string[] {
        wallet_id, txid, token_id,
        has_chain, has_meta, effective_date,
        plugin_id, block_height, is_send,
-       native_amount_key, network_fee_key, has_metadata
+       native_amount_key, network_fee_key, has_metadata,
+       fiat_amount, fiat_is_user
      )
      SELECT
        asset.wallet_id, asset.txid, asset.token_id,
@@ -298,12 +347,34 @@ export function reindexAssets(scope?: ReindexScope): string[] {
        chain.plugin_id, chain.block_height, chain.is_send,
        edge_native_amount_key(asset.native_amount),
        edge_native_amount_key(asset.network_fee),
-       asset.has_metadata
+       asset.has_metadata,
+       asset.user_fiat,
+       asset.user_fiat IS NOT NULL
      FROM (${assetRows(scope)}) asset
      LEFT JOIN tx_chain chain
             ON chain.wallet_id = asset.wallet_id AND chain.txid = asset.txid
      LEFT JOIN tx_meta meta
-            ON meta.wallet_id = asset.wallet_id AND meta.txid = asset.txid;`
+            ON meta.wallet_id = asset.wallet_id AND meta.txid = asset.txid
+     WHERE true
+     ON CONFLICT (wallet_id, txid, token_id) DO UPDATE SET
+       has_chain = excluded.has_chain,
+       has_meta = excluded.has_meta,
+       effective_date = excluded.effective_date,
+       plugin_id = excluded.plugin_id,
+       block_height = excluded.block_height,
+       is_send = excluded.is_send,
+       native_amount_key = excluded.native_amount_key,
+       network_fee_key = excluded.network_fee_key,
+       has_metadata = excluded.has_metadata,
+       fiat_amount = CASE
+         WHEN excluded.fiat_is_user THEN excluded.fiat_amount
+         WHEN NOT tx_asset_idx.fiat_is_user
+          AND tx_asset_idx.native_amount_key IS excluded.native_amount_key
+          AND tx_asset_idx.effective_date IS excluded.effective_date
+          AND tx_asset_idx.plugin_id IS excluded.plugin_id
+         THEN tx_asset_idx.fiat_amount
+       END,
+       fiat_is_user = excluded.fiat_is_user;`
   ]
 }
 
@@ -320,6 +391,66 @@ const scopedDocument = (txid: string): string =>
     '$.txid', ${txid})`
 
 /**
+ * A JSON object with `incoming`'s fields laid over `stored`'s.
+ *
+ * `jsonb_patch` reads a null as "delete this key", at any depth, so it would
+ * drop `tokenId: null` from inside an action. Here a null is a value. `entry`
+ * says how one field merges, given the row of `incoming` it is on.
+ */
+function mergeObjects(
+  stored: string,
+  incoming: string,
+  depth: number,
+  entry: (row: string) => string
+): string {
+  const row = `new${depth}`
+  return `(SELECT json_group_object(key, json(value)) FROM (
+    SELECT key, ${stored} -> fullkey AS value FROM json_each(${stored})
+     WHERE key NOT IN (SELECT key FROM json_each(${incoming}))
+    UNION ALL
+    SELECT ${row}.key, ${entry(row)} FROM json_each(${incoming}) ${row}))`
+}
+
+/**
+ * Merges one document into another the way `saveTxs` does.
+ *
+ * That includes `chainStatus`: a report without one takes the last one away.
+ */
+function mergeDocuments(stored: string, incoming: string): string {
+  const amounts = (map: string): string =>
+    mergeObjects(
+      `(${stored} -> '$.${map}')`,
+      `(${incoming} -> '$.${map}')`,
+      2,
+      row => `${incoming} -> '$.${map}' -> ${row}.fullkey`
+    )
+  const tokenData = mergeObjects(
+    `(${stored} -> '$.tokenData')`,
+    `(${incoming} -> '$.tokenData')`,
+    2,
+    asset => {
+      const next = `(${incoming} -> '$.tokenData' -> ${asset}.fullkey)`
+      return mergeObjects(
+        `(${stored} -> '$.tokenData' -> ${asset}.fullkey)`,
+        next,
+        3,
+        row => `${next} -> ${row}.fullkey`
+      )
+    }
+  )
+  return `jsonb(${mergeObjects(
+    `jsonb_remove(${stored}, '$.chainStatus')`,
+    incoming,
+    1,
+    row => `CASE ${row}.key
+      WHEN 'nativeAmounts' THEN ${amounts('nativeAmounts')}
+      WHEN 'networkFees' THEN ${amounts('networkFees')}
+      WHEN 'tokenData' THEN ${tokenData}
+      ELSE ${incoming} -> ${row}.fullkey END`
+  )})`
+}
+
+/**
  * The only door a plugin has onto the core's transactions.
  *
  * `edge_wallet()` is a native function returning the wallet the current call
@@ -329,8 +460,9 @@ const scopedDocument = (txid: string): string =>
  * has no way to name them.
  *
  * The trigger names matter: the authorizer allows `edge_wallet()` and
- * `edge_plugin()` only inside an object whose name starts `tx_chain_scoped`,
- * so renaming one would get it denied by the fence it exists to satisfy.
+ * `edge_plugin()` only inside this view and the triggers `gCoreTriggers` lists
+ * in `edge-sql.c`. Any trigger a plugin's write can fire has to be on that
+ * list, so adding or renaming one here means changing it there.
  */
 const scopedView = `
 CREATE VIEW tx_chain_scoped AS
@@ -341,7 +473,7 @@ BEGIN
   INSERT INTO tx_chain (wallet_id, txid, doc)
   VALUES (edge_wallet(), NEW.txid, ${scopedDocument('NEW.txid')})
   ON CONFLICT (wallet_id, txid)
-  DO UPDATE SET doc = jsonb_patch(doc, excluded.doc);
+  DO UPDATE SET doc = ${mergeDocuments('tx_chain.doc', 'excluded.doc')};
 END;
 
 CREATE TRIGGER tx_chain_scoped_upd INSTEAD OF UPDATE ON tx_chain_scoped

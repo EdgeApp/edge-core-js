@@ -2,16 +2,15 @@ import { mkdirSync } from 'fs'
 import { dirname, join } from 'path'
 
 import {
-  connectStatement,
   EdgeSqlDriver,
   EdgeSqlScope,
-  EdgeSqlStatement,
   EdgeSqlValue,
   makeSerializer,
   SqlDriverFactory,
-  VIRTUAL_TABLES_SQL
+  toJsonParams,
+  toJsonStatements
 } from '../../core/db/db-driver'
-import { RATE_DATABASE_NAME } from '../../core/db/rate-cache'
+import { UNKEYED_DATABASE_NAMES } from '../../core/db/db-open'
 
 /**
  * The Node implementation of the SQL seam.
@@ -35,12 +34,14 @@ interface EdgeSqlAddon {
   batch: (handle: number, statementsJson: string) => string
   query: (handle: number, sql: string, paramsJson: string | null) => string
   attach: (handle: number, path: string, alias: string) => void
-  setScope: (
+  queryScoped: (
     handle: number,
-    pluginId: string | null,
-    walletPrefix: string | null,
-    walletId: string | null
-  ) => void
+    pluginId: string,
+    walletPrefix: string,
+    walletId: string | null,
+    sql: string,
+    paramsJson: string | null
+  ) => string
   close: (handle: number) => void
   remove: (path: string) => void
 }
@@ -70,6 +71,9 @@ const ADDON_PATHS = [
   '../../build/Release/edge_sql.node'
 ]
 
+/** Why the addon did not load, for whoever then asks for a database. */
+let addonError = 'The edge_sql addon is not built'
+
 /**
  * Loads the addon, once.
  *
@@ -85,23 +89,34 @@ function loadAddon(): EdgeSqlAddon | undefined {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         addon = require(path)
         break
-      } catch (error) {
-        // Try the next depth.
+      } catch (error: unknown) {
+        // Most depths hold nothing. A file that is there and will not load is
+        // the failure worth reporting:
+        if (!isMissingModule(error)) {
+          addonError = `The edge_sql addon at ${path} did not load: ${String(
+            error
+          )}`
+        }
       }
     }
   }
   return addon ?? undefined
 }
 
-function toJsonParams(params: EdgeSqlValue[] | undefined): string | null {
-  if (params == null || params.length === 0) return null
-  return JSON.stringify(params)
+function isMissingModule(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'MODULE_NOT_FOUND'
 }
 
-function toJsonStatements(statements: EdgeSqlStatement[]): string {
-  return JSON.stringify(
-    statements.map(({ sql, params }) => ({ sql, params: params ?? [] }))
-  )
+/**
+ * Stands in for the addon's databases when it did not load, so the reason
+ * reaches the login that asks for one.
+ */
+function makeMissingAddonFactory(): SqlDriverFactory {
+  return {
+    async makeSqlDriver() {
+      throw new Error(addonError)
+    }
+  }
 }
 
 export function makeNodeSqlDriver(
@@ -133,7 +148,9 @@ export function makeNodeSqlDriver(
     async query<T>(sqlText: string, params?: EdgeSqlValue[]): Promise<T[]> {
       return await serialize(async () => {
         assertOpen()
-        return JSON.parse(sql.query(handle, sqlText, toJsonParams(params)))
+        return JSON.parse(
+          sql.query(handle, sqlText, toJsonParams(params) ?? null)
+        )
       })
     },
 
@@ -163,18 +180,16 @@ export function makeNodeSqlDriver(
     ): Promise<T[]> {
       return await serialize(async () => {
         assertOpen()
-        const run = (text: string, values?: EdgeSqlValue[]): any[] =>
-          JSON.parse(sql.query(handle, text, toJsonParams(values)))
-
-        for (const { name } of run(VIRTUAL_TABLES_SQL)) {
-          run(connectStatement(name))
-        }
-        sql.setScope(handle, scope.pluginId, scope.walletPrefix, scope.walletId)
-        try {
-          return run(sqlText, params)
-        } finally {
-          sql.setScope(handle, null, null, null)
-        }
+        return JSON.parse(
+          sql.queryScoped(
+            handle,
+            scope.pluginId,
+            scope.walletPrefix,
+            scope.walletId,
+            sqlText,
+            toJsonParams(params) ?? null
+          )
+        )
       })
     },
 
@@ -209,7 +224,7 @@ export function makeMemorySqlSync(): {
   close: () => void
 } {
   const sql = loadAddon()
-  if (sql == null) throw new Error('The edge_sql addon is not built')
+  if (sql == null) throw new Error(addonError)
   const handle = sql.open(':memory:', Buffer.alloc(0))
 
   return {
@@ -231,7 +246,7 @@ export function makeMemorySqlSync(): {
 /** An in-memory driver, for tests that want the asynchronous surface. */
 export function makeMemorySqlDriver(): EdgeSqlDriver {
   const sql = loadAddon()
-  if (sql == null) throw new Error('The edge_sql addon is not built')
+  if (sql == null) throw new Error(addonError)
   return makeNodeSqlDriver(sql, sql.open(':memory:', Buffer.alloc(0)))
 }
 
@@ -241,23 +256,16 @@ export function makeMemorySqlDriver(): EdgeSqlDriver {
  */
 export function makeNodeSqlDriverFactory(path: string): SqlDriverFactory {
   const sql = loadAddon()
-  if (sql == null) return {}
+  if (sql == null) return makeMissingAddonFactory()
 
   const filePath = (name: string): string =>
     join(path, 'databases', `${name}.db`)
 
   return {
     async makeSqlDriver(name, key) {
-      /*
-       * A file with no key would be a plaintext account database, which is the
-       * one mistake the codec cannot catch for us.
-       *
-       * The rate cache is the single exception, and it is named here rather
-       * than left as a hole: it holds public market data, it is shared across
-       * accounts on purpose, and encrypting it would need a device-scoped key
-       * that two of the four platforms cannot keep.
-       */
-      if (key.length === 0 && name !== RATE_DATABASE_NAME) {
+      // A file with no key would be a plaintext account database, so only
+      // the named device-wide databases may open without one:
+      if (key.length === 0 && !UNKEYED_DATABASE_NAMES.includes(name)) {
         throw new Error('Refusing to open a database file without a key')
       }
       const file = filePath(name)
@@ -282,7 +290,7 @@ export function makeNodeSqlDriverFactory(path: string): SqlDriverFactory {
  */
 export function makeMemorySqlDriverFactory(): SqlDriverFactory {
   const sql = loadAddon()
-  if (sql == null) return {}
+  if (sql == null) return makeMissingAddonFactory()
   const handles = new Map<string, number>()
 
   return {

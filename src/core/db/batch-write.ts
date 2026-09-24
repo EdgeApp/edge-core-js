@@ -1,13 +1,13 @@
 import {
   EdgeBatchWrite,
   EdgeTableSpec,
-  EdgeTokenId,
   EdgeTx,
   EdgeTxPatch
 } from '../../types/types'
 import { EdgeSqlDriver, EdgeSqlStatement } from './db-driver'
 import { putRowStatements, removeRowStatements } from './plugin-rows'
-import { saveTxStatements } from './tx-writer'
+import { wasEdgeTxField } from './tx-cleaners'
+import { patchExpression, saveTxStatements } from './tx-writer'
 
 /**
  * Transaction and table writes that land together or not at all.
@@ -20,8 +20,8 @@ import { saveTxStatements } from './tx-writer'
  * the inputs it spends before saving the replacement: interrupted there, the
  * UTXOs are gone and no transaction accounts for them.
  *
- * Neither is protected today, because the locks that stand in for
- * transactions are per group -- and those two flows cross groups.
+ * One batch per flow leaves neither window open. A lock per table group could
+ * not, since both flows cross groups.
  *
  * No transaction handle is exposed. The caller describes the unit of work and
  * the core executes it, so a plugin cannot hold the write lock open across
@@ -34,36 +34,38 @@ import { saveTxStatements } from './tx-writer'
  * Fixed so that removing and re-adding the same key in one call has a defined
  * result. Within each group, the caller's array order is preserved.
  */
-type Stage = 'removeRows' | 'putRows' | 'saveTxs' | 'patchTxs'
-const STAGES: Stage[] = ['removeRows', 'putRows', 'saveTxs', 'patchTxs']
+type Stage =
+  | 'removeRows'
+  | 'putRows'
+  | 'putRowsIfAbsent'
+  | 'saveTxs'
+  | 'patchTxs'
+const STAGES: Stage[] = [
+  'removeRows',
+  'putRows',
+  'putRowsIfAbsent',
+  'saveTxs',
+  'patchTxs'
+]
 
-/** The token-keyed fields, which JSON spells with `''` for the chain asset. */
-function fromTokenMap(map: Map<EdgeTokenId, unknown>): {
-  [key: string]: unknown
-} {
-  const out: { [key: string]: unknown } = {}
-  map.forEach((value, tokenId) => {
-    out[tokenId == null ? '' : tokenId] = value
-  })
-  return out
-}
+/** What names a transaction, which the handle decides rather than a document. */
+const IDENTITY_FIELDS = ['walletId', 'txid', 'pluginId']
 
 /**
- * A patch as JSON, for `jsonb_patch`.
+ * The fields a patch sets, as the stored document spells them.
  *
- * Only the fields the caller sent, because RFC 7386 leaves anything absent
- * alone -- that is what makes a patch a patch. A `null` value deletes the
- * field, which is the only way to clear one.
+ * The identity fields are left out: which transaction this is comes from the
+ * handle, and a patch cannot move one to another wallet or chain.
  */
-function patchJson(patch: EdgeTxPatch): string {
-  const { txid, ...rest } = patch
+function patchFields(patch: EdgeTxPatch): { [field: string]: unknown } {
+  const source = patch as { [field: string]: unknown }
   const out: { [field: string]: unknown } = {}
 
-  for (const field of Object.keys(rest)) {
-    const value = (rest as { [field: string]: unknown })[field]
-    out[field] = value instanceof Map ? fromTokenMap(value) : value
+  for (const field of Object.keys(source)) {
+    if (IDENTITY_FIELDS.includes(field)) continue
+    out[field] = wasEdgeTxField(field, source[field])
   }
-  return JSON.stringify(out)
+  return out
 }
 
 /**
@@ -78,11 +80,12 @@ function patchStatements(
   walletId: string,
   patch: EdgeTxPatch
 ): EdgeSqlStatement[] {
+  const merge = patchExpression(patchFields(patch))
   return [
     {
-      sql: `UPDATE tx_chain SET doc = jsonb_patch(doc, jsonb(?))
+      sql: `UPDATE tx_chain SET doc = ${merge.sql}
              WHERE wallet_id = ? AND txid = ?`,
-      params: [patchJson(patch), walletId, patch.txid]
+      params: [...merge.params, walletId, patch.txid]
     },
     {
       sql: `INSERT INTO tx_chain (wallet_id, txid, doc)
@@ -96,21 +99,26 @@ function patchStatements(
 }
 
 /**
- * A complete transaction, written under the handle's own wallet.
+ * A complete transaction, written under the handle's own wallet and chain.
  *
- * Any `walletId` on the passed object is ignored: identity comes from the
- * handle, so a plugin cannot address another wallet's transaction even by
- * naming one.
+ * Any `walletId` or `pluginId` on the passed object is ignored: identity
+ * comes from the handle, so a plugin cannot address another wallet's
+ * transaction, or file one under another chain, even by naming it.
  */
-function saveStatement(walletId: string, tx: EdgeTx): EdgeSqlStatement {
+function saveStatement(
+  walletId: string,
+  pluginId: string,
+  tx: EdgeTx
+): EdgeSqlStatement {
   // The same merge as `saveTxs`, and for the same reason: nulls a report
   // carries are values, not deletions:
-  return saveTxStatements([{ ...tx, walletId }])[0]
+  return saveTxStatements([{ ...tx, walletId, pluginId }])[0]
 }
 
 export interface BatchWriteContext {
   driver: EdgeSqlDriver
   walletId: string
+  pluginId: string
   prefix: string
   spec: EdgeTableSpec
 }
@@ -130,16 +138,20 @@ export async function batchWrite(
   context: BatchWriteContext,
   ops: EdgeBatchWrite
 ): Promise<void> {
-  const { driver, walletId, prefix, spec } = context
+  const { driver, walletId, pluginId, prefix, spec } = context
 
   // Checked before the batch purely so the error names the transaction. The
   // enforcement is the NULL document above, which cannot race.
   if (ops.patchTxs != null && ops.patchTxs.length > 0) {
-    const txids = ops.patchTxs.map(patch => patch.txid)
+    // The saves run first, so a transaction created here can be patched here:
+    const saving = new Set((ops.saveTxs ?? []).map(tx => tx.txid))
+    const txids = ops.patchTxs
+      .map(patch => patch.txid)
+      .filter(txid => !saving.has(txid))
     const rows = await driver.query<{ txid: string }>(
       `SELECT txid FROM tx_chain
-        WHERE wallet_id = ? AND txid IN (${txids.map(() => '?').join(', ')})`,
-      [walletId, ...txids]
+        WHERE wallet_id = ? AND txid IN (SELECT value FROM json_each(?))`,
+      [walletId, JSON.stringify(txids)]
     )
     const found = new Set(rows.map(row => row.txid))
     const missing = txids.filter(txid => !found.has(txid))
@@ -162,9 +174,14 @@ export async function batchWrite(
       case 'putRows':
         statements.push(...putRowStatements(prefix, spec, ops.putRows ?? []))
         break
+      case 'putRowsIfAbsent':
+        statements.push(
+          ...putRowStatements(prefix, spec, ops.putRowsIfAbsent ?? [], true)
+        )
+        break
       case 'saveTxs':
         for (const tx of ops.saveTxs ?? []) {
-          statements.push(saveStatement(walletId, tx))
+          statements.push(saveStatement(walletId, pluginId, tx))
         }
         break
       case 'patchTxs':

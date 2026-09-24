@@ -172,23 +172,29 @@ static napi_value jsAttach(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
-static napi_value jsSetScope(napi_env env, napi_callback_info info) {
-  size_t argc = 4;
-  napi_value argv[4];
+static napi_value jsQueryScoped(napi_env env, napi_callback_info info) {
+  size_t argc = 6;
+  napi_value argv[6];
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
 
   int handle = readHandle(env, argv[0]);
   char *pluginId = argc > 1 ? readOptionalString(env, argv[1]) : NULL;
   char *prefix = argc > 2 ? readOptionalString(env, argv[2]) : NULL;
   char *walletId = argc > 3 ? readOptionalString(env, argv[3]) : NULL;
+  char *sql = argc > 4 ? readOptionalString(env, argv[4]) : NULL;
+  char *params = argc > 5 ? readOptionalString(env, argv[5]) : NULL;
 
   char *error = NULL;
-  int status = edgeSqlSetScope(handle, pluginId, prefix, walletId, &error);
+  char *result =
+      edgeSqlQueryScoped(handle, pluginId, prefix, walletId,
+                         sql == NULL ? "" : sql, params, &error);
   free(pluginId);
   free(prefix);
   free(walletId);
-  if (status != 0) return throwSqlError(env, error);
-  return NULL;
+  free(sql);
+  free(params);
+  if (result == NULL) return throwSqlError(env, error);
+  return takeString(env, result);
 }
 
 static napi_value jsClose(napi_env env, napi_callback_info info) {
@@ -221,7 +227,8 @@ static napi_value init(napi_env env, napi_value exports) {
     { "batch", NULL, jsBatch, NULL, NULL, NULL, napi_default, NULL },
     { "query", NULL, jsQuery, NULL, NULL, NULL, napi_default, NULL },
     { "attach", NULL, jsAttach, NULL, NULL, NULL, napi_default, NULL },
-    { "setScope", NULL, jsSetScope, NULL, NULL, NULL, napi_default, NULL },
+    { "queryScoped", NULL, jsQueryScoped, NULL, NULL, NULL, napi_default,
+      NULL },
     { "close", NULL, jsClose, NULL, NULL, NULL, napi_default, NULL },
     { "remove", NULL, jsDelete, NULL, NULL, NULL, napi_default, NULL }
   };

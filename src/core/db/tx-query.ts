@@ -17,6 +17,8 @@ import {
 } from '../../types/types'
 import { asTokenIdMap } from '../../util/asMap'
 import { EdgeSqlDriver, EdgeSqlValue } from './db-driver'
+import { DEFAULT_FIAT_SQL } from './db-schema'
+import { assertNoScan } from './query-plan'
 import { asEdgeTx } from './tx-cleaners'
 import { mergeTxMeta } from './tx-meta-merge'
 
@@ -82,9 +84,6 @@ interface PageRow {
   chain_doc: string | null
   meta_doc: string | null
 }
-
-/** The currency every stored fiat amount is in. */
-const ISO_FIAT_SQL = `(SELECT value FROM setting WHERE key = 'defaultIsoFiat')`
 
 const asFiatAmounts = asJSON(asTokenIdMap(asNumber))
 
@@ -188,11 +187,11 @@ function buildWhere(query: EdgeAccountTxQuery, alias = ''): WhereClause {
   }
   if (query.afterDate != null) {
     parts.push(`${at('effective_date')} >= ?`)
-    params.push(Math.floor(query.afterDate.valueOf() / 1000))
+    params.push(Math.ceil(query.afterDate.valueOf() / 1000))
   }
   if (query.beforeDate != null) {
-    parts.push(`${at('effective_date')} <= ?`)
-    params.push(Math.floor(query.beforeDate.valueOf() / 1000))
+    parts.push(`${at('effective_date')} < ?`)
+    params.push(Math.ceil(query.beforeDate.valueOf() / 1000))
   }
 
   /*
@@ -316,7 +315,20 @@ function buildSearch(search: string): WhereClause {
   }
 
   if (digits != null) {
-    if (digits.length >= TRIGRAM_LENGTH) {
+    if (digits.length < TRIGRAM_LENGTH && digits !== search) {
+      // "0.05" and "1.5" say where the amount starts and ends, so they match
+      // amounts with those digits and nothing after them but zeros. Matching
+      // the digits anywhere would find almost every transaction:
+      parts.push(
+        `EXISTS (
+           SELECT 1 FROM json_each(
+             '["' || replace(amounts, ' ', '","') || '"]'
+           ) amount
+            WHERE rtrim(ltrim(amount.value, '-0'), '0') = rtrim(?, '0')
+         )`
+      )
+      params.push(digits)
+    } else if (digits.length >= TRIGRAM_LENGTH) {
       terms.push(`amounts : ${quoteFts(digits)}`)
     } else {
       parts.push(`amounts LIKE ? ESCAPE '\\'`)
@@ -346,22 +358,16 @@ function buildSearch(search: string): WhereClause {
  */
 const SCANNABLE = new Set(['tx_search_idx', 'page'])
 
-/**
- * The queries each connection has already been cleared to run.
- *
- * A plan depends on the SQL and not on its parameters, so checking a query
- * once is enough, and scrolling does not pay for a second round trip per
- * page.
- */
+/** The queries each connection has already been cleared to run. */
 const indexedQueries = new WeakMap<EdgeSqlDriver, Set<string>>()
 
 /**
- * Refuses a query no index can answer.
+ * Refuses a page that would read the whole table.
  *
- * A full table scan is a query that works in development and takes four
- * seconds on a real account, so it fails here instead. The fix is never to
- * loosen this: it is to add a column or a satellite table for the dimension,
- * and reindex.
+ * A page that walks an index and filters as it goes is allowed.
+ *
+ * The fix is never to loosen this: it is to add a column or a satellite table
+ * for the dimension, and reindex.
  */
 async function assertIndexed(
   driver: EdgeSqlDriver,
@@ -369,31 +375,29 @@ async function assertIndexed(
   params: EdgeSqlValue[]
 ): Promise<void> {
   const cleared = indexedQueries.get(driver) ?? new Set<string>()
-  if (cleared.has(sql)) return
-
-  const plan = await driver.query<{ detail: string }>(
-    `EXPLAIN QUERY PLAN ${sql}`,
-    params
-  )
-  for (const { detail } of plan) {
-    // "SCAN t USING INDEX i" is an ordered walk of an index, which is what
-    // an unfiltered page looks like. A bare "SCAN t" is the table itself, and
-    // so is a walk of its primary key, which is in no order a page asks for.
-    const scan =
-      /^SCAN (\w+)(?: USING (?:COVERING )?INDEX sqlite_autoindex_\w+)?$/.exec(
-        detail
-      )
-    if (scan != null && !SCANNABLE.has(scan[1])) {
-      throw new Error(
+  indexedQueries.set(driver, cleared)
+  await assertNoScan(driver, {
+    cleared,
+    isScan(detail) {
+      // "SCAN t USING INDEX i" is an ordered walk of an index, which is what
+      // an unfiltered page looks like. A bare "SCAN t" is the table itself,
+      // and so is a walk of its primary key, which is in no order a page asks
+      // for.
+      const scan =
+        /^SCAN (\w+)(?: USING (?:COVERING )?INDEX sqlite_autoindex_\w+)?$/.exec(
+          detail
+        )
+      return scan != null && !SCANNABLE.has(scan[1])
+    },
+    makeError: detail =>
+      new Error(
         `This transaction query cannot use an index: ${detail}. ` +
           'Narrow it with a wallet, asset or date, or add an index for the ' +
           'dimension it asks about.'
-      )
-    }
-  }
-
-  cleared.add(sql)
-  indexedQueries.set(driver, cleared)
+      ),
+    params,
+    sql
+  })
 }
 
 interface BuiltPage {
@@ -410,6 +414,18 @@ function buildPageQuery(query: EdgeAccountTxQuery): BuiltPage {
   const sortColumn = `i.${SORT_COLUMNS[sortField]}`
   const limit = Math.max(1, Math.min(query.limit ?? DEFAULT_LIMIT, MAX_LIMIT))
   const order = direction === 'desc' ? 'DESC' : 'ASC'
+
+  // SQLite has no statistics to tell it that walking the dates in order beats
+  // grouping by wallet and sorting every row, so a page that nothing else
+  // narrows names its index:
+  const narrowed =
+    query.walletIds != null ||
+    query.txids != null ||
+    query.tokenIds != null ||
+    query.assets != null ||
+    (query.searchString != null && query.searchString !== '')
+  const indexHint =
+    sortField === 'date' && !narrowed ? 'INDEXED BY tx_asset_date_idx' : ''
 
   const params = [...where.params]
   const sortable = NULLABLE_SORTS.has(SORT_COLUMNS[sortField])
@@ -452,12 +468,12 @@ function buildPageQuery(query: EdgeAccountTxQuery): BuiltPage {
          FROM tx_asset_idx fiat
         WHERE fiat.wallet_id = page.wallet_id AND fiat.txid = page.txid
           AND fiat.fiat_amount IS NOT NULL) AS fiat_amounts,
-      ${ISO_FIAT_SQL} AS iso_fiat,
+      ${DEFAULT_FIAT_SQL} AS iso_fiat,
       json(c.doc) AS chain_doc,
       json(m.doc) AS meta_doc
     FROM (
       SELECT i.wallet_id, i.txid, ${sortKey} AS sort_key
-        FROM tx_asset_idx i
+        FROM tx_asset_idx i ${indexHint}
        WHERE ${where.sql}${sortable} ${filter}
        ORDER BY ${sortKey} ${order}, i.txid ${order}, i.wallet_id ${order}
        LIMIT ?${query.offset != null ? ' OFFSET ?' : ''}
@@ -473,19 +489,48 @@ function buildPageQuery(query: EdgeAccountTxQuery): BuiltPage {
   return { sql, params, direction, limit }
 }
 
-/** Builds the transactions a page returns, in the order it returned them. */
-function toTransactions(rows: PageRow[]): EdgeTx[] {
+/** Where each connection reports the stored documents it cannot read. */
+const badRowLogs = new WeakMap<EdgeSqlDriver, (message: string) => void>()
+
+/** Sends a connection's unreadable transactions to a log, each one once. */
+export function logUnreadableTxs(
+  driver: EdgeSqlDriver,
+  log: (message: string) => void
+): void {
+  const seen = new Set<string>()
+  badRowLogs.set(driver, message => {
+    if (seen.has(message)) return
+    seen.add(message)
+    log(message)
+  })
+}
+
+/**
+ * Builds the transactions a page returns, in the order it returned them.
+ *
+ * A document that does not parse costs its own transaction and not the page,
+ * since a wallet has to list everything else it holds.
+ */
+function toTransactions(driver: EdgeSqlDriver, rows: PageRow[]): EdgeTx[] {
   const out: EdgeTx[] = []
   for (const row of rows) {
     // An orphan: the user's words about a transaction this device lacks.
     if (row.chain_doc == null) continue
 
-    const tx = asEdgeTx(JSON.parse(row.chain_doc))
-    // What the user wrote, which is stored apart and belongs on the way
-    // out -- a reader wants one transaction, not two halves of one.
-    if (row.meta_doc != null) mergeTxMeta(tx, row.meta_doc)
-    addFiatAmounts(tx, row)
-    out.push(tx)
+    try {
+      const tx = asEdgeTx(JSON.parse(row.chain_doc))
+      // What the user wrote, which is stored apart and belongs on the way
+      // out -- a reader wants one transaction, not two halves of one.
+      if (row.meta_doc != null) mergeTxMeta(tx, row.meta_doc)
+      addFiatAmounts(tx, row)
+      out.push(tx)
+    } catch (error: unknown) {
+      badRowLogs.get(driver)?.(
+        `Cannot read transaction ${row.txid} in wallet ${
+          row.wallet_id
+        }: ${String(error)}`
+      )
+    }
   }
   return out
 }
@@ -546,7 +591,7 @@ export async function queryTxPage(
     await assertIndexed(driver, built.sql, built.params)
     const rows = await driver.query<PageRow>(built.sql, built.params)
 
-    out.transactions = toTransactions(rows)
+    out.transactions = toTransactions(driver, rows)
 
     // Counted in rows rather than returned transactions, because an orphan
     // holds a place in the page without being one.
@@ -581,7 +626,7 @@ export async function readTx(
                FROM tx_asset_idx fiat
               WHERE fiat.wallet_id = c.wallet_id AND fiat.txid = c.txid
                 AND fiat.fiat_amount IS NOT NULL) AS fiat_amounts,
-            ${ISO_FIAT_SQL} AS iso_fiat
+            ${DEFAULT_FIAT_SQL} AS iso_fiat
        FROM tx_chain c
        LEFT JOIN tx_meta m
               ON m.wallet_id = c.wallet_id AND m.txid = c.txid
@@ -605,15 +650,18 @@ export async function* streamTxPages(
   driver: EdgeSqlDriver,
   query: EdgeAccountTxQuery
 ): AsyncIterableIterator<EdgeTx[]> {
-  let after = query.after
+  let { after, offset } = query
   while (true) {
     const page = await queryTxPage(driver, {
       ...query,
       after,
-      details: 'txs'
+      details: 'txs',
+      offset
     })
     if (page.transactions.length > 0) yield page.transactions
     if (page.cursor == null) return
     after = page.cursor
+    // The cursor already sits past the skipped rows:
+    offset = undefined
   }
 }

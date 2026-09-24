@@ -62,10 +62,11 @@ char *edgeSqlQuery(
 );
 
 /*
- * Fences every later statement on this handle to one plugin and one wallet.
+ * Runs one query fenced to one plugin and one wallet.
  *
- * Passing NULL for `pluginId` restores unrestricted core access, which is the
- * state a handle opens in.
+ * The fence goes on and comes off inside this call, so a handle is never left
+ * scoped and one query is one trip across the bridge. `walletId` may be NULL,
+ * for storage that belongs to no wallet.
  *
  * Two mechanisms, because neither can do the other's job. The authorizer sees
  * table and column *names* but never values, so it fences which tables the SQL
@@ -74,13 +75,23 @@ char *edgeSqlQuery(
  * `edge_wallet()` whose INSTEAD OF triggers substitute the wallet on write, so
  * a plugin cannot reach another wallet's rows even by naming them.
  *
- * Returns 0, or -1 after setting `*error`.
+ * **This guards against mistakes, not against hostile code.** Plugins run in
+ * the same JavaScript realm as the core, and anything in that realm can post
+ * to the native bridge itself, `sqlQuery` included. The fence keeps a plugin's
+ * own bug inside its own tables. Which code reaches the realm at all is
+ * decided by what the app bundles.
+ *
+ * A query that does far more work than any real one is stopped, since every
+ * wallet in the account shares the connection. Same results as
+ * `edgeSqlQuery`.
  */
-int edgeSqlSetScope(
+char *edgeSqlQueryScoped(
     int handle,
     const char *pluginId,
     const char *walletPrefix,
     const char *walletId,
+    const char *sql,
+    const char *paramsJson,
     char **error
 );
 
