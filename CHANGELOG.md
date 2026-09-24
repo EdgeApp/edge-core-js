@@ -2,13 +2,13 @@
 
 ## Unreleased
 
-- added: `EdgeCorePluginOptions.pluginDatabase`, an `EdgePluginStore` of tables each plugin owns on the device, independent of any account or wallet.
-- added: `putRowsIfAbsent` on wallet and plugin stores, and as a `batchWrite` operation.
-- added: `EdgeFakeContextOptions.device`, so fake contexts can share a device's disk and databases, and `EdgeFakeContextOptions.sqlDriver`, to model a device without a working SQL binding.
-- changed: Every login opens the account's transaction database, or a temporary one if that cannot open. `EdgeContextOptions.transactionDatabase` is removed.
-- changed: `EdgeAccount.transactions` is always present.
-- changed: Wallet transactions are read only from the database, and `transactionsChanged` and `newTransactions` carry each transaction as a query returns it, with its metadata.
-- changed: Warm logins seed the account and wallets from the account database, and changes to that state are written there a row at a time. The wallet cache files are imported into the database once, in one transaction, and deleted; nothing reads or writes them after that.
+- added: `EdgeAccount.transactions`, to query and search the transactions of every wallet in an encrypted database
+- added: `EdgeCurrencyEngineOptions.txDatabase` and `EdgeCorePluginOptions.pluginDatabase`, tables for plugin state
+- added: `EdgeContextOptions.temporaryDatabase`, to log in without the stored transaction database
+- added: `EdgeFakeContextOptions.device` and `sqlDriver`, to share or replace a fake device's databases
+- changed: Every login opens a transaction database, using a temporary one if the stored one cannot open
+- changed: Warm logins load the account and wallets from the database instead of the wallet cache files
+- changed: Rename `EdgeCurrencyEngineOptions.walletLocalDisklet` to `legacyDisklet` and make it read-only (breaking)
 
 ## 2.56.1 (2027-01-01)
 

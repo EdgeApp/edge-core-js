@@ -93,4 +93,19 @@ describe('scratch database', function () {
       rmSync(path, { force: true, recursive: true })
     }
   })
+
+  it('exposes the tables it declares', async function () {
+    const path = join(tmpdir(), `edge-scratch-${process.pid}-d`)
+    try {
+      const db = await makeScratchDatabase(makeNodeIo(path), 'bitcoin')
+      await db.defineTables({ version: 1, tables: { utxo: { key: ['id'] } } })
+      await db.putRows([{ table: 'utxo', rows: [{ id: 'u1' }] }])
+      expect(await db.runSql`SELECT count(*) AS n FROM ${db.utxo}`).deep.equals(
+        [{ n: 1 }]
+      )
+      await db.close()
+    } finally {
+      rmSync(path, { force: true, recursive: true })
+    }
+  })
 })

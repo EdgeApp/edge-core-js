@@ -1070,10 +1070,10 @@ export interface EdgeBatchWrite extends EdgeBatchWriteRows {
    * Partial updates. A field given as `null` is cleared, and an asset's
    * `tokenData` merges beside what is stored.
    *
-   * The transaction must already exist, or the whole batch fails:
-   * merge-patch cannot tell a partial update from a malformed create, and
-   * `{ txid, blockHeight }` against a missing row would happily insert a
-   * transaction with no date and no amounts.
+   * The transaction must already exist, or the whole batch fails: a patch
+   * looks the same as a malformed create, and `{ txid, blockHeight }` against
+   * a missing row would insert a transaction with no date and no amounts.
+   * A field of the wrong shape fails the batch as well.
    */
   patchTxs?: EdgeTxPatch[]
 }
@@ -1334,14 +1334,6 @@ export interface EdgeTransactionStoreEvents {
 }
 
 /**
- * Transactions across every wallet in an account.
- *
- * Everything here returns `EdgeTx`. A transaction is one object, whatever it
- * touched -- a query scoped to one asset returns the transactions that moved
- * it, and the caller reads that asset out of `nativeAmounts`. Nothing returns
- * a per-asset projection of a transaction.
- */
-/**
  * Settings that live on this device, for this account.
  *
  * Distinct from the account's synced settings: these describe how the local
@@ -1359,6 +1351,14 @@ export interface EdgeLocalSettings {
   readonly defaultIsoFiat: string | undefined
 }
 
+/**
+ * Transactions across every wallet in an account.
+ *
+ * Everything here returns `EdgeTx`. A transaction is one object, whatever it
+ * touched -- a query scoped to one asset returns the transactions that moved
+ * it, and the caller reads that asset out of `nativeAmounts`. Nothing returns
+ * a per-asset projection of a transaction.
+ */
 export interface EdgeTransactionStore {
   readonly on: Subscriber<EdgeTransactionStoreEvents>
 
@@ -1694,15 +1694,25 @@ export interface EdgeCurrencyEngineOptions {
   // Wallet-scoped IO objects:
   log: EdgeLog
 
-  walletLocalDisklet: Disklet
+  /**
+   * The wallet's local storage, read-only.
+   *
+   * What a plugin wrote here before it kept its state in `txDatabase`. It
+   * can be read, to import those files once, and a file can be deleted; a
+   * write throws.
+   *
+   * On a login whose database is temporary, a delete reports success and
+   * keeps the file. That database is gone at logout, and the next login still
+   * has to import from the files.
+   */
+  legacyDisklet: Disklet
   walletLocalEncryptedDisklet: Disklet
 
   /**
    * This wallet's own storage and its own transactions.
    *
-   * Undefined where the platform has no database, or while the feature is
-   * off -- so an engine feature-detects rather than catching. This is the
-   * replacement for `walletLocalDisklet`, not a supplement to it.
+   * Every wallet this core builds has one, memory wallets included. It is
+   * optional only so the type still describes older cores.
    */
   txDatabase?: EdgeTxDatabase
 

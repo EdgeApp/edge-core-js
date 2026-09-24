@@ -38,6 +38,7 @@ import { makeLog } from '../../log/log'
 import { ecxWalletTypes, resumeEcxProtection } from '../../login/ecx-protection'
 import { getCurrencyTools } from '../../plugins/plugins-selectors'
 import { RootProps, toApiInput } from '../../root-pixie'
+import { readOnlyDisklet } from '../../storage/read-only-disklet'
 import {
   addStorageWallet,
   SYNC_INTERVAL,
@@ -50,6 +51,7 @@ import {
 import { makeCurrencyWalletApi } from './currency-wallet-api'
 import {
   makeCurrencyWalletCallbacks,
+  makeMetadataReporter,
   watchCurrencyWallet
 } from './currency-wallet-callbacks'
 import { asIntegerString } from './currency-wallet-cleaners'
@@ -139,6 +141,8 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
       if (state.accounts[accountId]?.bulkWalletSeedPending) {
         return
       }
+
+      const reportMetadata = makeMetadataReporter(startupInput)
       try {
         const ai = toApiInput(startupInput)
 
@@ -199,9 +203,9 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         // Grab the freshly-synced repos:
         const { state } = input.props
         const { lastHash } = state.storageWallets[walletId].status
-        const walletLocalDisklet = getStorageWalletLocalDisklet(
-          state,
-          walletInfo.id
+        const legacyDisklet = readOnlyDisklet(
+          getStorageWalletLocalDisklet(state, walletInfo.id),
+          { keepFiles: getAccountDatabase(ai, accountId).storage !== 'file' }
         )
         const walletLocalEncryptedDisklet =
           makeStorageWalletLocalEncryptedDisklet(
@@ -291,7 +295,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
             input.props.logBackend,
             `${pluginId}-${walletInfo.id.slice(0, 2)}`
           ),
-          walletLocalDisklet,
+          legacyDisklet,
           walletLocalEncryptedDisklet,
 
           // User settings:
@@ -374,9 +378,11 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         // Copy the wallet's metadata files into the database, unless it has
         // kept up with them. Not awaited, so the wallet's boot is not behind
         // it:
-        mirrorAllTxMeta(startupInput, lastHash ?? '').catch(error => {
-          if (!destroyed) input.props.onError(error)
-        })
+        mirrorAllTxMeta(startupInput, lastHash ?? '', reportMetadata).catch(
+          error => {
+            if (!destroyed) input.props.onError(error)
+          }
+        )
       } catch (error: unknown) {
         // A logout mid-startup makes the remaining awaits fail for a
         // wallet that no longer exists; that is teardown, not an error:
@@ -391,7 +397,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
       }
 
       // Fire callbacks when our state changes:
-      watchCurrencyWallet(input)
+      watchCurrencyWallet(input, reportMetadata)
 
       return await stopUpdates
     }
@@ -783,10 +789,12 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
     let lastWalletSettings: JsonObject = initialWalletSettings
     let lastTokens: EdgeTokenMap = {}
     let lastEnabledTokenIds: string[] = initialTokenIds
+    let reportMetadata: ((txids: string[]) => void) | undefined
 
     return async () => {
       const { state, walletId, walletState, walletOutput } = input.props
       if (walletState == null || walletOutput == null) return
+      reportMetadata ??= makeMetadataReporter(input)
       const { engine, walletApi } = walletOutput
       const { accountId, pluginId } = walletState
       const accountState = state.accounts[accountId]
@@ -836,7 +844,10 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
             walletId,
             legacyAssetKeys(input)
           ).then(
-            txids => database.changed(txids.map(txid => ({ walletId, txid }))),
+            txids => {
+              database.changed(txids.map(txid => ({ walletId, txid })))
+              reportMetadata?.(txids)
+            },
             (error: unknown) => input.props.onError(error)
           )
         }

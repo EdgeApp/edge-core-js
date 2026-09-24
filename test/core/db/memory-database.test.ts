@@ -3,6 +3,7 @@ import { describe, it } from 'mocha'
 
 import { makeMemoryTxDatabase } from '../../../src/index'
 import { EdgeTx } from '../../../src/types/types'
+import { expectRejection } from '../../expect-rejection'
 
 /**
  * The handle a plugin's own tests get.
@@ -113,5 +114,56 @@ describe('memory transaction database', function () {
       failed = true
     }
     expect(failed).equals(true)
+  })
+
+  it('opens a scratch database with tables of its own', async function () {
+    const db = await makeMemoryTxDatabase({
+      walletId: Buffer.alloc(32, 0x11).toString('base64'),
+      pluginId: 'bitcoin'
+    })
+    if (db.makeScratch == null) throw new Error('No scratch database')
+    const scratch = await db.makeScratch()
+    await scratch.defineTables({
+      version: 1,
+      tables: { utxo: { key: ['id'] } }
+    })
+    await scratch.putRows([{ table: 'utxo', rows: [{ id: 'u1' }] }])
+    expect(
+      await scratch.runSql`SELECT count(*) AS n FROM ${scratch.utxo}`
+    ).deep.equals([{ n: 1 }])
+
+    await scratch.close()
+    await expectRejection(scratch.getTxs())
+    expect(await db.getTxs()).deep.equals([])
+  })
+
+  it('returns a whole history unless told to stop', async function () {
+    const walletId = Buffer.alloc(32, 0x11).toString('base64')
+    const db = await makeMemoryTxDatabase({ walletId, pluginId: 'bitcoin' })
+    const txs: EdgeTx[] = []
+    for (let i = 0; i < 1100; ++i) {
+      txs.push({
+        walletId,
+        txid: `tx${i}`,
+        pluginId: 'bitcoin',
+        date: '2024-06-01T12:00:00.000Z',
+        blockHeight: 800000,
+        isSend: true,
+        nativeAmounts: new Map([[null, '-100']]),
+        networkFees: new Map(),
+        ourReceiveAddresses: [],
+        memos: [],
+        tokenData: new Map()
+      })
+    }
+    await db.saveTxs(txs)
+
+    const txids = (await db.getTxs()).map(tx => tx.txid)
+    expect(new Set(txids).size).equals(1100)
+    expect(txids.length).equals(1100)
+    expect((await db.getTxs({ limit: 700 })).length).equals(700)
+    expect((await db.getTxs({ limit: 3 })).length).equals(3)
+    // The offset counts from the start of the history, not of each page:
+    expect((await db.getTxs({ offset: 10 })).length).equals(1090)
   })
 })

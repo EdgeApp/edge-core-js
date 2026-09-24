@@ -2,6 +2,7 @@ import { randomBytes } from 'crypto'
 import { makeLocalBridge } from 'yaob'
 
 import { makeContext, makeFakeWorld } from './core/core'
+import { EdgeSqlDriver } from './core/db/db-driver'
 import { prepareDatabase } from './core/db/db-open'
 import { ensureOwnerPrefix } from './core/db/plugin-tables'
 import { makeTxDatabase } from './core/db/tx-database-api'
@@ -80,8 +81,14 @@ export async function makeMemoryTxDatabase(opts: {
   walletId: string
   pluginId: string
 }): Promise<EdgeTxDatabase> {
+  return await openMemoryTxDatabase(makeMemorySqlDriver(), opts)
+}
+
+async function openMemoryTxDatabase(
+  driver: EdgeSqlDriver,
+  opts: { walletId: string; pluginId: string }
+): Promise<EdgeTxDatabase> {
   const { walletId, pluginId } = opts
-  const driver = makeMemorySqlDriver()
   await prepareDatabase(driver)
   const prefix = await ensureOwnerPrefix(driver, 'wallet', walletId, pluginId)
   return makeTxDatabase({
@@ -92,11 +99,14 @@ export async function makeMemoryTxDatabase(opts: {
     // Another memory database, so a plugin can test the path that needs one
     // without a file anywhere.
     makeScratch: async () => {
-      const scratch = await makeMemoryTxDatabase({
+      const scratchDriver = makeMemorySqlDriver()
+      const scratch = await openMemoryTxDatabase(scratchDriver, {
         walletId: Buffer.from(randomBytes(32)).toString('base64'),
         pluginId
       })
-      return { ...scratch, close: async () => {} }
+      return Object.assign(scratch, {
+        close: async () => await scratchDriver.close()
+      })
     }
   })
 }

@@ -86,7 +86,9 @@ export async function saveSyncedHash(
 export async function mirrorAllTxMeta(
   input: CurrencyWalletInput,
   /** The repo's hash from before its first sync of this login. */
-  hash: string
+  hash: string,
+  /** Called with each batch of transactions whose metadata was copied. */
+  reportMetadata: (txids: string[]) => void
 ): Promise<void> {
   const { walletId } = input.props
   const { accountId, pluginId } = input.props.walletState
@@ -97,7 +99,12 @@ export async function mirrorAllTxMeta(
     'SELECT meta_hash FROM wallet WHERE wallet_id = ?',
     [walletId]
   )
-  if (rows[0]?.meta_hash !== hash && !(await copyFiles(input))) return
+  if (
+    rows[0]?.meta_hash !== hash &&
+    !(await copyFiles(input, reportMetadata))
+  ) {
+    return
+  }
 
   // Syncs that finished in the meantime have been copied too:
   const progress = getMirrorProgress(driver, walletId)
@@ -110,7 +117,10 @@ export async function mirrorAllTxMeta(
 }
 
 /** Returns true if every file reached its row. */
-async function copyFiles(input: CurrencyWalletInput): Promise<boolean> {
+async function copyFiles(
+  input: CurrencyWalletInput,
+  reportMetadata: (txids: string[]) => void
+): Promise<boolean> {
   const { walletId } = input.props
   const database = getAccountDatabase(input, input.props.walletState.accountId)
 
@@ -145,6 +155,7 @@ async function copyFiles(input: CurrencyWalletInput): Promise<boolean> {
 
       // A reader that streamed these with no metadata learns they have some:
       database.changed(writes.map(write => ({ walletId, txid: write.txid })))
+      reportMetadata(writes.map(write => write.txid))
     })
   }
   logTxFileErrors(input, fileErrors)
