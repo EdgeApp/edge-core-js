@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- added: `EdgeFakeContextOptions.device`, so fake contexts can share a device's disk and databases, and `EdgeFakeContextOptions.sqlDriver`, to model a device without a working SQL binding.
+- changed: Every login opens the account's transaction database, and a login that cannot open it fails. `EdgeContextOptions.transactionDatabase` is removed.
+- changed: `EdgeAccount.transactions` is always present.
+- changed: Wallet transactions are read only from the database, and `transactionsChanged` and `newTransactions` carry each transaction as a query returns it, with its metadata.
+- changed: Warm logins seed the account and wallets from the account database, and changes to that state are written there a row at a time.
+
 ## 2.55.1 (2026-11-14)
 
 - fixed: Android keyboard no longer stays open with no input focused after a text input closes.
