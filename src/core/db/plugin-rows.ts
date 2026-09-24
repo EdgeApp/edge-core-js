@@ -6,7 +6,8 @@ import {
   EdgeTableSpec
 } from '../../types/types'
 import { EdgeSqlDriver, EdgeSqlStatement, EdgeSqlValue } from './db-driver'
-import { tableName } from './plugin-tables'
+import { pathExpression, tableName } from './plugin-tables'
+import { assertNoScan } from './query-plan'
 
 /**
  * Reading and writing plugin-owned rows.
@@ -23,6 +24,9 @@ import { tableName } from './plugin-tables'
 
 /** Joins the fields of a composite key, which `rowKey` keeps out of them. */
 const KEY_SEPARATOR = '\u001f'
+
+/** How many tables one `getRows` query reads, under SQLite's 500 per union. */
+const SELECTS_PER_QUERY = 100
 
 function tableDefinition(
   spec: EdgeTableSpec,
@@ -44,7 +48,12 @@ export function rowKey(definition: EdgeTableDefinition, row: unknown): string {
   const parts = definition.key.map(field => {
     const value = record?.[field]
     if (value == null) {
-      throw new TypeError(`This row has no ${field}: ${JSON.stringify(row)}`)
+      // Without the row itself, which can hold anything a plugin stores:
+      throw new TypeError(
+        `This row has no ${field}. Its fields are: ${Object.keys(
+          record ?? {}
+        ).join(', ')}`
+      )
     }
     // The messages name the field only, for the same reason as above:
     if (
@@ -74,41 +83,57 @@ export async function getRows(
   spec: EdgeTableSpec,
   requests: EdgeTableKeys[]
 ): Promise<EdgeTableRows[]> {
-  const out: EdgeTableRows[] = []
-
-  for (const request of requests) {
+  const found = requests.map(() => new Map<string, unknown>())
+  const selects: EdgeSqlStatement[] = []
+  requests.forEach((request, i) => {
     tableDefinition(spec, request.table)
-    const name = tableName(prefix, request.table)
-
-    if (request.keys.length === 0) {
-      out.push({ table: request.table, rows: [] })
-      continue
-    }
-
-    const rows = await driver.query<{ key: string; doc: string }>(
-      `SELECT key, json(doc) AS doc FROM "${name}"
-        WHERE key IN (${request.keys.map(() => '?').join(', ')})`,
-      request.keys
-    )
-
-    // Aligned to the request, not to what came back: a caller zipping these
-    // against its own input has to be able to trust the positions.
-    const found = new Map(rows.map(row => [row.key, JSON.parse(row.doc)]))
-    out.push({
-      table: request.table,
-      rows: request.keys.map(key => found.get(key))
+    if (request.keys.length === 0) return
+    // The keys travel as one JSON array, so their number never meets SQLite's
+    // limit on bound parameters:
+    selects.push({
+      sql: `SELECT ${i} AS request, key, json(doc) AS doc
+              FROM "${tableName(prefix, request.table)}"
+             WHERE key IN (SELECT value FROM json_each(?))`,
+      params: [JSON.stringify(request.keys)]
     })
+  })
+
+  for (let i = 0; i < selects.length; i += SELECTS_PER_QUERY) {
+    const chunk = selects.slice(i, i + SELECTS_PER_QUERY)
+    const rows = await driver.query<{
+      request: number
+      key: string
+      doc: string
+    }>(
+      chunk.map(select => select.sql).join(' UNION ALL '),
+      chunk.flatMap(select => select.params ?? [])
+    )
+    for (const row of rows) {
+      found[row.request].set(row.key, JSON.parse(row.doc))
+    }
   }
 
-  return out
+  // Aligned to the request, not to what came back: a caller zipping these
+  // against its own input has to be able to trust the positions.
+  return requests.map((request, i) => ({
+    table: request.table,
+    rows: request.keys.map(key => found[i].get(key))
+  }))
 }
 
-/** The statements `putRows` runs, for callers composing an atomic batch. */
+/**
+ * The statements `putRows` runs, for callers composing an atomic batch.
+ *
+ * `ifAbsent` leaves a key that already has a row alone, which is what a copy
+ * of older data wants: whatever was written since is newer than it.
+ */
 export function putRowStatements(
   prefix: string,
   spec: EdgeTableSpec,
-  writes: EdgeTableRows[]
+  writes: EdgeTableRows[],
+  ifAbsent: boolean = false
 ): EdgeSqlStatement[] {
+  const conflict = ifAbsent ? 'DO NOTHING' : 'DO UPDATE SET doc = excluded.doc'
   const out: EdgeSqlStatement[] = []
   for (const write of writes) {
     const definition = tableDefinition(spec, write.table)
@@ -116,7 +141,7 @@ export function putRowStatements(
     for (const row of write.rows) {
       out.push({
         sql: `INSERT INTO "${name}" (key, doc) VALUES (?, jsonb(?))
-              ON CONFLICT (key) DO UPDATE SET doc = excluded.doc`,
+              ON CONFLICT (key) ${conflict}`,
         params: [rowKey(definition, row), JSON.stringify(row)]
       })
     }
@@ -141,6 +166,17 @@ export async function putRows(
   if (statements.length > 0) await driver.batch(statements)
 }
 
+/** Writes rows only under keys that have none. */
+export async function putRowsIfAbsent(
+  driver: EdgeSqlDriver,
+  prefix: string,
+  spec: EdgeTableSpec,
+  writes: EdgeTableRows[]
+): Promise<void> {
+  const statements = putRowStatements(prefix, spec, writes, true)
+  if (statements.length > 0) await driver.batch(statements)
+}
+
 /** The statements `removeRows` runs, for callers composing an atomic batch. */
 export function removeRowStatements(
   prefix: string,
@@ -153,8 +189,8 @@ export function removeRowStatements(
     if (removal.keys.length === 0) continue
     out.push({
       sql: `DELETE FROM "${tableName(prefix, removal.table)}"
-             WHERE key IN (${removal.keys.map(() => '?').join(', ')})`,
-      params: removal.keys
+             WHERE key IN (SELECT value FROM json_each(?))`,
+      params: [JSON.stringify(removal.keys)]
     })
   }
   return out
@@ -170,12 +206,8 @@ export async function removeRows(
   if (statements.length > 0) await driver.batch(statements)
 }
 
-function assertPath(path: string): string {
-  if (!path.startsWith('$.')) {
-    throw new Error(`A document path must start with "$.": ${path}`)
-  }
-  return `doc ->> '${path.replace(/'/g, "''")}'`
-}
+/** The queries already shown to use an index, per table declaration. */
+const indexedQueries = new WeakMap<EdgeTableSpec, Set<string>>()
 
 /**
  * An indexed query over one table.
@@ -201,11 +233,17 @@ export async function findRows(
   const params: EdgeSqlValue[] = []
 
   for (const path of Object.keys(query.equals ?? {})) {
-    parts.push(`${assertPath(path)} = ?`)
-    params.push((query.equals ?? {})[path])
+    const value = (query.equals ?? {})[path]
+    // Nothing equals NULL in SQL, so a caller asking for null asks this way:
+    if (value == null) {
+      parts.push(`${pathExpression(path)} IS NULL`)
+    } else {
+      parts.push(`${pathExpression(path)} = ?`)
+      params.push(value)
+    }
   }
   if (query.range != null) {
-    const column = assertPath(query.range.path)
+    const column = pathExpression(query.range.path)
     if (query.range.min != null) {
       parts.push(`${column} >= ?`)
       params.push(query.range.min)
@@ -219,7 +257,7 @@ export async function findRows(
   const order = (query.orderBy ?? [])
     .map(
       ({ path, direction = 'asc' }) =>
-        `${assertPath(path)} ${direction === 'desc' ? 'DESC' : 'ASC'}`
+        `${pathExpression(path)} ${direction === 'desc' ? 'DESC' : 'ASC'}`
     )
     .join(', ')
 
@@ -235,18 +273,19 @@ export async function findRows(
   // catching a mistake -- and reading one wallet's own UTXOs is exactly what
   // computing a spendable balance does.
   if (parts.length > 0) {
-    const plan = await driver.query<{ detail: string }>(
-      `EXPLAIN QUERY PLAN ${sql}`,
-      params
-    )
-    for (const { detail } of plan) {
-      if (/^SCAN \w+$/.test(detail)) {
-        throw new Error(
+    const cleared = indexedQueries.get(spec) ?? new Set<string>()
+    indexedQueries.set(spec, cleared)
+    await assertNoScan(driver, {
+      cleared,
+      isScan: detail => /^SCAN \w+$/.test(detail),
+      makeError: detail =>
+        new Error(
           `This query cannot use an index on ${table}: ${detail}. ` +
             'Declare an index for it in defineTables.'
-        )
-      }
-    }
+        ),
+      params,
+      sql
+    })
   }
 
   const rows = await driver.query<{ doc: string }>(sql, params)

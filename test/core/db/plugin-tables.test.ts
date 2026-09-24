@@ -342,4 +342,57 @@ describe('defineTables', function () {
       await driver.close()
     }
   })
+
+  it('rebuilds a changed index without touching the rows', async function () {
+    const driver = await makeDb()
+    try {
+      const id = walletId(0x11)
+      const define = async (indexes: any): Promise<string> => {
+        const { prefix, rebuilt } = await defineTables(driver, {
+          walletId: id,
+          pluginId: 'bitcoin',
+          spec: { version: 1, tables: { utxo: { key: ['id'], indexes } } }
+        })
+        expect(rebuilt).equals(false)
+        return prefix
+      }
+      const indexes = async (): Promise<any[]> =>
+        await driver.query(
+          `SELECT name, sql, rootpage FROM sqlite_schema
+            WHERE type = 'index' AND name LIKE 'p_%' ORDER BY name`
+        )
+
+      const prefix = await define({
+        same: { paths: ['$.a'], unique: true },
+        changed: { paths: ['$.b'] },
+        gone: { paths: ['$.c'] }
+      })
+      await driver.exec([
+        {
+          sql: `INSERT INTO "${prefix}utxo" (key, doc)
+                VALUES ('u1', jsonb('{"id":"u1","a":1,"b":2}'))`
+        }
+      ])
+      const before = await indexes()
+
+      await define({
+        same: { paths: ['$.a'], unique: true },
+        changed: { paths: ['$.b', '$.a'] },
+        added: { paths: ['$.d'] }
+      })
+      const after = await indexes()
+      expect(after.map(row => row.name)).deep.equals([
+        `${prefix}utxo_added_idx`,
+        `${prefix}utxo_changed_idx`,
+        `${prefix}utxo_same_idx`
+      ])
+      expect(after[1].sql).includes('$.a')
+      expect(after[2]).deep.equals(before[2])
+      expect(await driver.query(`SELECT key FROM "${prefix}utxo"`)).deep.equals(
+        [{ key: 'u1' }]
+      )
+    } finally {
+      await driver.close()
+    }
+  })
 })

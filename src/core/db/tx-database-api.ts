@@ -1,6 +1,7 @@
 import {
   EdgeAccountTxPage,
   EdgeBatchWrite,
+  EdgePluginStore,
   EdgeScratchDatabase,
   EdgeTableKeys,
   EdgeTableQuery,
@@ -12,9 +13,15 @@ import {
 import { EdgeTxRef } from './account-database'
 import { batchWrite } from './batch-write'
 import { EdgeSqlDriver, EdgeSqlValue } from './db-driver'
-import { findRows, getRows, putRows, removeRows } from './plugin-rows'
-import { defineTables, tableName } from './plugin-tables'
-import { queryTxPage } from './tx-query'
+import {
+  findRows,
+  getRows,
+  putRows,
+  putRowsIfAbsent,
+  removeRows
+} from './plugin-rows'
+import { defineTables, tableName, TableOwner } from './plugin-tables'
+import { MAX_LIMIT, queryTxPage } from './tx-query'
 import { saveTxs } from './tx-writer'
 
 /**
@@ -65,52 +72,64 @@ export interface TxDatabaseOptions {
   changed?: (refs: EdgeTxRef[]) => void
 }
 
-export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
-  const { changed, driver, walletId, pluginId, prefix } = opts
+export interface TableStoreOptions {
+  driver: EdgeSqlDriver
+  /** Whose tables, and under which registry id. */
+  owner: TableOwner
+  ownerId: string
+  pluginId: string
+  prefix: string
+  /**
+   * The wallet the fence scopes `runSql` to, which the index triggers read
+   * through `edge_wallet()`. `null` for a plugin's own tables, which belong
+   * to no wallet.
+   */
+  fenceWalletId: string | null
+  /** What the plugin declared last time, if the core still knows. */
+  spec?: EdgeTableSpec
+}
 
-  function announce(txs: Array<{ txid: string }>): void {
-    if (changed == null || txs.length === 0) return
-    changed(txs.map(tx => ({ walletId, txid: tx.txid })))
-  }
+/**
+ * The table half of a handle: declared tables, rows, and fenced SQL.
+ *
+ * A wallet's handle adds its transactions to this; a plugin's own storage is
+ * this and nothing more. `getHandle` returns the finished handle, which is the
+ * object the plugin holds rather than this part of it. Each declared table's
+ * handle goes there, so a table cannot take the name of anything already on it.
+ */
+export function makeTableStore(
+  opts: TableStoreOptions,
+  getHandle: () => EdgePluginStore
+): EdgePluginStore {
+  const { driver, owner, ownerId, pluginId, prefix, fenceWalletId } = opts
 
-  // The declaration is mutable because `defineTables` is a method on this
-  // object: an engine gets its handle first and declares its tables second.
+  // The declaration is mutable because `defineTables` is a method on the
+  // handle: a plugin gets its handle first and declares its tables second.
   let spec: EdgeTableSpec = opts.spec ?? { version: 0, tables: {} }
+  const attached = new Set<string>()
 
-  const out: EdgeTxDatabase = {
-    ...(opts.makeScratch == null ? {} : { makeScratch: opts.makeScratch }),
-
-    // The scoped view, not the base table: this is the only door a plugin has
-    // onto the core's transactions.
-    tx_chain: new EdgeTableHandle('tx_chain_scoped'),
-
+  return {
     async defineTables(next: EdgeTableSpec): Promise<void> {
-      await defineTables(driver, { walletId, pluginId, spec: next })
+      const handle = getHandle()
+      for (const table of Object.keys(next.tables)) {
+        if (table in handle && !attached.has(table)) {
+          throw new Error(
+            `Invalid table name: "${table}" is already part of the database`
+          )
+        }
+      }
+
+      await defineTables(driver, {
+        owner,
+        walletId: ownerId,
+        pluginId,
+        spec: next
+      })
       spec = next
       for (const table of Object.keys(next.tables)) {
-        out[table] = new EdgeTableHandle(tableName(prefix, table))
+        handle[table] = new EdgeTableHandle(tableName(prefix, table))
+        attached.add(table)
       }
-    },
-
-    async getTxs(query = {}): Promise<EdgeTx[]> {
-      return (await out.getTxPage(query)).transactions
-    },
-
-    async getTxPage(query = {}): Promise<EdgeAccountTxPage> {
-      // Scoped to this wallet from the handle, never from the query:
-      return await queryTxPage(driver, {
-        ...query,
-        walletIds: [walletId]
-      })
-    },
-
-    async saveTxs(txs: EdgeTx[]): Promise<void> {
-      // Identity comes from the handle, never from the object:
-      await saveTxs(
-        driver,
-        txs.map(tx => ({ ...tx, walletId }))
-      )
-      announce(txs)
     },
 
     async getRows(requests: EdgeTableKeys[]): Promise<EdgeTableRows[]> {
@@ -119,6 +138,10 @@ export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
 
     async putRows(writes: EdgeTableRows[]): Promise<void> {
       await putRows(driver, prefix, spec, writes)
+    },
+
+    async putRowsIfAbsent(writes: EdgeTableRows[]): Promise<void> {
+      await putRowsIfAbsent(driver, prefix, spec, writes)
     },
 
     async removeRows(removals: EdgeTableKeys[]): Promise<void> {
@@ -130,8 +153,10 @@ export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
     },
 
     async batchWrite(ops: EdgeBatchWrite): Promise<void> {
-      await batchWrite({ driver, walletId, prefix, spec }, ops)
-      announce([...(ops.saveTxs ?? []), ...(ops.patchTxs ?? [])])
+      await batchWrite(
+        { driver, walletId: ownerId, pluginId, prefix, spec },
+        ops
+      )
     },
 
     async runSql<T>(
@@ -160,12 +185,84 @@ export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
        * fenced at all, since the fence refuses the transaction it opens.
        */
       return await driver.queryScoped<T>(
-        { pluginId, walletPrefix: prefix, walletId },
+        { pluginId, walletPrefix: prefix, walletId: fenceWalletId },
         sql,
         params
       )
     }
   }
+}
 
+export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
+  const { changed, driver, walletId, pluginId, prefix } = opts
+
+  function announce(txs: Array<{ txid: string }>): void {
+    if (changed == null || txs.length === 0) return
+    changed(txs.map(tx => ({ walletId, txid: tx.txid })))
+  }
+
+  const store = makeTableStore(
+    {
+      driver,
+      owner: 'wallet',
+      ownerId: walletId,
+      pluginId,
+      prefix,
+      fenceWalletId: walletId,
+      spec: opts.spec
+    },
+    () => out
+  )
+
+  const out: EdgeTxDatabase = {
+    ...store,
+    ...(opts.makeScratch == null ? {} : { makeScratch: opts.makeScratch }),
+
+    // The scoped view, not the base table: this is the only door a plugin has
+    // onto the core's transactions.
+    tx_chain: new EdgeTableHandle('tx_chain_scoped'),
+
+    async getTxs(query = {}): Promise<EdgeTx[]> {
+      const { limit = Infinity } = query
+      const transactions: EdgeTx[] = []
+      let { after, offset } = query
+      while (transactions.length < limit) {
+        const page = await out.getTxPage({
+          ...query,
+          after,
+          limit: Math.min(limit - transactions.length, MAX_LIMIT),
+          offset
+        })
+        transactions.push(...page.transactions)
+        if (page.cursor == null) break
+        after = page.cursor
+        // The cursor already sits past the skipped rows:
+        offset = undefined
+      }
+      return transactions
+    },
+
+    async getTxPage(query = {}): Promise<EdgeAccountTxPage> {
+      // Scoped to this wallet from the handle, never from the query:
+      return await queryTxPage(driver, {
+        ...query,
+        walletIds: [walletId]
+      })
+    },
+
+    async batchWrite(ops: EdgeBatchWrite): Promise<void> {
+      await store.batchWrite(ops)
+      announce([...(ops.saveTxs ?? []), ...(ops.patchTxs ?? [])])
+    },
+
+    async saveTxs(txs: EdgeTx[]): Promise<void> {
+      // Identity comes from the handle, never from the object:
+      await saveTxs(
+        driver,
+        txs.map(tx => ({ ...tx, walletId, pluginId }))
+      )
+      announce(txs)
+    }
+  }
   return out
 }

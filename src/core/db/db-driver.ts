@@ -135,6 +135,21 @@ export type SqlDriverFactory = Pick<
   'makeSqlDriver' | 'deleteSqlDatabase'
 >
 
+/** Spells parameters for a native side that takes them as JSON text. */
+export function toJsonParams(
+  params: EdgeSqlValue[] | undefined
+): string | undefined {
+  if (params == null || params.length === 0) return undefined
+  return JSON.stringify(params)
+}
+
+/** Spells statements for a native side that takes them as JSON text. */
+export function toJsonStatements(statements: EdgeSqlStatement[]): string {
+  return JSON.stringify(
+    statements.map(({ sql, params }) => ({ sql, params: params ?? [] }))
+  )
+}
+
 /**
  * True when SQLite says the bytes on disk are not a database this key opens.
  *

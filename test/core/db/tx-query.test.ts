@@ -204,15 +204,17 @@ describe('account transaction query', function () {
       await queryTxPage(spy, { limit: 1, after: cursor })
       await queryTxPage(spy, { walletIds: ['W1'] })
       await queryTxPage(spy, { tokenIds: [null] })
-      expect(plans.length).equals(4)
+      await queryTxPage(spy, { sort: { field: 'date', direction: 'asc' } })
+      await queryTxPage(spy, { direction: 'send' })
+      expect(plans.length).equals(6)
       for (const plan of plans) {
         expect(plan).matches(/tx_asset_(wallet_|token_)?date_idx/)
-        expect(plan).does.not.include('GROUP BY')
+        expect(plan).does.not.include('TEMP B-TREE')
       }
 
       // The same query again is already known to be fine:
       await queryTxPage(spy, { limit: 1, after: cursor })
-      expect(plans.length).equals(4)
+      expect(plans.length).equals(6)
     } finally {
       await driver.close()
     }
@@ -607,6 +609,29 @@ describe('account transaction query', function () {
     }
   })
 
+  it('applies an offset once while streaming', async function () {
+    const driver = await makeDb(makeSeries(7))
+    try {
+      const seen: string[] = []
+      for await (const batch of streamTxPages(driver, {
+        limit: 2,
+        offset: 1
+      })) {
+        seen.push(...batch.map(tx => tx.txid))
+      }
+      expect(seen).deep.equals([
+        'tx005',
+        'tx004',
+        'tx003',
+        'tx002',
+        'tx001',
+        'tx000'
+      ])
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('pages by offset for callers that index', async function () {
     const driver = await makeDb(makeSeries(5))
     try {
@@ -802,6 +827,26 @@ describe('query metadata', function () {
         'bc1qexample'
       )
       expect(tx.txSecret).equals('monero-key')
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('starts at one bound and stops before the other', async function () {
+    const driver = await makeDb([
+      makeTx({ txid: 'early', date: '2024-06-01T00:00:00.000Z' }),
+      makeTx({ txid: 'late', date: '2024-06-02T00:00:00.000Z' })
+    ])
+    try {
+      expect(
+        await txids(driver, {
+          afterDate: new Date('2024-06-01T00:00:00.000Z'),
+          beforeDate: new Date('2024-06-02T00:00:00.000Z')
+        })
+      ).deep.equals(['early'])
+      expect(
+        await txids(driver, { afterDate: new Date('2024-06-01T00:00:00.001Z') })
+      ).deep.equals(['late'])
     } finally {
       await driver.close()
     }

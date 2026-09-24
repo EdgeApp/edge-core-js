@@ -5,7 +5,7 @@ import { join } from 'path'
 
 import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { prepareDatabase } from '../../../src/core/db/db-open'
-import { ensureWalletPrefix } from '../../../src/core/db/plugin-tables'
+import { ensureOwnerPrefix } from '../../../src/core/db/plugin-tables'
 import {
   EdgeTableHandle,
   makeTxDatabase
@@ -68,7 +68,12 @@ async function setup(): Promise<Fixture> {
   await prepareDatabase(driver)
 
   const make = async (walletId: string): Promise<[EdgeTxDatabase, string]> => {
-    const prefix = await ensureWalletPrefix(driver, walletId, 'bitcoin')
+    const prefix = await ensureOwnerPrefix(
+      driver,
+      'wallet',
+      walletId,
+      'bitcoin'
+    )
     const db = makeTxDatabase({
       driver,
       walletId,
@@ -577,7 +582,12 @@ describe('plugin SQL fence', function () {
     const driver = makeMemorySqlDriver()
     try {
       await prepareDatabase(driver)
-      const prefix = await ensureWalletPrefix(driver, WALLET_A, 'bitcoin')
+      const prefix = await ensureOwnerPrefix(
+        driver,
+        'wallet',
+        WALLET_A,
+        'bitcoin'
+      )
       const a = makeTxDatabase({
         driver,
         walletId: WALLET_A,
@@ -832,6 +842,24 @@ describe('plugin SQL fence', function () {
         await a.runSql`
           SELECT row_number() OVER (ORDER BY key) AS n FROM ${a.utxo}`
       ).deep.equals([{ n: 1 }])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('refuses a table named after part of the handle', async function () {
+    const { driver, a } = await setup()
+    try {
+      for (const name of ['getRows', 'saveTxs', 'toString', 'tx_chain']) {
+        const before = a[name]
+        let error: unknown
+        await a
+          .defineTables({ version: 2, tables: { [name]: { key: ['id'] } } })
+          .catch((e: unknown) => (error = e))
+        expect(String(error), name).includes('is already part of the database')
+        expect(a[name], name).equals(before)
+      }
+      await a.defineTables(spec)
     } finally {
       await driver.close()
     }

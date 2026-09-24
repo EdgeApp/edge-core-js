@@ -2,7 +2,11 @@ import { base64 } from 'rfc4648'
 
 import { EdgeTableSpec } from '../../types/types'
 import { base58, utf8 } from '../../util/encoding'
-import { EdgeSqlDriver, EdgeSqlStatement } from './db-driver'
+import {
+  EdgeSqlDriver,
+  EdgeSqlStatement,
+  makeDriverSerializer
+} from './db-driver'
 import { upsertWalletRow, walletRowStatement } from './wallet-store'
 
 /**
@@ -48,7 +52,11 @@ export function walletTablePrefix(
   const full = encodeWalletId(walletId)
   const used = new Set(taken)
 
-  for (let length = PREFIX_LENGTH; length <= full.length; ++length) {
+  for (
+    let length = Math.min(PREFIX_LENGTH, full.length);
+    length <= full.length;
+    ++length
+  ) {
     const prefix = `p_${full.slice(0, length)}_`
     if (!used.has(prefix)) return prefix
   }
@@ -71,7 +79,10 @@ function encodeWalletId(walletId: string): string {
 }
 
 /** Reads a document path as SQL. Paths are `$.`-rooted, as JSON1 spells them. */
-function pathExpression(path: string): string {
+export function pathExpression(path: string): string {
+  if (!path.startsWith('$.')) {
+    throw new Error(`A document path must start with "$.": ${path}`)
+  }
   const quoted = path.replace(/'/g, "''")
   return `doc ->> '${quoted}'`
 }
@@ -94,12 +105,20 @@ function assertSafePath(path: string): void {
   }
 }
 
-/** The statements that create one wallet's tables from a declaration. */
+/**
+ * The statements that create one wallet's tables from a declaration.
+ *
+ * `existing` is the SQL of each index already there, by name. An index whose
+ * declaration has changed is rebuilt from the rows, and one no longer
+ * declared is dropped. The rows themselves are never touched.
+ */
 export function defineTableStatements(
   prefix: string,
-  spec: EdgeTableSpec
+  spec: EdgeTableSpec,
+  existing: Map<string, string> = new Map()
 ): EdgeSqlStatement[] {
   const out: EdgeSqlStatement[] = []
+  const declared = new Map<string, string>()
 
   for (const table of Object.keys(spec.tables)) {
     assertSafeName(table, 'table')
@@ -131,15 +150,44 @@ export function defineTableStatements(
       }
       for (const path of paths) assertSafePath(path)
 
-      out.push({
-        sql: `CREATE ${unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS
-                "${name}_${index.toLowerCase()}_idx"
-                ON "${name}" (${paths.map(pathExpression).join(', ')})`
-      })
+      // Spelled the way SQLite records it, so the two compare as text:
+      const indexName = `${name}_${index.toLowerCase()}_idx`
+      declared.set(
+        indexName,
+        `CREATE ${
+          unique ? 'UNIQUE ' : ''
+        }INDEX "${indexName}" ON "${name}" (${paths
+          .map(pathExpression)
+          .join(', ')})`
+      )
     }
   }
 
+  for (const [indexName, sql] of existing) {
+    if (declared.get(indexName) === sql) declared.delete(indexName)
+    else out.push({ sql: `DROP INDEX "${indexName}"` })
+  }
+  for (const sql of declared.values()) out.push({ sql })
+
   return out
+}
+
+/** A LIKE pattern matching every name that starts with a prefix. */
+const startsWith = (prefix: string): string =>
+  `${prefix.replace(/[%_]/g, '\\$&')}%`
+
+/** The indexes a prefix owns, and the SQL that made each one. */
+async function existingIndexes(
+  driver: EdgeSqlDriver,
+  prefix: string
+): Promise<Map<string, string>> {
+  const rows = await driver.query<{ name: string; sql: string }>(
+    `SELECT name, sql FROM sqlite_schema
+      WHERE type = 'index' AND sql IS NOT NULL
+        AND name LIKE ? ESCAPE '\\'`,
+    [startsWith(prefix)]
+  )
+  return new Map(rows.map(row => [row.name, row.sql]))
 }
 
 /** The tables a prefix owns, read from the database's own catalog. */
@@ -150,7 +198,7 @@ async function existingTables(
   const rows = await driver.query<{ name: string }>(
     `SELECT name FROM sqlite_schema
       WHERE type = 'table' AND name LIKE ? ESCAPE '\\'`,
-    [`${prefix.replace(/[%_]/g, '\\$&')}%`]
+    [startsWith(prefix)]
   )
   return rows.map(row => row.name)
 }
@@ -162,6 +210,101 @@ export interface DefineTablesResult {
 }
 
 /**
+ * Whose tables these are.
+ *
+ * A wallet's live in its account's database and are registered in `wallet`;
+ * a plugin's own live in the device's plugins database and are registered in
+ * `plugin`. Everything else about them -- the prefix, the fence, the rebuild
+ * on a new version -- is the same, so it is one implementation with the
+ * registry as a parameter.
+ */
+export type TableOwner = 'wallet' | 'plugin'
+
+interface OwnerRow {
+  id: string
+  prefix: string
+  table_version: number | null
+}
+
+async function ownerRows(
+  driver: EdgeSqlDriver,
+  owner: TableOwner
+): Promise<OwnerRow[]> {
+  return await driver.query<OwnerRow>(
+    owner === 'wallet'
+      ? 'SELECT wallet_id AS id, prefix, table_version FROM wallet'
+      : 'SELECT plugin_id AS id, prefix, table_version FROM plugin'
+  )
+}
+
+/**
+ * Registers an owner's prefix, and the table version when one is given.
+ *
+ * A wallet row carries more than its tables, so it goes through the upsert
+ * that writes only the columns it is handed.
+ */
+function ownerRowStatement(
+  owner: TableOwner,
+  id: string,
+  prefix: string,
+  pluginId: string,
+  tableVersion?: number | null
+): EdgeSqlStatement {
+  if (owner === 'wallet') {
+    return walletRowStatement(id, prefix, {
+      pluginId,
+      ...(tableVersion !== undefined ? { tableVersion } : {})
+    })
+  }
+  return tableVersion === undefined
+    ? {
+        sql: `INSERT INTO plugin (plugin_id, prefix) VALUES (?, ?)
+              ON CONFLICT (plugin_id) DO NOTHING`,
+        params: [id, prefix]
+      }
+    : {
+        sql: `INSERT INTO plugin (plugin_id, prefix, table_version)
+              VALUES (?, ?, ?)
+              ON CONFLICT (plugin_id) DO UPDATE SET
+                table_version = excluded.table_version`,
+        params: [id, prefix, tableVersion]
+      }
+}
+
+/**
+ * Reserves an owner's table prefix, without creating any tables.
+ *
+ * Separate from `defineTables` because a handle needs a prefix the moment it
+ * exists, while tables only appear when the plugin declares them -- and a
+ * wallet whose plugin declares none still writes transactions.
+ */
+export async function ensureOwnerPrefix(
+  driver: EdgeSqlDriver,
+  owner: TableOwner,
+  id: string,
+  pluginId: string
+): Promise<string> {
+  if (owner === 'wallet') {
+    return await upsertWalletRow(driver, id, { pluginId })
+  }
+  return await serializePrefixes(driver, async () => {
+    const rows = await ownerRows(driver, owner)
+    const mine = rows.find(row => row.id === id)
+    if (mine != null) return mine.prefix
+    const prefix = walletTablePrefix(
+      id,
+      rows.map(row => row.prefix)
+    )
+    await driver.exec([ownerRowStatement(owner, id, prefix, pluginId)])
+    return prefix
+  })
+}
+
+// Plugin ids are readable, so two of them can start with the same letters and
+// ask for the same prefix. The second has to see the first one's row:
+const serializePrefixes = makeDriverSerializer()
+
+/**
  * Creates one wallet's tables, the first time that wallet's engine starts.
  *
  * A version change **drops the wallet's tables and recreates them empty**. The
@@ -169,46 +312,34 @@ export interface DefineTablesResult {
  * that changed its storage can always refill it from the chain -- so losing
  * the cache is the honest outcome, and the return value says it happened.
  *
+ * An index is derived from the rows, so changing one needs no new version:
+ * the declared indexes are compared with the ones that exist, and only the
+ * differences are rebuilt. A release that only adds an index therefore does
+ * not send every wallet back to the network for its history.
+ *
  * Creating a wallet issues DDL against a live database. SQLite re-prepares
  * cached statements transparently when the schema changes, so this is safe
  * while other wallets are reading.
  */
-/**
- * Reserves a wallet's table prefix, without creating any tables.
- *
- * Separate from `defineTables` because a handle needs a prefix the moment it
- * exists, while tables only appear when the plugin declares them -- and a
- * plugin that declares none still writes transactions.
- */
-export async function ensureWalletPrefix(
-  driver: EdgeSqlDriver,
-  walletId: string,
-  pluginId: string
-): Promise<string> {
-  return await upsertWalletRow(driver, walletId, { pluginId })
-}
-
 export async function defineTables(
   driver: EdgeSqlDriver,
   opts: {
+    /** Whose tables; a wallet's unless said otherwise. */
+    owner?: TableOwner
+    /** The wallet id, or for a plugin's own tables the plugin id. */
     walletId: string
     pluginId: string
     spec: EdgeTableSpec
   }
 ): Promise<DefineTablesResult> {
-  const { walletId, pluginId, spec } = opts
+  const { owner = 'wallet', walletId: id, pluginId, spec } = opts
 
-  const rows = await driver.query<{
-    wallet_id: string
-    prefix: string
-    table_version: number | null
-  }>('SELECT wallet_id, prefix, table_version FROM wallet')
-
-  const mine = rows.find(row => row.wallet_id === walletId)
+  const rows = await ownerRows(driver, owner)
+  const mine = rows.find(row => row.id === id)
   const prefix =
     mine?.prefix ??
     walletTablePrefix(
-      walletId,
+      id,
       rows.map(row => row.prefix)
     )
 
@@ -222,12 +353,11 @@ export async function defineTables(
     }
   }
 
+  // Dropping a table takes its indexes with it, so a rebuild starts clean:
+  const indexes = rebuilt ? undefined : await existingIndexes(driver, prefix)
   statements.push(
-    ...defineTableStatements(prefix, spec),
-    walletRowStatement(walletId, prefix, {
-      pluginId,
-      tableVersion: spec.version
-    })
+    ...defineTableStatements(prefix, spec, indexes),
+    ownerRowStatement(owner, id, prefix, pluginId, spec.version)
   )
 
   await driver.batch(statements)
@@ -235,27 +365,31 @@ export async function defineTables(
 }
 
 /**
- * Removes every table a wallet owns.
+ * Removes every table an owner has.
  *
- * The wallet's row stays, because the tables are not all it holds: the row
- * also carries the wallet's boot state and the account's state for it, which
- * outlive whatever the plugin kept. Only `table_version` goes, so the next
- * `defineTables` creates the tables fresh rather than calling it a rebuild.
+ * The registry row stays. A wallet's row also carries the wallet's boot
+ * state and the account's state for it, which outlive whatever the plugin
+ * kept; only `table_version` goes, so the next `defineTables` creates the
+ * tables fresh rather than calling it a rebuild.
  */
 export async function dropWalletTables(
   driver: EdgeSqlDriver,
-  walletId: string
+  walletId: string,
+  owner: TableOwner = 'wallet'
 ): Promise<void> {
-  const rows = await driver.query<{ prefix: string }>(
-    'SELECT prefix FROM wallet WHERE wallet_id = ?',
-    [walletId]
-  )
-  if (rows.length === 0) return
+  const rows = await ownerRows(driver, owner)
+  const mine = rows.find(row => row.id === walletId)
+  if (mine == null) return
 
-  const { prefix } = rows[0]
+  const { prefix } = mine
   const names = await existingTables(driver, prefix)
   await driver.batch([
     ...names.map(name => ({ sql: `DROP TABLE IF EXISTS "${name}"` })),
-    walletRowStatement(walletId, prefix, { tableVersion: null })
+    owner === 'wallet'
+      ? walletRowStatement(walletId, prefix, { tableVersion: null })
+      : {
+          sql: 'UPDATE plugin SET table_version = NULL WHERE plugin_id = ?',
+          params: [walletId]
+        }
   ])
 }

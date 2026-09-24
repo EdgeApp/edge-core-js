@@ -49,6 +49,7 @@ interface Fixture {
   context: {
     driver: EdgeSqlDriver
     walletId: string
+    pluginId: string
     prefix: string
     spec: EdgeTableSpec
   }
@@ -65,7 +66,7 @@ async function setup(): Promise<Fixture> {
   return {
     driver,
     prefix,
-    context: { driver, walletId: WALLET_ID, prefix, spec }
+    context: { driver, walletId: WALLET_ID, pluginId: 'bitcoin', prefix, spec }
   }
 }
 
@@ -74,6 +75,11 @@ async function utxoIds(fixture: Fixture): Promise<string[]> {
     `SELECT key FROM "${fixture.prefix}utxo" ORDER BY key`
   )
   return rows.map(row => row.key)
+}
+
+/** Drops the keys a cleaner fills with `undefined`. */
+function toJson(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value))
 }
 
 describe('batchWrite', function () {
@@ -340,6 +346,130 @@ describe('batchWrite', function () {
       ).deep.equals([{ n: 0 }])
     } finally {
       await fixture.driver.close()
+    }
+  })
+
+  it('keeps the nulls inside a patch, and clears a field patched to null', async function () {
+    const { driver, context } = await setup()
+    try {
+      await batchWrite(context, {
+        saveTxs: [makeTx({ signedTx: 'signed', txSecret: 'secret' })]
+      })
+      const savedAction: any = {
+        actionType: 'swap',
+        swapInfo: {
+          pluginId: 'swapper',
+          displayName: 'Swapper',
+          isDex: false,
+          supportEmail: ''
+        },
+        fromAsset: { pluginId: 'bitcoin', tokenId: null, nativeAmount: '1' },
+        toAsset: { pluginId: 'ethereum', tokenId: 'usdc', nativeAmount: '2' },
+        payoutAddress: 'there',
+        payoutWalletId: 'wallet'
+      }
+      const clearSecret: any = { txid: 'tx1', savedAction, txSecret: null }
+      await batchWrite(context, { patchTxs: [clearSecret] })
+
+      const tx = await readTx(driver, WALLET_ID, 'tx1')
+      expect(toJson(tx?.savedAction)).deep.equals(savedAction)
+      expect(tx?.txSecret).equals(undefined)
+      expect(tx?.signedTx).equals('signed')
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('patches one asset beside what it already has', async function () {
+    const { driver, context } = await setup()
+    try {
+      const assetAction: any = { assetActionType: 'swap' }
+      await batchWrite(context, {
+        saveTxs: [
+          makeTx({ tokenData: new Map([[null, { metadata: { name: 'Me' } }]]) })
+        ]
+      })
+      await batchWrite(context, {
+        patchTxs: [
+          {
+            txid: 'tx1',
+            tokenData: new Map([
+              [null, { assetAction }],
+              ['usdc', { assetAction }]
+            ])
+          }
+        ]
+      })
+
+      const tx = await readTx(driver, WALLET_ID, 'tx1')
+      expect(toJson(tx?.tokenData.get(null))).deep.equals({
+        metadata: { name: 'Me' },
+        assetAction
+      })
+      expect(toJson(tx?.tokenData.get('usdc'))).deep.equals({ assetAction })
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('takes identity from the handle, never from the caller', async function () {
+    const { driver, context } = await setup()
+    try {
+      await batchWrite(context, {
+        saveTxs: [makeTx({ walletId: 'other', pluginId: 'monero' })]
+      })
+      const patch: any = {
+        txid: 'tx1',
+        walletId: 'other',
+        pluginId: 'monero',
+        blockHeight: 7
+      }
+      await batchWrite(context, { patchTxs: [patch, { txid: 'tx1' }] })
+
+      const tx = await readTx(driver, WALLET_ID, 'tx1')
+      expect(tx?.walletId).equals(WALLET_ID)
+      expect(tx?.pluginId).equals('bitcoin')
+      expect(tx?.blockHeight).equals(7)
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('patches a transaction the same call saves', async function () {
+    const { driver, context } = await setup()
+    try {
+      await batchWrite(context, {
+        saveTxs: [makeTx()],
+        patchTxs: [{ txid: 'tx1', blockHeight: 7 }]
+      })
+      expect((await readTx(driver, WALLET_ID, 'tx1'))?.blockHeight).equals(7)
+    } finally {
+      await driver.close()
+    }
+  })
+  it('refuses a patch that would make the transaction unreadable', async function () {
+    const { driver, context } = await setup()
+    try {
+      await batchWrite(context, { saveTxs: [makeTx()] })
+      const patches: any[] = [
+        { txid: 'tx1', blockHeight: 'seven' },
+        { txid: 'tx1', nativeAmounts: { '': '5' } },
+        // Only an optional field can be cleared:
+        { txid: 'tx1', date: null }
+      ]
+      for (const patch of patches) {
+        const patchTxs = [{ txid: 'tx1', isSend: false }, patch]
+        const error = await batchWrite(context, { patchTxs }).then(
+          () => undefined,
+          (error: unknown) => error
+        )
+        expect(String(error)).includes('Invalid transaction field')
+      }
+      const tx = await readTx(driver, WALLET_ID, 'tx1')
+      expect(tx?.blockHeight).equals(0)
+      expect(tx?.isSend).equals(true)
+    } finally {
+      await driver.close()
     }
   })
 })
