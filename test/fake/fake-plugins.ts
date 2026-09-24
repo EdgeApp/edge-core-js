@@ -3,6 +3,7 @@ import {
   fakeCurrencyPlugin,
   makeFakeCurrencyPlugin
 } from './fake-currency-plugin'
+import { fakeStorePlugins } from './fake-store-plugin'
 import { fakeSwapPlugin } from './fake-swap-plugin'
 
 export const allPlugins = {
@@ -35,5 +36,6 @@ export const allPlugins = {
     pluginId: 'ecashbitcoin',
     walletType: 'wallet:ecashbitcoin'
   }),
-  fakeswap: fakeSwapPlugin
+  fakeswap: fakeSwapPlugin,
+  ...fakeStorePlugins
 }
