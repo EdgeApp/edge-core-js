@@ -1,4 +1,4 @@
-import { abs, div, lt, mul } from 'biggystring'
+import { div, mul } from 'biggystring'
 import { Disklet } from 'disklet'
 import { isPixieShutdownError } from 'redux-pixies'
 import { base64 } from 'rfc4648'
@@ -47,7 +47,10 @@ import {
 } from '../../../types/types'
 import { compare } from '../../../util/compare'
 import { makeMetaTokens, parseCurrencyUri } from '../../account/custom-tokens'
-import { EdgeSqlDriver } from '../../db/db-driver'
+import { EdgeTxRef, getAccountDatabase } from '../../db/account-database'
+import { EdgeSqlDriver, makeSerializer } from '../../db/db-driver'
+import { dropTxsAside, moveTxsAside, putTxsBackUnder } from '../../db/tx-aside'
+import { MAX_LIMIT } from '../../db/tx-query'
 import { splitWalletInfo } from '../../login/splitting'
 import { getCurrencyTools } from '../../plugins/plugins-selectors'
 import { RootProps, toApiInput } from '../../root-pixie'
@@ -59,36 +62,32 @@ import {
   waitForCurrencyEngine
 } from '../currency-selectors'
 import {
-  determineConfirmations,
   makeCurrencyWalletCallbacks,
-  shouldCoreDetermineConfirmations
+  walletQueue
 } from './currency-wallet-callbacks'
 import {
   asEdgeAssetAction,
   asEdgeTxAction,
-  asEdgeTxSwap,
-  TransactionFile
+  asEdgeTxSwap
 } from './currency-wallet-cleaners'
 import {
   countTxsInDatabase,
   streamTxsFromDatabase
 } from './currency-wallet-db-read'
-import { dateFilter, searchStringFilter } from './currency-wallet-export'
 import {
   isTxFileSaved,
-  loadTxFiles,
   renameCurrencyWallet,
   saveTxMetadataFile,
   saveWalletSettingsFile,
   setCurrencyWalletFiat,
   setupNewTxMetadata,
-  updateCurrencyWalletTxMetadata
+  updateCurrencyWalletTxMetadata,
+  withSavedFile
 } from './currency-wallet-files'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
-import { MergedTransaction } from './currency-wallet-reducer'
 import { uniqueStrings } from './enabled-tokens'
+import { isHistoryStored } from './engine-history'
 import { getMaxSpendableInner } from './max-spend'
-import { mergeMetadata } from './metadata'
 import { upgradeMemos } from './upgrade-memos'
 
 const fakeMetadata = {
@@ -116,6 +115,9 @@ export function makeCurrencyWalletApi(
   const { unsafeBroadcastTx = false, unsafeMakeSpend = false } =
     plugin.currencyInfo
 
+  // Resyncs share one place to set the wallet's rows aside:
+  const serializeResync = makeSerializer()
+
   /**
    * The wallet API object exists before the engine does,
    * so engine-backed methods wait for the engine internally.
@@ -129,6 +131,25 @@ export function makeCurrencyWalletApi(
 
   async function getTools(): Promise<EdgeCurrencyTools> {
     return await getCurrencyTools(ai, pluginId)
+  }
+
+  /**
+   * Waits for the database to have what the engine already knew. That is
+   * once per wallet, so every later login reads without waiting.
+   */
+  async function waitForHistory(tokenId: EdgeTokenId): Promise<void> {
+    if (await isHistoryStored(walletDatabase(), walletId)) return
+    await getEngine()
+    await ai.waitFor((props: RootProps): true | undefined => {
+      const output = props.output.currency.wallets[walletId]
+      const history = output?.engineHistory
+      if (history != null) {
+        if (history.imported) return true
+        if (history.storedTokenIds?.includes(tokenId) === true) return true
+        throw history.error
+      }
+      checkCurrencyWallet(props, walletId)
+    })
   }
 
   /**
@@ -233,16 +254,16 @@ export function makeCurrencyWalletApi(
   }
 
   const fakeCallbacks = makeCurrencyWalletCallbacks(input)
+  const queue = walletQueue(input)
 
   /**
-   * The account's database, while it is open.
+   * The account's database.
    *
-   * Looked up per call rather than captured: the account opens its database
-   * after this object exists, and closes it on logout, so a reference held
-   * here would be either empty or stale.
+   * Looked up per call rather than captured, because it closes on logout and
+   * a reference held here would outlive it.
    */
-  const walletDatabase = (): EdgeSqlDriver | undefined =>
-    input.props.output.accounts[accountId]?.database?.driver
+  const walletDatabase = (): EdgeSqlDriver =>
+    getAccountDatabase(input, accountId).driver
 
   // The wallet's `otherMethods` is an object of delegating stubs:
   // each waits for the engine and then forwards, so a method can be
@@ -498,131 +519,31 @@ export function makeCurrencyWalletApi(
 
     // Transactions history:
     async getNumTransactions(opts: EdgeTokenIdOptions): Promise<number> {
-      const engine = await getEngine()
       const upgradedCurrency = upgradeCurrencyCode({
         allTokens: input.props.state.accounts[accountId].allTokens[pluginId],
         currencyInfo: plugin.currencyInfo,
         tokenId: opts.tokenId
       })
-
-      const driver = walletDatabase()
-      if (driver != null) {
-        return await countTxsInDatabase(input, driver, upgradedCurrency.tokenId)
-      }
-
-      return engine.getNumTransactions(upgradedCurrency)
+      await waitForHistory(upgradedCurrency.tokenId)
+      return await countTxsInDatabase(
+        input,
+        walletDatabase(),
+        upgradedCurrency.tokenId
+      )
     },
 
     async $internalStreamTransactions(
       opts: EdgeStreamTransactionOptions
     ): Promise<InternalWalletStream> {
-      const engine = await getEngine()
-      const {
-        afterDate,
-        batchSize = 10,
-        beforeDate,
-        firstBatchSize = batchSize,
-        searchString,
-        spamThreshold = '0',
-        tokenId = null
-      } = opts
+      const { tokenId = null } = opts
       const { currencyCode } =
         tokenId == null
           ? this.currencyInfo
           : this.currencyConfig.allTokens[tokenId]
-      const upgradedCurrency = { currencyCode, tokenId }
-
-      /*
-       * The database, where the account has one.
-       *
-       * The path below walks every txid the engine ever reported and opens a
-       * metadata file per transaction, so its first page costs the size of
-       * the wallet rather than the size of the page. It stays for as long as
-       * the flag can be off.
-       */
-      const driver = walletDatabase()
-      if (driver != null) {
-        return streamTxsFromDatabase(input, driver, { ...opts, currencyCode })
-      }
-
-      // Load transactions from the engine if necessary:
-      let state = input.props.walletState
-      if (!state.gotTxs.has(tokenId)) {
-        const txs = await engine.getTransactions(upgradedCurrency)
-        fakeCallbacks.onTransactionsChanged(txs)
-        input.props.dispatch({
-          type: 'CURRENCY_ENGINE_GOT_TXS',
-          payload: {
-            walletId: input.props.walletId,
-            tokenId
-          }
-        })
-        state = input.props.walletState
-      }
-
-      const {
-        // All the files we have loaded from disk:
-        files,
-        // All the txid hashes we know about from either the engine or disk,
-        // sorted using the lowest available date.
-        // Some may not exist on disk, and some may not exist on chain:
-        sortedTxidHashes,
-        // Maps from txid hashes to original txids:
-        txidHashes,
-        // All the transactions we have from the engine:
-        txs
-      } = state
-
-      let i = 0
-      let isFirst = true
-      let lastFile = 0
-      return bridgifyObject({
-        async next() {
-          const thisBatchSize = isFirst ? firstBatchSize : batchSize
-          const out: EdgeTransaction[] = []
-          while (i < sortedTxidHashes.length && out.length < thisBatchSize) {
-            // Load a batch of files if we need that:
-            if (i >= lastFile) {
-              const missingTxIdHashes = sortedTxidHashes
-                .slice(lastFile, lastFile + thisBatchSize)
-                .filter(txidHash => files[txidHash] == null)
-              const missingFiles = await loadTxFiles(input, missingTxIdHashes)
-              Object.assign(files, missingFiles)
-              lastFile = lastFile + thisBatchSize
-            }
-
-            const txidHash = sortedTxidHashes[i++]
-            const file = files[txidHash]
-            const txid = file?.txid ?? txidHashes[txidHash]?.txid
-            if (txid == null) continue
-            const tx = txs[txid]
-
-            // Filter transactions with missing amounts (nativeAmount/networkFee)
-            const nativeAmount = tx?.nativeAmount.get(tokenId)
-            const networkFee = tx?.networkFee.get(tokenId)
-            if (tx == null || nativeAmount == null || networkFee == null) {
-              continue
-            }
-
-            // Filter transactions based on search criteria:
-            const edgeTx = combineTxWithFile(input, tx, file, tokenId)
-            upgradeTxNetworkFees(edgeTx)
-            if (!searchStringFilter(ai, edgeTx, searchString)) continue
-            if (!dateFilter(edgeTx, afterDate, beforeDate)) continue
-            const isKnown =
-              tx.isSend ||
-              edgeTx.assetAction != null ||
-              edgeTx.chainAction != null ||
-              edgeTx.chainAssetAction != null ||
-              edgeTx.savedAction != null
-            if (!isKnown && lt(abs(nativeAmount), spamThreshold)) continue
-
-            out.push(edgeTx)
-          }
-
-          isFirst = false
-          return { done: out.length === 0, value: out }
-        }
+      await waitForHistory(tokenId)
+      return streamTxsFromDatabase(input, walletDatabase(), {
+        ...opts,
+        currencyCode
       })
     },
 
@@ -644,6 +565,7 @@ export function makeCurrencyWalletApi(
       const stream = await out.$internalStreamTransactions({
         ...upgradedCurrency,
         afterDate,
+        batchSize: MAX_LIMIT,
         beforeDate,
         searchString,
         spamThreshold
@@ -946,9 +868,17 @@ export function makeCurrencyWalletApi(
             ? { isNew: true, transaction }
             : {
                 isNew: false,
-                transaction: combineTxWithFile(input, reduxTx, txFile, tokenId)
+                transaction: withSavedFile(
+                  input,
+                  reduxTx,
+                  txFile,
+                  tokenId,
+                  transaction.currencyCode
+                )
               }
         ])
+        // The caller may read the history back as soon as this returns:
+        await queue.settled()
       }
       await engine.saveTx(transaction)
     },
@@ -1049,15 +979,47 @@ export function makeCurrencyWalletApi(
       return await engine.dumpData()
     },
     async resyncBlockchain(): Promise<void> {
-      const engine = await getEngine()
-      const shortId = input.props.walletId.slice(0, 2)
-      input.props.log.warn(`enabledTokenIds: ${shortId} resyncBlockchain`)
-      ai.props.dispatch({
-        type: 'CURRENCY_ENGINE_CLEARED',
-        payload: { walletId: input.props.walletId }
+      await serializeResync(async () => {
+        const engine = await getEngine()
+        const shortId = input.props.walletId.slice(0, 2)
+        input.props.log.warn(`enabledTokenIds: ${shortId} resyncBlockchain`)
+
+        // Before the engine starts over, so nothing it reports is deleted, and
+        // a wallet whose rows cannot be cleared is left as it was:
+        const { changed, driver } = getAccountDatabase(input, accountId)
+        let refs: EdgeTxRef[] = []
+        const reset = await queue.reset(async () => {
+          const rows = await driver.query<{ txid: string }>(
+            'SELECT txid FROM tx_chain WHERE wallet_id = ?',
+            [walletId]
+          )
+          refs = rows.map(row => ({ walletId, txid: row.txid }))
+          await driver.batch(moveTxsAside(walletId))
+          if (refs.length > 0) changed(refs)
+        })
+        ai.props.dispatch({
+          type: 'CURRENCY_ENGINE_CLEARED',
+          payload: { walletId: input.props.walletId }
+        })
+        try {
+          await engine.resyncBlockchain()
+        } catch (error: unknown) {
+          // An engine that will not start over has nothing to refill the wallet
+          // with, so put its rows back, and then the reports still waiting:
+          await reset
+            .undo(async landed => {
+              await driver.batch(putTxsBackUnder(walletId, landed))
+              if (refs.length > 0) changed(refs)
+            })
+            .catch((error: unknown) => input.props.onError(error))
+          throw error
+        }
+        reset.finish()
+        await driver
+          .batch(dropTxsAside(walletId))
+          .catch((error: unknown) => input.props.onError(error))
+        emit(out, 'transactionsRemoved', undefined)
       })
-      await engine.resyncBlockchain()
-      emit(out, 'transactionsRemoved', undefined)
     },
 
     async split(
@@ -1093,100 +1055,4 @@ export function makeCurrencyWalletApi(
   }
 
   return bridgifyObject(out)
-}
-
-export function combineTxWithFile(
-  input: CurrencyWalletInput,
-  tx: MergedTransaction,
-  file: TransactionFile | undefined,
-  tokenId: EdgeTokenId,
-  blockHeight?: number
-): EdgeTransaction {
-  const walletId = input.props.walletId
-  const { accountId, currencyInfo, pluginId } = input.props.walletState
-  const allTokens = input.props.state.accounts[accountId].allTokens[pluginId]
-
-  const { currencyCode } = tokenId == null ? currencyInfo : allTokens[tokenId]
-  const walletCurrency = currencyInfo.currencyCode
-
-  // Use provided blockHeight or fall back to state (for callers outside onBlockHeightChanged):
-  const height = blockHeight ?? input.props.walletState.height
-
-  // Calculate confirmations on-the-fly if engine didn't provide valid value:
-  const confirmations = shouldCoreDetermineConfirmations(tx.confirmations)
-    ? determineConfirmations(tx, height, currencyInfo.requiredConfirmations)
-    : tx.confirmations
-
-  // Copy the tx properties to the output:
-  const out: EdgeTransaction = {
-    chainAction: tx.chainAction,
-    chainAssetAction: tx.chainAssetAction.get(tokenId),
-    blockHeight: tx.blockHeight,
-    confirmations,
-    currencyCode,
-    feeRateUsed: tx.feeRateUsed,
-    date: tx.date,
-    isSend: tx.isSend,
-    memos: tx.memos,
-    metadata: {},
-    nativeAmount: tx.nativeAmount.get(tokenId) ?? '0',
-    networkFee: tx.networkFee.get(tokenId) ?? '0',
-    networkFees: [],
-    otherParams: { ...tx.otherParams },
-    ourReceiveAddresses: tx.ourReceiveAddresses,
-    parentNetworkFee:
-      walletCurrency === currencyCode
-        ? undefined
-        : tx.networkFee.get(null) ?? '0',
-    signedTx: tx.signedTx,
-    tokenId,
-    txid: tx.txid,
-    walletId
-  }
-
-  // If we have a file, use it to override the defaults:
-  if (file != null) {
-    if (file.creationDate < out.date) out.date = file.creationDate
-
-    out.metadata = mergeMetadata(
-      file.tokens.get(null)?.metadata ??
-        file.currencies.get(walletCurrency)?.metadata ??
-        {},
-      file.tokens.get(tokenId)?.metadata ??
-        file.currencies.get(currencyCode)?.metadata ??
-        {}
-    )
-
-    if (file.feeRateRequested != null) {
-      if (typeof file.feeRateRequested === 'string') {
-        out.networkFeeOption = file.feeRateRequested
-      } else {
-        out.networkFeeOption = 'custom'
-        out.requestedCustomFee = file.feeRateRequested
-      }
-    }
-    if (out.feeRateUsed == null) {
-      out.feeRateUsed = file.feeRateUsed
-    }
-
-    if (file.payees != null) {
-      out.spendTargets = file.payees.map(payee => ({
-        currencyCode: payee.currency,
-        memo: payee.tag,
-        nativeAmount: payee.amount,
-        publicAddress: payee.address,
-        uniqueIdentifier: payee.tag
-      }))
-    }
-
-    const assetAction = file.tokens.get(tokenId)?.assetAction
-    if (assetAction != null) out.assetAction = assetAction
-    if (file.savedAction != null) out.savedAction = file.savedAction
-    if (file.swap != null) out.swapData = file.swap
-    if (file.secret != null) out.txSecret = file.secret
-    if (file.deviceDescription != null)
-      out.deviceDescription = file.deviceDescription
-  }
-
-  return out
 }

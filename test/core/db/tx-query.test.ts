@@ -124,6 +124,99 @@ describe('account transaction query', function () {
     }
   })
 
+  it('keeps one txid in several wallets apart across pages', async function () {
+    const driver = await makeDb(
+      ['W1', 'W2', 'W3'].map(walletId => makeTx({ walletId, txid: 'shared' }))
+    )
+    try {
+      // Same date, same txid, same asset: only the wallet tells them apart.
+      const seen: string[] = []
+      let after: string | undefined
+      do {
+        const page = await queryTxPage(driver, { limit: 1, after })
+        seen.push(...page.transactions.map(tx => tx.walletId))
+        after = page.cursor
+      } while (after != null)
+      expect(seen).deep.equals(['W3', 'W2', 'W1'])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  for (const field of ['date', 'nativeAmount'] as const) {
+    for (const direction of ['asc', 'desc'] as const) {
+      it(`pages whole transactions by ${field} ${direction}`, async function () {
+        const driver = await makeDb(
+          makeSeries(5).map((tx, i) => ({
+            ...tx,
+            nativeAmounts: new Map([
+              [null, String(-100 * (i + 1))],
+              ['abc', String(1000 - i)]
+            ])
+          }))
+        )
+        try {
+          const seen: string[] = []
+          let after: string | undefined
+          do {
+            const page = await queryTxPage(driver, {
+              walletIds: ['W1'],
+              limit: 2,
+              after,
+              sort: { field, direction }
+            })
+            // The limit counts transactions, so only the end is short.
+            if (page.cursor != null) {
+              expect(page.transactions.length).equals(2)
+            }
+            for (const tx of page.transactions) {
+              expect(tx.nativeAmounts.size).equals(2)
+              seen.push(tx.txid)
+            }
+            after = page.cursor
+          } while (after != null)
+
+          expect(seen.length).equals(5)
+          expect(new Set(seen).size).equals(5)
+        } finally {
+          await driver.close()
+        }
+      })
+    }
+  }
+
+  it('walks an index instead of sorting for every date page', async function () {
+    const driver = await makeDb(makeSeries(3))
+    try {
+      const plans: string[] = []
+      const spy: EdgeSqlDriver = {
+        ...driver,
+        async query(sql: string, params?: any): Promise<any> {
+          const rows: any[] = await driver.query(sql, params)
+          if (sql.startsWith('EXPLAIN')) {
+            plans.push(rows.map(row => row.detail).join('\n'))
+          }
+          return rows
+        }
+      }
+      const { cursor } = await queryTxPage(spy, { limit: 1 })
+      await queryTxPage(spy, { limit: 1, after: cursor })
+      await queryTxPage(spy, { walletIds: ['W1'] })
+      await queryTxPage(spy, { tokenIds: [null] })
+      expect(plans.length).equals(4)
+      for (const plan of plans) {
+        expect(plan).matches(/tx_asset_(wallet_|token_)?date_idx/)
+        expect(plan).does.not.include('GROUP BY')
+      }
+
+      // The same query again is already known to be fine:
+      await queryTxPage(spy, { limit: 1, after: cursor })
+      expect(plans.length).equals(4)
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('does not skip a row when one arrives mid-scroll', async function () {
     const driver = await makeDb(makeSeries(6))
     try {
@@ -164,6 +257,21 @@ describe('account transaction query', function () {
           after: page.cursor,
           sort: { field: 'nativeAmount', direction: 'desc' }
         })
+      )
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('rejects a cursor of the wrong shape', async function () {
+    const driver = await makeDb(makeSeries(2))
+    try {
+      const after = Buffer.from(
+        JSON.stringify({ sort: 'date', direction: 'desc', key: [1, 'tx000'] })
+      ).toString('base64')
+      await expectRejection(
+        queryTxPage(driver, { after }),
+        'TypeError: Invalid transaction query cursor'
       )
     } finally {
       await driver.close()
@@ -257,6 +365,37 @@ describe('account transaction query', function () {
       expect(await txids(driver, { maxNativeAmount: '9' })).deep.equals([
         'small'
       ])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('compares amounts by size, whichever way they went', async function () {
+    const driver = await makeDb([
+      makeTx({ txid: 'sent', nativeAmounts: new Map([[null, '-200']]) }),
+      makeTx({ txid: 'got', nativeAmounts: new Map([[null, '200']]) }),
+      makeTx({ txid: 'small', nativeAmounts: new Map([[null, '-5']]) }),
+      makeTx({ txid: 'zero', nativeAmounts: new Map([[null, '0']]) })
+    ])
+    try {
+      expect(
+        new Set(await txids(driver, { minNativeAmount: '150' }))
+      ).deep.equals(new Set(['sent', 'got']))
+      expect(
+        new Set(await txids(driver, { maxNativeAmount: '5' }))
+      ).deep.equals(new Set(['small', 'zero']))
+      expect(
+        await txids(driver, { minNativeAmount: '1', maxNativeAmount: '150' })
+      ).deep.equals(['small'])
+      expect((await txids(driver, { minNativeAmount: '0' })).length).equals(4)
+
+      await driver.exec([
+        {
+          sql: `UPDATE tx_asset_idx SET fiat_amount = -30 WHERE txid = 'sent'`
+        }
+      ])
+      expect(await txids(driver, { minFiatAmount: 20 })).deep.equals(['sent'])
+      expect(await txids(driver, { maxFiatAmount: 20 })).deep.equals([])
     } finally {
       await driver.close()
     }
@@ -558,7 +697,7 @@ describe('query metadata', function () {
   it('returns what the user wrote, not only what the chain said', async function () {
     const driver = await makeDb([makeTx()])
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: file({
@@ -595,7 +734,7 @@ describe('query metadata', function () {
       })
     ])
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: file({ tokens: { '': { metadata: { name: 'What I typed' } } } })
@@ -615,7 +754,7 @@ describe('query metadata', function () {
       // The index takes the earlier of the two dates, and every sort and
       // date predicate runs against that -- so returning the chain's date
       // would order a list by one number and label it with another.
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         { txid: 'tx1', file: file({ creationDate: 1717000000 }) }
       ])
 
@@ -629,7 +768,7 @@ describe('query metadata', function () {
   it('keeps the chain date when the metadata is later', async function () {
     const driver = await makeDb([makeTx({ date: '2024-06-01T12:00:00.000Z' })])
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         { txid: 'tx1', file: file({ creationDate: 1799999999 }) }
       ])
 
@@ -643,7 +782,7 @@ describe('query metadata', function () {
   it('carries the swap record and what the sender asked for', async function () {
     const driver = await makeDb([makeTx()])
     try {
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'tx1',
           file: file({

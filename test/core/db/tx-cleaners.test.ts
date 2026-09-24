@@ -2,7 +2,7 @@ import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
 import { asEdgeTx, wasEdgeTx } from '../../../src/core/db/tx-cleaners'
-import { fromEdgeTx, toEdgeTx, txAssets } from '../../../src/types/tx-convert'
+import { fromEdgeTx, toEdgeTx } from '../../../src/types/tx-convert'
 import { EdgeTransaction, EdgeTx } from '../../../src/types/types'
 
 /**
@@ -218,11 +218,35 @@ describe('EdgeTx converters', function () {
     expect(tx.chainStatus).equals('failed')
     expect(fromEdgeTx(tx, null, 'ETH').confirmations).equals('failed')
 
-    // And a state that *is* derivable is not stored, so it cannot go stale:
-    expect(
-      toEdgeTx({ ...legacy, confirmations: 'confirmed' }, 'ethereum')
-        .chainStatus
-    ).equals(undefined)
+    // A state that moves with the heights is not stored, so it cannot go stale:
+    for (const confirmations of ['unconfirmed', 'syncing', 3] as const) {
+      expect(
+        toEdgeTx({ ...legacy, confirmations }, 'ethereum').chainStatus
+      ).equals(undefined)
+    }
+  })
+
+  it('keeps an engine verdict of confirmed before a block', function () {
+    // Dash InstantSend settles a transaction that has no height yet:
+    const tx = toEdgeTx(
+      { ...legacy, blockHeight: 0, confirmations: 'confirmed' },
+      'dash'
+    )
+    const stored = asEdgeTx(JSON.parse(JSON.stringify(wasEdgeTx(tx))))
+    expect(fromEdgeTx(stored, null, 'DASH').confirmations).equals('confirmed')
+  })
+
+  it('moves a date SQLite cannot read to one it can', function () {
+    const dates = [1e15, -1e15, NaN, Infinity, 1717243200].map(
+      date => toEdgeTx({ ...legacy, date }, 'bitcoin').date
+    )
+    expect(dates).deep.equals([
+      '9999-12-31T23:59:59.000Z',
+      '0000-01-01T00:00:00.000Z',
+      '1970-01-01T00:00:00.000Z',
+      '9999-12-31T23:59:59.000Z',
+      '2024-06-01T12:00:00.000Z'
+    ])
   })
 
   it('drops otherParams', function () {
@@ -232,16 +256,6 @@ describe('EdgeTx converters', function () {
       'bitcoin'
     )
     expect(JSON.stringify(tx)).does.not.include('L1aW')
-  })
-
-  it('names every asset a transaction touched', function () {
-    // A token transfer moves the token and pays its fee in the chain's own
-    // asset, so neither map alone names both.
-    const tx = makeTx({
-      nativeAmounts: new Map([['abc', '50']]),
-      networkFees: new Map([[null, '2100']])
-    })
-    expect(new Set(txAssets(tx))).deep.equals(new Set([null, 'abc']))
   })
 
   it('reads a fee-only asset as a zero amount', function () {

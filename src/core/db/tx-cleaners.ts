@@ -106,7 +106,7 @@ export const asEdgeTx = asObject<EdgeTx>({
   date: asIsoDate,
   blockHeight: asNumber,
   isSend: asBoolean,
-  chainStatus: asOptional(asValue('failed', 'dropped')),
+  chainStatus: asOptional(asValue('confirmed', 'failed', 'dropped')),
 
   nativeAmounts: asTokenIdMap(asNativeAmount),
   networkFees: asTokenIdMap(asNativeAmount),
@@ -122,12 +122,35 @@ export const asEdgeTx = asObject<EdgeTx>({
 
   feeRateUsed: asOptional(asJsonObject),
   deviceDescription: asOptional(asString),
+  explorerPath: asOptional(asString),
   makeTxParams: asOptional(asEdgeMakeTxParams),
   swapData: asOptional(asEdgeTxSwap)
 })
 
 /** The reverse: an `EdgeTx` back into the JSON the document holds. */
 export const wasEdgeTx = uncleaner(asEdgeTx)
+
+/**
+ * One field of a partial `EdgeTx`, as the JSON the document holds.
+ *
+ * Checked the way a whole transaction is, since a field of the wrong shape
+ * would make the stored transaction unreadable. Returns `undefined` for
+ * anything a document does not hold, such as `confirmations`. A `null` clears
+ * a field, so only an optional one may be `null`.
+ */
+export function wasEdgeTxField(field: string, value: unknown): unknown {
+  // An index type, since `field` comes from plugin data:
+  const shape: { [field: string]: Cleaner<unknown> } = asEdgeTx.shape as any
+  if (!Object.prototype.hasOwnProperty.call(shape, field)) return undefined
+  if (value === undefined) return undefined
+  try {
+    if (value !== null) return uncleaner(shape[field])(value)
+    shape[field](undefined)
+    return null
+  } catch (error: unknown) {
+    throw new TypeError(`Invalid transaction field ${field}: ${String(error)}`)
+  }
+}
 
 /**
  * `confirmations` and `fiatAmounts` are deliberately absent above.
@@ -137,6 +160,6 @@ export const wasEdgeTx = uncleaner(asEdgeTx)
  * every transaction in a wallet going stale when that moved. They are
  * attached on read instead.
  *
- * `chainStatus` is the part of `confirmations` that no height implies, which
+ * `chainStatus` is the part of `confirmations` no block arriving changes, which
  * is why it *is* stored.
  */

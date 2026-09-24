@@ -1,29 +1,34 @@
 import { EdgeFetchFunction } from '../../types/types'
 import { EdgeSqlDriver } from './db-driver'
 import {
+  EdgeTokenRow,
   materializeFiat,
+  MaterializeResult,
   readDefaultIsoFiat,
-  toleranceForAge,
+  saveTokens,
   toleranceSql
 } from './fiat-materialize'
-import { RATE_SCHEMA, saveRates } from './rate-cache'
-import { EdgeRateRequest, fetchRates } from './rate-client'
+import { RATE_SCHEMA, saveRates, toleranceForAge } from './rate-cache'
+import {
+  EdgeRateRequest,
+  fetchRates,
+  rateRequestDate,
+  rateRequestKey
+} from './rate-client'
 
 /**
  * Filling in fiat amounts.
  *
- * Rates are fetched **when a transaction arrives**, not when someone looks at
- * it, so by the time the user opens the list the amount is usually already
- * there. Reads are a pure fallback for whatever the write path missed: a query
- * returns `fiat_amount IS NULL` rows blank, and never blocks or fetches.
+ * A loop runs these passes for as long as an account is logged in, sooner
+ * after a transaction arrives, so by the time the user opens the list the
+ * amount is usually there. Reading never fills anything: a query returns a
+ * row with no amount as blank, and neither waits nor fetches.
  */
 
-export interface RateGap {
-  pluginId: string
-  tokenId: string | null
-  /** The transaction's own time, which the server buckets for us. */
-  date: number
-}
+/** How many asset-and-time pairs one pass asks the server about. */
+const GAP_LIMIT = 500
+
+const DAY = 24 * 60 * 60
 
 /**
  * The asset-and-time pairs that have no rate close enough.
@@ -34,35 +39,27 @@ export interface RateGap {
  * rate already held needs nothing at all. Five years of history is on the
  * order of a few thousand rates per asset however many transactions fall in
  * it, and the cost tracks the age of the wallet rather than its activity.
+ *
+ * Each date comes back rounded the way `rateRequestDate` rounds it, so the
+ * transaction's own time goes neither to the server nor into the cache.
  */
 export async function findRateGaps(
   driver: EdgeSqlDriver,
-  opts: { now?: number; limit?: number } = {}
-): Promise<RateGap[]> {
+  opts: {
+    now?: number
+    limit?: number
+    /** Requests the server has no rate for, by `missingKey`. */
+    missing?: Set<string>
+  } = {}
+): Promise<EdgeRateRequest[]> {
   const fiatCode = await readDefaultIsoFiat(driver)
   if (fiatCode == null) return []
 
-  const now = opts.now ?? Math.floor(Date.now() / 1000)
-  const limit = opts.limit ?? 500
-
-  /*
-   * Newest first, because that is what a user is looking at. The tolerance is
-   * applied in JavaScript rather than in SQL: it varies per row by age, and
-   * expressing that as a correlated range makes a statement nobody can read
-   * for a saving nobody measured.
-   */
-  const rows = await driver.query<{
-    plugin_id: string
-    token_id: string
-    effective_date: number
-  }>(
-    `SELECT DISTINCT plugin_id, token_id, effective_date
-       FROM tx_asset_idx
-      WHERE fiat_amount IS NULL AND fiat_is_user = 0 AND plugin_id IS NOT NULL
-      ORDER BY effective_date DESC
-      LIMIT ?`,
-    [limit]
-  )
+  const {
+    now = Math.floor(Date.now() / 1000),
+    limit = GAP_LIMIT,
+    missing = new Set<string>()
+  } = opts
 
   /*
    * Which asset-and-time pairs the cache already covers, in one query rather
@@ -74,11 +71,7 @@ export async function findRateGaps(
    * same nested CASE the materialization uses.
    */
   const tolerance = toleranceSql(String(now), 'i.effective_date')
-  const coveredRows = await driver.query<{
-    plugin_id: string
-    token_id: string
-    effective_date: number
-  }>(
+  const coveredRows = await driver.query<BlankRow>(
     `SELECT DISTINCT i.plugin_id, i.token_id, i.effective_date
        FROM tx_asset_idx i
        JOIN ${RATE_SCHEMA}.fiat_rate r
@@ -90,13 +83,9 @@ export async function findRateGaps(
       WHERE i.fiat_amount IS NULL AND i.fiat_is_user = 0`,
     [fiatCode]
   )
-  const covered = new Set(
-    coveredRows.map(
-      row => `${row.plugin_id}\u001f${row.token_id}\u001f${row.effective_date}`
-    )
-  )
+  const covered = new Set(coveredRows.map(blankRowKey))
 
-  const out: RateGap[] = []
+  const out: EdgeRateRequest[] = []
   /*
    * What has already been decided *this pass*, per asset.
    *
@@ -108,31 +97,118 @@ export async function findRateGaps(
    */
   const planned = new Map<string, number[]>()
 
+  /*
+   * Newest first, because that is what a user is looking at. Read a page at a
+   * time until there is enough to ask about, so rows nobody has a rate for
+   * cannot fill the only page and hide everything older than them.
+   *
+   * An asset with no `token` row is left out: without its multiplier a rate
+   * cannot be turned into an amount.
+   */
+  let last: BlankRow | undefined
+  while (true) {
+    const rows: BlankRow[] = await driver.query<BlankRow>(
+      `SELECT DISTINCT i.plugin_id, i.token_id, i.effective_date
+         FROM tx_asset_idx i
+         JOIN token t ON t.plugin_id = i.plugin_id AND t.token_id = i.token_id
+        WHERE i.fiat_amount IS NULL AND i.fiat_is_user = 0
+          ${
+            last == null
+              ? ''
+              : 'AND (-i.effective_date, i.plugin_id, i.token_id) > (?, ?, ?)'
+          }
+        ORDER BY i.effective_date DESC, i.plugin_id, i.token_id
+        LIMIT ?`,
+      last == null
+        ? [GAP_LIMIT]
+        : [-last.effective_date, last.plugin_id, last.token_id, GAP_LIMIT]
+    )
+    last = rows[rows.length - 1]
+
+    for (const row of rows) {
+      if (covered.has(blankRowKey(row))) continue
+
+      const request: EdgeRateRequest = {
+        pluginId: row.plugin_id,
+        tokenId: row.token_id === '' ? null : row.token_id,
+        date: rateRequestDate(row.effective_date, now)
+      }
+      if (missing.has(missingKey(fiatCode, request))) continue
+
+      const key = `${row.plugin_id}\u001f${row.token_id}`
+      const already = planned.get(key) ?? []
+      const window = toleranceForAge(now - row.effective_date)
+      if (already.some(date => Math.abs(date - row.effective_date) <= window)) {
+        continue
+      }
+
+      already.push(request.date)
+      planned.set(key, already)
+      out.push(request)
+      if (out.length >= limit) return out
+    }
+    if (rows.length < GAP_LIMIT) return out
+  }
+}
+
+interface BlankRow {
+  plugin_id: string
+  token_id: string
+  effective_date: number
+}
+
+function blankRowKey(row: BlankRow): string {
+  return `${row.plugin_id}\u001f${row.token_id}\u001f${row.effective_date}`
+}
+
+function missingKey(fiatCode: string, request: EdgeRateRequest): string {
+  return `${fiatCode}\u001f${rateRequestKey(request)}`
+}
+
+/** An asset's currency code and multiplier, from the plugin that knows it. */
+export type TokenLookup = (
+  pluginId: string,
+  tokenId: string | null
+) => Omit<EdgeTokenRow, 'pluginId' | 'tokenId'> | undefined
+
+/**
+ * Registers the assets that blank amounts are waiting on.
+ *
+ * Only those, because a plugin can list thousands of tokens and an account
+ * holds a handful. A row whose multiplier disagrees with the plugin's is
+ * corrected on the way.
+ */
+async function registerTokens(
+  driver: EdgeSqlDriver,
+  lookup: TokenLookup
+): Promise<void> {
+  const rows = await driver.query<{
+    plugin_id: string
+    token_id: string
+    currency_code: string | null
+    multiplier: string | null
+  }>(
+    `SELECT DISTINCT i.plugin_id, i.token_id, t.currency_code, t.multiplier
+       FROM tx_asset_idx i
+       LEFT JOIN token t
+         ON t.plugin_id = i.plugin_id AND t.token_id = i.token_id
+      WHERE i.fiat_amount IS NULL AND i.plugin_id IS NOT NULL`
+  )
+
+  const tokens: EdgeTokenRow[] = []
   for (const row of rows) {
+    const tokenId = row.token_id === '' ? null : row.token_id
+    const token = lookup(row.plugin_id, tokenId)
+    if (token == null) continue
     if (
-      covered.has(
-        `${row.plugin_id}\u001f${row.token_id}\u001f${row.effective_date}`
-      )
+      token.currencyCode === row.currency_code &&
+      token.multiplier === row.multiplier
     ) {
       continue
     }
-
-    const key = `${row.plugin_id}\u001f${row.token_id}`
-    const already = planned.get(key) ?? []
-    const window = toleranceForAge(now - row.effective_date)
-    if (already.some(date => Math.abs(date - row.effective_date) <= window)) {
-      continue
-    }
-
-    already.push(row.effective_date)
-    planned.set(key, already)
-    out.push({
-      pluginId: row.plugin_id,
-      tokenId: row.token_id === '' ? null : row.token_id,
-      date: row.effective_date
-    })
+    tokens.push({ pluginId: row.plugin_id, tokenId, ...token })
   }
-  return out
+  await saveTokens(driver, tokens)
 }
 
 export interface FillResult {
@@ -140,10 +216,20 @@ export interface FillResult {
   rates: number
   /** Transactions whose stored form changed as a result. */
   changed: Array<{ walletId: string; txid: string }>
+  /**
+   * False when a later pass may fill more: this one asked for as much as it
+   * is allowed to, the server refused part of it, or the user picked another
+   * currency while it ran.
+   */
+  complete: boolean
 }
 
 /**
- * One pass: find the gaps, fetch what fills them, and materialize.
+ * One pass: fill what the cache can answer, fetch what it cannot, and fill
+ * again.
+ *
+ * The cache comes first because it is shared. A second account on the device,
+ * or a transaction rebuilt since its rate was fetched, needs no fetch at all.
  *
  * The caller is handed the transactions that changed rather than being told
  * "something did", because only the core knows which rows a batch of rates
@@ -157,49 +243,98 @@ export async function fillFiatAmounts(opts: {
   now?: number
   limit?: number
   onError?: (error: unknown) => void
+  /** Told when a pass finds something to fetch, before it does. */
+  onFetch?: () => void
+  /** Resolves the assets that need registering. */
+  lookupToken?: TokenLookup
+  /**
+   * Requests the server has no rate for. Kept by the caller between passes,
+   * so the same question is not asked every time.
+   */
+  missing?: Set<string>
 }): Promise<FillResult> {
-  const { driver, rateDriver, fetch, server, now, limit } = opts
+  const { driver, rateDriver, fetch, server, lookupToken, missing } = opts
+  const { now = Math.floor(Date.now() / 1000), limit = GAP_LIMIT } = opts
 
   const fiatCode = await readDefaultIsoFiat(driver)
-  if (fiatCode == null) return { rates: 0, changed: [] }
+  if (fiatCode == null) return { rates: 0, changed: [], complete: true }
 
-  const gaps = await findRateGaps(driver, { now, limit })
-  if (gaps.length === 0) return { rates: 0, changed: [] }
+  // Which rows are blank, so the event carries only what changed.
+  const before = await readBlankAssets(driver)
+  if (before.length === 0) return { rates: 0, changed: [], complete: true }
 
-  const requests: EdgeRateRequest[] = gaps.map(gap => ({
-    pluginId: gap.pluginId,
-    tokenId: gap.tokenId,
-    date: gap.date
-  }))
+  if (lookupToken != null) await registerTokens(driver, lookupToken)
+  let filled = countFilled(await materializeFiat(driver, { now }))
 
-  const rates = await fetchRates(fetch, {
-    server,
-    targetFiat: fiatCode,
-    requests,
-    now,
-    onError: opts.onError
-  })
-  if (rates.length === 0) return { rates: 0, changed: [] }
+  let complete = true
+  let rateCount = 0
+  const requests = await findRateGaps(driver, { now, limit, missing })
+  if (requests.length > 0) {
+    opts.onFetch?.()
+    if (requests.length >= limit) complete = false
 
-  // The rate cache is a separate file on purpose, so this write and the
-  // materialization below are independently retryable rather than atomic.
-  await saveRates(rateDriver, rates)
+    const rates = await fetchRates(fetch, {
+      server,
+      targetFiat: fiatCode,
+      requests,
+      now,
+      onError(error) {
+        complete = false
+        opts.onError?.(error)
+      },
+      onMissing(request) {
+        // A recent rate may only be late, so that one is worth asking again:
+        if (now - request.date > DAY) {
+          missing?.add(missingKey(fiatCode, request))
+        }
+      }
+    })
+    rateCount = rates.length
 
-  // Which rows were blank before, so the event carries only what changed.
-  const before = await driver.query<{ wallet_id: string; txid: string }>(
-    `SELECT DISTINCT wallet_id, txid FROM tx_asset_idx
+    // The rate cache is a separate file on purpose, so this write and the
+    // materialization below are independently retryable rather than atomic.
+    if (rateCount > 0) {
+      await saveRates(rateDriver, rates)
+      filled += countFilled(await materializeFiat(driver, { now }))
+    }
+  }
+
+  // By asset, since a transaction can have another that stays blank:
+  const after = filled === 0 ? before : await readBlankAssets(driver)
+
+  // The last read of the pass, so a currency change at any point before it
+  // counts as unfinished:
+  if ((await readDefaultIsoFiat(driver)) !== fiatCode) complete = false
+  if (filled === 0) return { rates: rateCount, changed: [], complete }
+
+  const stillBlank = new Set(after.map(blankAssetKey))
+  const changed = new Map<string, FillResult['changed'][number]>()
+  for (const row of before) {
+    if (stillBlank.has(blankAssetKey(row))) continue
+    const { wallet_id: walletId, txid } = row
+    changed.set(`${walletId}\u001f${txid}`, { walletId, txid })
+  }
+
+  return { rates: rateCount, changed: [...changed.values()], complete }
+}
+
+function countFilled(result: MaterializeResult): number {
+  return result.fromUser + result.fromRates
+}
+
+interface BlankAsset {
+  wallet_id: string
+  txid: string
+  token_id: string
+}
+
+function blankAssetKey(row: BlankAsset): string {
+  return `${row.wallet_id}\u001f${row.txid}\u001f${row.token_id}`
+}
+
+async function readBlankAssets(driver: EdgeSqlDriver): Promise<BlankAsset[]> {
+  return await driver.query<BlankAsset>(
+    `SELECT wallet_id, txid, token_id FROM tx_asset_idx
       WHERE fiat_amount IS NULL AND fiat_is_user = 0`
   )
-  await materializeFiat(driver, { now })
-  const after = await driver.query<{ wallet_id: string; txid: string }>(
-    `SELECT DISTINCT wallet_id, txid FROM tx_asset_idx
-      WHERE fiat_amount IS NULL AND fiat_is_user = 0`
-  )
-
-  const stillBlank = new Set(after.map(row => `${row.wallet_id}${row.txid}`))
-  const changed = before
-    .filter(row => !stillBlank.has(`${row.wallet_id}${row.txid}`))
-    .map(row => ({ walletId: row.wallet_id, txid: row.txid }))
-
-  return { rates: rates.length, changed }
 }

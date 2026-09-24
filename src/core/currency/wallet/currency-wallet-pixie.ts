@@ -11,8 +11,10 @@ import { update } from 'yaob'
 
 import {
   EdgeCurrencyEngine,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyTools,
   EdgeCurrencyWallet,
+  EdgeTokenId,
   EdgeTokenMap,
   EdgeTxDatabase,
   EdgeWalletInfo,
@@ -22,9 +24,19 @@ import { makePeriodicTask, PeriodicTask } from '../../../util/periodic-task'
 import { snooze } from '../../../util/snooze'
 import { makeTokenInfo } from '../../account/custom-tokens'
 import { Dispatch } from '../../actions'
+import {
+  findAccountDatabase,
+  getAccountDatabase
+} from '../../db/account-database'
+import { fileLegacyAssets } from '../../db/meta-writer'
 import { ensureWalletPrefix } from '../../db/plugin-tables'
 import { makeScratchDatabase } from '../../db/scratch-database'
 import { makeTxDatabase } from '../../db/tx-database-api'
+import { mirrorAllTxMeta } from '../../db/tx-meta-mirror'
+import {
+  reviveWalletTxWriteQueue,
+  stopWalletTxWriteQueue
+} from '../../db/tx-write-queue'
 import { makeLog } from '../../log/log'
 import { ecxWalletTypes, resumeEcxProtection } from '../../login/ecx-protection'
 import { getCurrencyTools } from '../../plugins/plugins-selectors'
@@ -45,6 +57,7 @@ import {
 } from './currency-wallet-callbacks'
 import { asIntegerString } from './currency-wallet-cleaners'
 import {
+  legacyAssetKeys,
   loadAddressFiles,
   loadFiatFile,
   loadNameFile,
@@ -60,6 +73,11 @@ import {
   initialWalletSettings
 } from './currency-wallet-reducer'
 import { tokenIdsToCurrencyCodes, uniqueStrings } from './enabled-tokens'
+import {
+  engineHistoryConfig,
+  EngineHistoryStatus,
+  importEngineHistory
+} from './engine-history'
 import { getEngineScheduler } from './engine-scheduler'
 import {
   loadWalletCacheSeed,
@@ -72,6 +90,7 @@ export interface CurrencyWalletOutput {
   readonly walletApi: EdgeCurrencyWallet | undefined
   readonly engine: EdgeCurrencyEngine | undefined
   readonly engineStarted: boolean
+  readonly engineHistory: EngineHistoryStatus | undefined
 }
 
 export type CurrencyWalletProps = RootProps & {
@@ -116,6 +135,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
       const { accountId, pluginId, walletInfo } = walletState
       const plugin = state.plugins.currency[pluginId]
       const { currencyCode } = plugin.currencyInfo
+      reviveWalletTxWriteQueue(input.props.io, walletId)
 
       // On a warm account login, one bulk loader reads every wallet's
       // cache files and seeds them in a single dispatch. Hold our own
@@ -182,6 +202,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
 
         // Grab the freshly-synced repos:
         const { state } = input.props
+        const { lastHash } = state.storageWallets[walletId].status
         const walletLocalDisklet = getStorageWalletLocalDisklet(
           state,
           walletInfo.id
@@ -253,12 +274,16 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           if (accountState.loadFailure != null) throw accountState.loadFailure
         })
 
+        // The callbacks take the wallet's write queue, and after a teardown
+        // that could be the queue of the pixie that replaced this one:
+        if (destroyed) return
+        const callbacks = makeCurrencyWalletCallbacks(startupInput)
         const engine = await plugin.makeCurrencyEngine(publicWalletInfo, {
           // The engine keeps firing between `destroy` and the moment
           // `killEngine` finishes, and the next login already has a
           // wallet under this same id, so these dispatches go through
           // the guarded input as well:
-          callbacks: makeCurrencyWalletCallbacks(startupInput),
+          callbacks,
           txDatabase: await makeWalletDatabase(startupInput),
 
           // Engine state kept by the core:
@@ -325,6 +350,8 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           type: 'CURRENCY_ENGINE_CHANGED_HEIGHT',
           payload: { height, walletId }
         })
+        // Transactions read before the engine existed had no height to go by:
+        callbacks.onBlockHeightChanged(height)
         if (engine.getStakingStatus != null) {
           await engine.getStakingStatus().then(
             stakingStatus => {
@@ -347,6 +374,13 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         await loadFiatFile(startupInput)
         await loadNameFile(startupInput)
         await loadAddressFiles(startupInput)
+
+        // Copy the wallet's metadata files into the database, unless it has
+        // kept up with them. Not awaited, so the wallet's boot is not behind
+        // it:
+        mirrorAllTxMeta(startupInput, lastHash ?? '').catch(error => {
+          if (!destroyed) input.props.onError(error)
+        })
       } catch (error: unknown) {
         // A logout mid-startup makes the remaining awaits fail for a
         // wallet that no longer exists; that is teardown, not an error:
@@ -373,6 +407,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         // Idempotent, so the startup block's own release stays the
         // normal path and this only matters for a logout mid-startup:
         if (releaseSlot != null) releaseSlot()
+        stopWalletTxWriteQueue(input.props.io, input.props.walletId)
       }
     }
   },
@@ -404,6 +439,94 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
     }
 
     return await stopUpdates
+  },
+
+  // Copies in the history the engine already has. Some engines load it as
+  // they are created and others as they start, and an asset is only asked
+  // about once it is enabled, so each of those asks again. History reads wait
+  // for the first output. A failure reaches the assets it affects as an error,
+  // and is tried again, so none shows a partial history as a whole one:
+  engineHistory(input: CurrencyWalletInput) {
+    let destroyed = false
+    let cancelSleep: (() => void) | undefined
+    const guardedInput: CurrencyWalletInput = {
+      ...input,
+      get props() {
+        const dispatch: Dispatch = action =>
+          destroyed ? action : input.props.dispatch(action)
+        return { ...input.props, dispatch }
+      }
+    }
+    let callbacks: EdgeCurrencyEngineCallbacks | undefined
+    let lastTokenIds: string[] | undefined
+    let lastStarted: boolean | undefined
+    let retryMs = engineHistoryConfig.firstRetryMs
+
+    return {
+      async update() {
+        // eslint-disable-next-line no-unmodified-loop-condition -- `destroy` sets it
+        while (!destroyed) {
+          const { walletOutput, walletState } = input.props
+          const engine = walletOutput?.engine
+          if (engine == null) return
+          const { allEnabledTokenIds } = walletState
+          const { engineStarted } = walletOutput
+          if (
+            allEnabledTokenIds === lastTokenIds &&
+            engineStarted === lastStarted
+          ) {
+            return
+          }
+
+          // Once an asset has been compared, only the engine starting can
+          // give it more history to compare:
+          const comparedTokenIds =
+            engineStarted === lastStarted ? lastTokenIds : undefined
+          const tokenIds: EdgeTokenId[] =
+            comparedTokenIds == null
+              ? [null, ...allEnabledTokenIds]
+              : allEnabledTokenIds.filter(id => !comparedTokenIds.includes(id))
+
+          callbacks = callbacks ?? makeCurrencyWalletCallbacks(guardedInput)
+          const status = await importEngineHistory(
+            guardedInput,
+            engine,
+            callbacks,
+            tokenIds
+          ).catch(
+            (error: unknown): EngineHistoryStatus => ({
+              imported: false,
+              error
+            })
+          )
+          if (destroyed) return
+          if (status.imported) {
+            lastTokenIds = allEnabledTokenIds
+            lastStarted = engineStarted
+            retryMs = engineHistoryConfig.firstRetryMs
+            input.onOutput(status)
+          } else {
+            if (retryMs === engineHistoryConfig.firstRetryMs) {
+              input.props.onError(status.error)
+            }
+            input.onOutput(status)
+            await new Promise<void>(resolve => {
+              const timer = setTimeout(resolve, retryMs)
+              cancelSleep = () => {
+                clearTimeout(timer)
+                resolve()
+              }
+            })
+            retryMs = Math.min(retryMs * 2, engineHistoryConfig.maxRetryMs)
+          }
+        }
+      },
+
+      destroy() {
+        destroyed = true
+        if (cancelSleep != null) cancelSleep()
+      }
+    }
   },
 
   // Starts & stops the engine for this wallet:
@@ -666,7 +789,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
     let lastEnabledTokenIds: string[] = initialTokenIds
 
     return async () => {
-      const { state, walletState, walletOutput } = input.props
+      const { state, walletId, walletState, walletOutput } = input.props
       if (walletState == null || walletOutput == null) return
       const { engine, walletApi } = walletOutput
       const { accountId, pluginId } = walletState
@@ -708,6 +831,19 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
               .catch(error => input.props.onError(error))
           }
         } // else { no token support }
+
+        // Older metadata may be waiting for one of these tokens:
+        const database = findAccountDatabase(input, accountId)
+        if (database != null) {
+          await fileLegacyAssets(
+            database.driver,
+            walletId,
+            legacyAssetKeys(input)
+          ).then(
+            txids => database.changed(txids.map(txid => ({ walletId, txid }))),
+            (error: unknown) => input.props.onError(error)
+          )
+        }
       }
       lastTokens = customTokens
 
@@ -777,10 +913,9 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
  */
 async function makeWalletDatabase(
   input: CurrencyWalletInput
-): Promise<EdgeTxDatabase | undefined> {
+): Promise<EdgeTxDatabase> {
   const { accountId, pluginId } = input.props.walletState
-  const database = input.props.output.accounts[accountId]?.database
-  if (database == null) return undefined
+  const database = getAccountDatabase(input, accountId)
 
   const { io, walletId } = input.props
   const prefix = await ensureWalletPrefix(database.driver, walletId, pluginId)
@@ -789,6 +924,7 @@ async function makeWalletDatabase(
     walletId,
     pluginId,
     prefix,
+    changed: database.changed,
     makeScratch: async () => await makeScratchDatabase(io, pluginId)
   })
 }

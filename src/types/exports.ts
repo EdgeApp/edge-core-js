@@ -89,12 +89,14 @@ export interface EdgeContextProps extends CommonProps {
   changeServer?: string | string[]
   infoServer?: string | string[]
   loginServer?: string | string[] // Do not include `/api` in the path
+  ratesServer?: string
   syncServer?: string | string[]
   deviceDescription?: string
   hideKeys?: boolean
   logSettings?: Partial<EdgeLogSettings>
   plugins?: EdgeCorePluginsInit
   skipBlockHeight?: boolean
+  temporaryDatabase?: boolean
 
   /** @deprecated Use `loginServer` instead */
   authServer?: string

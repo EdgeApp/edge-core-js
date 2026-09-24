@@ -97,10 +97,24 @@ export function makeSerializer(): <T>(task: () => Promise<T>) => Promise<T> {
   }
 }
 
+/** Makes a serializer that keeps a separate queue for each driver. */
+export function makeDriverSerializer(): <T>(
+  driver: EdgeSqlDriver,
+  task: () => Promise<T>
+) => Promise<T> {
+  const queues = new WeakMap<EdgeSqlDriver, ReturnType<typeof makeSerializer>>()
+
+  return async function serialize(driver, task) {
+    const queue = queues.get(driver) ?? makeSerializer()
+    queues.set(driver, queue)
+    return await queue(task)
+  }
+}
+
 /**
- * `EdgeIo` widened with the SQL capability. Platforms that cannot open a
- * database leave these undefined, and the core keeps using its file-based
- * storage.
+ * `EdgeIo` widened with the SQL capability. A platform that cannot open a
+ * database leaves these undefined. Its accounts still log in, so the user can
+ * reach their keys, but nothing that needs a database works.
  */
 export interface EdgeInternalIo extends EdgeIo {
   /**
@@ -110,4 +124,27 @@ export interface EdgeInternalIo extends EdgeIo {
    */
   makeSqlDriver?: (name: string, key: Uint8Array) => Promise<EdgeSqlDriver>
   deleteSqlDatabase?: (name: string) => Promise<void>
+}
+
+/**
+ * The two SQL members of an io, as a platform supplies them. Empty on a
+ * platform with no binding, which is how the capability reads as absent.
+ */
+export type SqlDriverFactory = Pick<
+  EdgeInternalIo,
+  'makeSqlDriver' | 'deleteSqlDatabase'
+>
+
+/**
+ * True when SQLite says the bytes on disk are not a database this key opens.
+ *
+ * These are the messages for `SQLITE_NOTADB` and `SQLITE_CORRUPT`, which is
+ * all that crosses the native bridge. Anything else, such as a full disk, a
+ * locked file or a missing library, says nothing about the file. Neither does
+ * "malformed JSON", which is about one value a statement read.
+ */
+export function isDamagedDatabaseError(error: unknown): boolean {
+  return /file is not a database|database disk image is malformed|malformed database schema/i.test(
+    String(error)
+  )
 }

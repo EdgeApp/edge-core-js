@@ -1,5 +1,6 @@
-import { Bridgeable, emit, update } from 'yaob'
+import { Bridgeable, bridgifyObject, emit, update } from 'yaob'
 
+import { InternalStream, streamTxs } from '../../client-side'
 import {
   EdgeAccountTxPage,
   EdgeAccountTxQuery,
@@ -8,9 +9,14 @@ import {
   EdgeTransactionStoreEvents,
   EdgeTx
 } from '../../types/types'
+import { determineConfirmations } from '../currency/wallet/currency-wallet-callbacks'
 import { ApiInput } from '../root-pixie'
-import { EdgeAccountDatabase } from './account-database'
-import { readDefaultIsoFiat, writeDefaultIsoFiat } from './fiat-materialize'
+import {
+  EdgeAccountDatabase,
+  findAccountDatabase,
+  getAccountDatabase
+} from './account-database'
+import { writeDefaultIsoFiat } from './fiat-materialize'
 import { queryTxPage, readTx, streamTxPages } from './tx-query'
 
 /**
@@ -47,34 +53,27 @@ export class EdgeTransactionStoreApi
     this._unsubscribe = database.onChanged(refs => {
       emit(this, 'transactionsChanged', refs)
     })
-    readDefaultIsoFiat(database.driver).then(
-      fiatCode => {
-        this._defaultIsoFiat = fiatCode
-        update(this)
-      },
-      () => undefined
-    )
+    database.fiatBackfill.onChange(backfilling => {
+      update(this)
+      emit(this, 'fiatBackfilling', backfilling)
+    })
   }
 
   get _database(): EdgeAccountDatabase {
-    const database = this._ai.props.output.accounts[this._accountId]?.database
-    // The API is only exposed once the database is open, so this is a
-    // logout racing a query rather than a missing capability:
-    if (database == null) throw new Error('This account is logged out')
-    return database
+    // The API is only exposed once the database is open, so a throw here is
+    // a logout racing a query rather than a missing capability:
+    return getAccountDatabase(this._ai, this._accountId)
   }
 
   get localSettings(): EdgeLocalSettings {
-    return { defaultIsoFiat: this._defaultIsoFiat }
+    const database = findAccountDatabase(this._ai, this._accountId)
+    return { defaultIsoFiat: database?.defaultIsoFiat }
   }
 
-  /**
-   * Cached because the getter is synchronous across the bridge.
-   *
-   * Read once when the database opens and updated by the setter, which is the
-   * only thing that can change it.
-   */
-  _defaultIsoFiat: string | undefined
+  get fiatBackfilling(): boolean {
+    const database = findAccountDatabase(this._ai, this._accountId)
+    return database?.fiatBackfill.get() ?? false
+  }
 
   async changeLocalSettings(
     settings: Partial<EdgeLocalSettings>
@@ -88,8 +87,13 @@ export class EdgeTransactionStoreApi
     )
     if (!changed) return
 
-    this._defaultIsoFiat = defaultIsoFiat
+    this._database.defaultIsoFiat = defaultIsoFiat
     update(this)
+
+    // Without a rate cache there is no fill to wait for:
+    if (this._database.rateDriver != null) {
+      this._database.fiatBackfill.set(true)
+    }
 
     // Everything is blank now, so say so: a reader showing amounts needs to
     // stop showing the old currency's.
@@ -103,16 +107,47 @@ export class EdgeTransactionStoreApi
   }
 
   async queryTxs(query: EdgeAccountTxQuery): Promise<EdgeAccountTxPage> {
-    return await queryTxPage(this._database.driver, query)
+    const page = await queryTxPage(this._database.driver, query)
+    this._addConfirmations(page.transactions)
+    return page
   }
 
-  async streamTxs(
+  /** Works out how confirmed each transaction is, from its wallet's height. */
+  _addConfirmations(txs: EdgeTx[]): void {
+    for (const tx of txs) {
+      const wallet = this._ai.props.state.currency.wallets[tx.walletId]
+      if (tx.chainStatus != null) {
+        tx.confirmations = tx.chainStatus
+      } else if (wallet != null) {
+        tx.confirmations = determineConfirmations(
+          tx,
+          wallet.height,
+          wallet.currencyInfo.requiredConfirmations
+        )
+      }
+    }
+  }
+
+  readonly streamTxs = streamTxs
+
+  async $internalStreamTxs(
     query: EdgeAccountTxQuery
-  ): Promise<AsyncIterableIterator<EdgeTx[]>> {
-    return streamTxPages(this._database.driver, query)
+  ): Promise<InternalStream<EdgeTx[]>> {
+    const addConfirmations = (txs: EdgeTx[]): void =>
+      this._addConfirmations(txs)
+    const pages = streamTxPages(this._database.driver, query)
+    return bridgifyObject({
+      async next() {
+        const { done = false, value = [] } = await pages.next()
+        addConfirmations(value)
+        return { done, value }
+      }
+    })
   }
 
   async getTx(walletId: string, txid: string): Promise<EdgeTx | undefined> {
-    return await readTx(this._database.driver, walletId, txid)
+    const tx = await readTx(this._database.driver, walletId, txid)
+    if (tx != null) this._addConfirmations([tx])
+    return tx
   }
 }

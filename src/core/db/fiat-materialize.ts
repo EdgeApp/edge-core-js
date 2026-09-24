@@ -1,5 +1,6 @@
-import { EdgeSqlDriver } from './db-driver'
-import { RATE_SCHEMA, RATE_WINDOW_SECONDS } from './rate-cache'
+import { EdgeSqlDriver, makeDriverSerializer } from './db-driver'
+import { DEFAULT_FIAT_SQL, userFiatAmount } from './db-schema'
+import { RATE_SCHEMA, RATE_TOLERANCE } from './rate-cache'
 
 /**
  * Filling `tx_asset_idx.fiat_amount`.
@@ -14,35 +15,7 @@ import { RATE_SCHEMA, RATE_WINDOW_SECONDS } from './rate-cache'
  */
 
 /**
- * How close a rate has to be, by how old the transaction is.
- *
- * A fixed twelve hours is too loose for a transaction from this morning and no
- * looser than necessary for one from 2019, so the tolerance narrows with
- * recency. It is deliberately coarser than the rate server, which buckets
- * everything to five minutes forever: matching that exactly would mean close
- * to one fetch per transaction, for a display figure.
- */
-const MINUTE = 60
-const HOUR = 60 * MINUTE
-const DAY = 24 * HOUR
-
-export const RATE_TOLERANCE = [
-  { olderThan: 0, tolerance: 5 * MINUTE },
-  { olderThan: DAY, tolerance: HOUR },
-  { olderThan: 30 * DAY, tolerance: 12 * HOUR }
-]
-
-/** The window to search for a transaction of a given age, in seconds. */
-export function toleranceForAge(ageSeconds: number): number {
-  let out = RATE_TOLERANCE[0].tolerance
-  for (const tier of RATE_TOLERANCE) {
-    if (ageSeconds >= tier.olderThan) out = tier.tolerance
-  }
-  return Math.min(out, RATE_WINDOW_SECONDS)
-}
-
-/**
- * A SQL expression for the same thing, so one statement can fill every row.
+ * `toleranceForAge` as a SQL expression, so one statement can fill every row.
  *
  * Written as nested `CASE`s rather than a helper function, because a
  * user-defined function in an UPDATE would make this statement unreadable by
@@ -90,7 +63,21 @@ export async function readDefaultIsoFiat(
   return rows[0]?.value ?? undefined
 }
 
+// One change at a time, or a second one started during the first would compare
+// itself with the currency the first is replacing:
+const serializeFiatChange = makeDriverSerializer()
+
 export async function writeDefaultIsoFiat(
+  driver: EdgeSqlDriver,
+  fiatCode: string
+): Promise<boolean> {
+  return await serializeFiatChange(
+    driver,
+    async () => await replaceDefaultIsoFiat(driver, fiatCode)
+  )
+}
+
+async function replaceDefaultIsoFiat(
   driver: EdgeSqlDriver,
   fiatCode: string
 ): Promise<boolean> {
@@ -124,6 +111,10 @@ export async function writeDefaultIsoFiat(
  * records -- without it a backfill could not tell a stale lookup from a
  * deliberate annotation, and would eventually clobber the user's own number.
  *
+ * Both statements read the account's currency themselves. A currency change
+ * can land between any two statements, and an amount worked out in the old
+ * currency would otherwise be stored after the change blanked everything.
+ *
  * A row with no rate inside its window stays NULL. That reads as "not yet
  * known", never as zero.
  */
@@ -131,45 +122,34 @@ export async function materializeFiat(
   driver: EdgeSqlDriver,
   opts: MaterializeOptions = {}
 ): Promise<MaterializeResult> {
-  const fiatCode = await readDefaultIsoFiat(driver)
-  if (fiatCode == null) return { fromUser: 0, fromRates: 0 }
-
   const now = opts.now ?? Math.floor(Date.now() / 1000)
-  const scope = opts.walletId == null ? '' : 'AND i.wallet_id = ?2'
-  const params = opts.walletId == null ? [fiatCode] : [fiatCode, opts.walletId]
+  const scope = opts.walletId == null ? '' : 'AND i.wallet_id = ?1'
+  const params = opts.walletId == null ? [] : [opts.walletId]
 
   /*
    * Pass one: what the user typed.
    *
-   * `EdgeMetadata.exchangeAmount` is keyed by fiat code, so a user who
-   * switched currencies keeps nothing unless they had also recorded a figure
-   * in the new one.
-   *
-   * The key is quoted inside the JSON path. Unquoted, SQLite reads a dot in
-   * the code as another level of nesting and returns NULL -- silently, which
-   * is how a currency would lose every figure the user had typed for it.
+   * Writing metadata indexes its figure straight away, so what is left for
+   * this pass is a change of currency: a user who switched has a figure only
+   * where they had also recorded one in the new currency.
    */
   const [fromUser] = await driver.exec([
     {
       sql: `
         UPDATE tx_asset_idx AS i
            SET fiat_amount = (
-                 SELECT json_extract(
-                          j.value,
-                          '$.metadata.exchangeAmount."' || ?1 || '"'
-                        )
+                 SELECT ${userFiatAmount('j.value')}
                    FROM tx_meta m, json_each(m.doc, '$.tokens') j
                   WHERE m.wallet_id = i.wallet_id AND m.txid = i.txid
                     AND j.key = i.token_id
                ),
                fiat_is_user = 1
-         WHERE EXISTS (
+         WHERE i.fiat_is_user = 0
+           AND EXISTS (
                  SELECT 1 FROM tx_meta m, json_each(m.doc, '$.tokens') j
                   WHERE m.wallet_id = i.wallet_id AND m.txid = i.txid
                     AND j.key = i.token_id
-                    AND json_extract(
-                          j.value, '$.metadata.exchangeAmount."' || ?1 || '"'
-                        ) IS NOT NULL
+                    AND ${userFiatAmount('j.value')} IS NOT NULL
                )
                ${scope}`,
       params
@@ -199,7 +179,7 @@ export async function materializeFiat(
                    JOIN ${RATE_SCHEMA}.fiat_rate r
                      ON r.plugin_id = i.plugin_id
                     AND r.token_id = i.token_id
-                    AND r.fiat_code = ?1
+                    AND r.fiat_code = ${DEFAULT_FIAT_SQL}
                     AND r.bucket BETWEEN i.effective_date - (${tolerance})
                                      AND i.effective_date + (${tolerance})
                   WHERE c.wallet_id = i.wallet_id AND c.txid = i.txid
@@ -208,6 +188,8 @@ export async function materializeFiat(
                   LIMIT 1
                )
          WHERE i.fiat_is_user = 0 AND i.fiat_amount IS NULL
+           -- An asset that only paid a fee has no amount to price:
+           AND i.native_amount_key IS NOT NULL
            /*
             * Only rows that will actually get a value. Without this the
             * UPDATE writes NULL over NULL and counts it as work, so the
@@ -219,7 +201,7 @@ export async function materializeFiat(
                    JOIN ${RATE_SCHEMA}.fiat_rate r
                      ON r.plugin_id = i.plugin_id
                     AND r.token_id = i.token_id
-                    AND r.fiat_code = ?1
+                    AND r.fiat_code = ${DEFAULT_FIAT_SQL}
                     AND r.bucket BETWEEN i.effective_date - (${tolerance})
                                      AND i.effective_date + (${tolerance})
                   WHERE t.plugin_id = i.plugin_id AND t.token_id = i.token_id

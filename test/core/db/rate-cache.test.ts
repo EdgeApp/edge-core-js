@@ -1,19 +1,26 @@
 import { expect } from 'chai'
-import { existsSync, readFileSync, rmSync } from 'fs'
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'fs'
 import { describe, it } from 'mocha'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
 import { prepareDatabase } from '../../../src/core/db/db-open'
 import {
-  nearestRate,
   openRateCache,
   RATE_DATABASE_NAME,
   RATE_SCHEMA,
   saveRates
 } from '../../../src/core/db/rate-cache'
 import { makeNodeIo } from '../../../src/index'
+import { makeMemorySqlDriver } from '../../../src/io/node/node-sql-driver'
 import { expectRejection } from '../../expect-rejection'
+import { nearestRate } from './db-fixtures'
 
 /**
  * The device-wide rate cache.
@@ -353,5 +360,123 @@ describe('rate cache', function () {
     } finally {
       rmSync(path, { force: true, recursive: true })
     }
+  })
+
+  it('forgets exact times as they age', async function () {
+    const path = makeTempPath()
+    try {
+      const io = makeNodeIo(path)
+      const now = Math.floor(Date.now() / 1000)
+      const halfDay = 12 * HOUR
+      const recent = now - (now % 300) - 300
+      const hour = now - (now % HOUR) - 48 * HOUR
+      const old = now - (now % halfDay) - 100 * halfDay
+      const row = (bucket: number): Parameters<typeof saveRates>[1][0] => ({
+        pluginId: 'bitcoin',
+        tokenId: null,
+        fiatCode: 'iso:USD',
+        bucket,
+        rate: 68000
+      })
+
+      const cache = await openRateCache(io)
+      if (cache == null) throw new Error('No rate cache')
+      await saveRates(cache.driver, [
+        row(recent),
+        row(hour),
+        row(hour + 300),
+        row(old),
+        row(old + HOUR)
+      ])
+      await cache.close()
+
+      const again = await openRateCache(io)
+      if (again == null) throw new Error('No rate cache')
+      expect(
+        await again.driver.query('SELECT bucket FROM fiat_rate ORDER BY bucket')
+      ).deep.equals([{ bucket: old }, { bucket: hour }, { bucket: recent }])
+      expect(await again.driver.query('PRAGMA secure_delete')).deep.equals([
+        { secure_delete: 1 }
+      ])
+      await again.close()
+    } finally {
+      rmSync(path, { force: true, recursive: true })
+    }
+  })
+
+  it('recreates a damaged file and says so', async function () {
+    const path = makeTempPath()
+    try {
+      const io = makeNodeIo(path)
+      const first = await openRateCache(io)
+      if (first == null) throw new Error('No rate cache')
+      await first.close()
+      const [file] = readdirSync(path, { recursive: true })
+        .map(String)
+        .filter(name => name.endsWith('.db'))
+      writeFileSync(join(path, file), 'not a database'.repeat(500))
+
+      const warnings: string[] = []
+      const cache = await openRateCache(io, warning => warnings.push(warning))
+      if (cache == null) throw new Error('No rate cache')
+      expect(warnings.length).equals(1)
+      expect(
+        await cache.driver.query('SELECT count(*) AS n FROM fiat_rate')
+      ).deep.equals([{ n: 0 }])
+      await cache.close()
+    } finally {
+      rmSync(path, { force: true, recursive: true })
+    }
+  })
+
+  it('opens even when it cannot remove old rates', async function () {
+    const io: any = {
+      async makeSqlDriver() {
+        const driver = makeMemorySqlDriver()
+        return {
+          ...driver,
+          async batch(statements: Array<{ sql: string }>) {
+            if (statements.some(({ sql }) => sql.startsWith('DELETE'))) {
+              throw new Error('database or disk is full')
+            }
+            return await driver.batch(statements)
+          }
+        }
+      }
+    }
+    const warnings: string[] = []
+    const cache = await openRateCache(io, warning => warnings.push(warning))
+    if (cache == null) throw new Error('No rate cache')
+    expect(
+      await cache.driver.query('SELECT count(*) AS n FROM fiat_rate')
+    ).deep.equals([{ n: 0 }])
+    expect(warnings.length).equals(1)
+    expect(warnings[0]).includes('disk is full')
+    await cache.close()
+  })
+
+  it('closes what it opened when setting it up fails', async function () {
+    let closed = 0
+    let deleted = 0
+    const io: any = {
+      async makeSqlDriver() {
+        const driver = makeMemorySqlDriver()
+        return {
+          ...driver,
+          async exec() {
+            throw new Error('database or disk is full')
+          },
+          async close() {
+            ++closed
+            await driver.close()
+          }
+        }
+      },
+      async deleteSqlDatabase() {
+        ++deleted
+      }
+    }
+    await expectRejection(openRateCache(io), 'Error: database or disk is full')
+    expect({ closed, deleted }).deep.equals({ closed: 1, deleted: 0 })
   })
 })

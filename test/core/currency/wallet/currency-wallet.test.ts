@@ -4,6 +4,7 @@ import { expect } from 'chai'
 import { justFiles } from 'disklet'
 import { describe, it } from 'mocha'
 
+import { makeThrottledTxCallback } from '../../../../src/core/currency/wallet/currency-wallet-callbacks'
 import {
   EdgeAccount,
   EdgeAssetAction,
@@ -221,11 +222,65 @@ describe('currency wallets', function () {
     await config.changeUserSettings({ txs: { d: { nativeAmount: '200' } } })
     await log.waitFor(1).assert('new d')
 
-    // Changes should be batched due to throttling:
+    // A burst arrives in as few events as its timing allows, with each
+    // transaction in one of them:
+    const burst: string[] = []
+    wallet.on('newTransactions', txs => burst.push(...txs.map(tx => tx.txid)))
     await config.changeUserSettings({ txs: { e: { nativeAmount: '200' } } })
     await config.changeUserSettings({ txs: { f: { nativeAmount: '200' } } })
     await config.changeUserSettings({ txs: { g: { nativeAmount: '200' } } })
-    await log.waitFor(1).assert('new e f g')
+    for (let i = 0; i < 300 && burst.length < 3; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(burst).deep.equals(['e', 'f', 'g'])
+  })
+
+  it('batches the changes made while an event is held back', async function () {
+    this.timeout(15000)
+    await makeFakeCurrencyWallet() // Lowers the rate limit for tests
+    const batches: string[][] = []
+    const send = makeThrottledTxCallback(
+      { props: { log() {}, walletId: 'wallet' } },
+      txs => batches.push(txs.map(tx => tx.txid))
+    )
+    const makeTx = (txid: string): EdgeTransaction =>
+      ({ txid }) as unknown as EdgeTransaction
+
+    send([makeTx('d')])
+    expect(batches).deep.equals([['d']])
+    send([makeTx('e')])
+    send([makeTx('f')])
+    send([makeTx('g')])
+    expect(batches).deep.equals([['d']])
+    for (let i = 0; i < 300 && batches.length < 2; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(batches).deep.equals([['d'], ['e', 'f', 'g']])
+  })
+
+  it('leaves out only the transaction an engine got wrong', async function () {
+    const { context, config, wallet } = await makeFakeCurrencyWallet()
+    const errors: string[] = []
+    context.on('error', error => errors.push(String(error)))
+    await config.changeUserSettings({
+      txs: {
+        a: { nativeAmount: '1' },
+        bad: { nativeAmount: 5, otherParams: { note: 'plugin note' } },
+        c: { nativeAmount: '3' }
+      }
+    })
+    let txids: string[] = []
+    for (let i = 0; i < 300 && txids.length < 2; ++i) {
+      const txs = await wallet.getTransactions({ tokenId: null })
+      txids = txs.map(tx => tx.txid).sort((a, b) => a.localeCompare(b))
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(txids).deep.equals(['a', 'c'])
+
+    // Named by its txid, and not quoted:
+    expect([...new Set(errors)]).deep.equals([
+      'Error: Plugin fakecoin sent bogus tx bad'
+    ])
   })
 
   it('handles token balances', async function () {
@@ -852,6 +907,7 @@ describe('currency wallets', function () {
       payoutAddress: '0xpayoutaddress',
       payoutWalletId: '0xwalletid',
       refundAddress: undefined,
+      privacy: undefined,
       orderId: 'myorderid',
       orderUri: 'https://myplugin.com',
       canBePartial: false,

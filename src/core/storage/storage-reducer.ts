@@ -19,6 +19,8 @@ export interface StorageWalletStatus {
 }
 
 export interface StorageWalletState {
+  /** How many syncs have brought changes. */
+  changeCount: number
   lastChanges: string[]
   localDisklet: Disklet
   paths: StorageWalletPaths
@@ -33,6 +35,13 @@ export interface StorageWalletsState {
  * Individual repo reducer.
  */
 const storageWalletReducer = combineReducers<StorageWalletState, RootAction>({
+  changeCount(state = 0, action): number {
+    return action.type === 'STORAGE_WALLET_SYNCED' &&
+      action.payload.changes.length > 0
+      ? state + 1
+      : state
+  },
+
   lastChanges(state = [], action): string[] {
     if (action.type === 'STORAGE_WALLET_SYNCED') {
       const { changes } = action.payload

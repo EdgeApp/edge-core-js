@@ -3,13 +3,13 @@ import { describe, it } from 'mocha'
 
 import { asTransactionFile } from '../../../src/core/currency/wallet/currency-wallet-cleaners'
 import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
-import { reindexTable } from '../../../src/core/db/db-index'
 import { prepareDatabase } from '../../../src/core/db/db-open'
 import { saveTxMetas } from '../../../src/core/db/meta-writer'
 import { queryTxPage } from '../../../src/core/db/tx-query'
 import { saveTxs } from '../../../src/core/db/tx-writer'
 import { makeMemorySqlDriver } from '../../../src/io/node/node-sql-driver'
 import { EdgeTx } from '../../../src/types/types'
+import { reindexTable } from './db-fixtures'
 
 /**
  * Searching the user's own words.
@@ -53,7 +53,7 @@ async function makeDb(annotations: {
   await saveTxMetas(
     driver,
     'W1',
-    'BTC',
+    { BTC: '' },
     txids.map(txid => ({
       txid,
       file: asTransactionFile({
@@ -185,7 +185,7 @@ describe('transaction search', function () {
     try {
       expect(await search(driver, 'Landlord')).deep.equals(['a'])
 
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'a',
           file: asTransactionFile({
@@ -212,7 +212,7 @@ describe('transaction search', function () {
     await prepareDatabase(driver)
     try {
       await saveTxs(driver, [makeTx('swap')])
-      await saveTxMetas(driver, 'W1', 'BTC', [
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
         {
           txid: 'swap',
           file: asTransactionFile({
@@ -240,9 +240,172 @@ describe('transaction search', function () {
     }
   })
 
-  it('stores nothing for a transaction with no words', async function () {
+  it('matches wildcard characters literally in a short search', async function () {
+    const driver = await makeDb({
+      a: { name: '50% off' },
+      b: { name: 'a_b' },
+      c: { name: 'plain' }
+    })
+    try {
+      expect(await search(driver, '%')).deep.equals(['a'])
+      expect(await search(driver, '_')).deep.equals(['b'])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('combines a short search with other predicates', async function () {
+    const driver = await makeDb({ a: { name: 'Al' }, b: { name: 'Al' } })
+    try {
+      const page = await queryTxPage(driver, {
+        walletIds: ['W1'],
+        searchString: 'Al',
+        txids: ['b']
+      })
+      expect(page.transactions.map(tx => tx.txid)).deep.equals(['b'])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('finds what a user pastes', async function () {
+    const driver = makeMemorySqlDriver()
+    await prepareDatabase(driver)
+    try {
+      const swapInfo = {
+        pluginId: 'thorchain',
+        displayName: 'THORChain',
+        isDex: true,
+        supportEmail: 'help@thorswap.example'
+      }
+      await saveTxs(driver, [
+        {
+          ...makeTx('aabbccdd'),
+          ourReceiveAddresses: ['bc1qreceive'],
+          memos: [{ type: 'text', value: 'invoice-77' }],
+          makeTxParams: {
+            spendTargets: [
+              {
+                currencyCode: 'BTC',
+                nativeAmount: '1',
+                publicAddress: 'bc1qpayee',
+                memo: 'dest-tag',
+                uniqueIdentifier: undefined
+              }
+            ]
+          },
+          savedAction: {
+            actionType: 'swap',
+            swapInfo,
+            fromAsset: { pluginId: 'bitcoin', tokenId: null },
+            toAsset: { pluginId: 'ethereum', tokenId: null },
+            payoutAddress: '0xpayout',
+            payoutWalletId: 'W2'
+          }
+        },
+        makeTx('eeff')
+      ])
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
+        {
+          txid: 'eeff',
+          file: asTransactionFile({
+            txid: 'eeff',
+            internal: false,
+            creationDate: 1717200000,
+            currencies: {},
+            tokens: {},
+            payees: [
+              { address: 'bc1qfromfile', amount: '1', currency: 'BTC', tag: '' }
+            ],
+            swap: {
+              isEstimate: false,
+              plugin: { pluginId: 'changenow', displayName: 'ChangeNOW' },
+              payoutAddress: 'xmraddress',
+              payoutCurrencyCode: 'XMR',
+              payoutNativeAmount: '1',
+              payoutWalletId: 'W3'
+            }
+          })
+        }
+      ])
+
+      for (const text of [
+        'AABBCC',
+        'bc1qreceive',
+        'invoice-77',
+        'bc1qpayee',
+        'dest-tag',
+        'thorch',
+        'help@thorswap',
+        'ethereum',
+        '0xpayout'
+      ]) {
+        expect(await search(driver, text), text).deep.equals(['aabbccdd'])
+      }
+      for (const text of ['bc1qfromfile', 'ChangeNOW', 'xmraddress']) {
+        expect(await search(driver, text), text).deep.equals(['eeff'])
+      }
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('finds an amount however it was typed', async function () {
+    const driver = makeMemorySqlDriver()
+    await prepareDatabase(driver)
+    try {
+      await saveTxs(driver, [
+        { ...makeTx('a'), nativeAmounts: new Map([[null, '150000000']]) },
+        { ...makeTx('b'), nativeAmounts: new Map([[null, '-7200']]) },
+        {
+          ...makeTx('c'),
+          nativeAmounts: new Map([[null, '-9']]),
+          tokenData: new Map([
+            [null, { metadata: { exchangeAmount: { 'iso:USD': 1234.56 } } }]
+          ])
+        }
+      ])
+      expect(await search(driver, '1.5')).deep.equals(['a'])
+      expect(await search(driver, '1.500')).deep.equals(['a'])
+      expect(await search(driver, '0.0072')).deep.equals(['b'])
+      expect(await search(driver, '72')).deep.equals(['b'])
+      expect(await search(driver, '1,234.56')).deep.equals(['c'])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('leaves the index alone when no text changed', async function () {
+    const driver = await makeDb({ a: { name: 'Landlord' } })
+    try {
+      await driver.exec([
+        {
+          sql: `CREATE TEMP TABLE writes (n);
+                CREATE TEMP TRIGGER count_ins AFTER INSERT ON main.tx_search_idx
+                  BEGIN INSERT INTO writes VALUES (1); END;
+                CREATE TEMP TRIGGER count_upd AFTER UPDATE ON main.tx_search_idx
+                  BEGIN INSERT INTO writes VALUES (1); END;`
+        }
+      ])
+
+      // A confirmation moves the height and nothing a search can see.
+      await saveTxs(driver, [{ ...makeTx('a'), blockHeight: 800001 }])
+      expect(
+        await driver.query('SELECT count(*) AS n FROM writes')
+      ).deep.equals([{ n: 0 }])
+      expect(await search(driver, 'Landlord')).deep.equals(['a'])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('forgets a deleted transaction', async function () {
     const driver = await makeDb({ a: {} })
     try {
+      await driver.exec([
+        { sql: `DELETE FROM tx_meta` },
+        { sql: `DELETE FROM tx_chain` }
+      ])
       expect(
         await driver.query('SELECT count(*) AS n FROM tx_search_idx')
       ).deep.equals([{ n: 0 }])

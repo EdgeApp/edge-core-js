@@ -9,6 +9,7 @@ import {
   EdgeTx,
   EdgeTxDatabase
 } from '../../types/types'
+import { EdgeTxRef } from './account-database'
 import { batchWrite } from './batch-write'
 import { EdgeSqlDriver, EdgeSqlValue } from './db-driver'
 import { findRows, getRows, putRows, removeRows } from './plugin-rows'
@@ -56,10 +57,21 @@ export interface TxDatabaseOptions {
    * user's own history.
    */
   makeScratch?: () => Promise<EdgeScratchDatabase>
+  /**
+   * Told which transactions `saveTxs` and `batchWrite` stored, so the
+   * account's readers hear about them. Absent for a throwaway database, which
+   * has no readers.
+   */
+  changed?: (refs: EdgeTxRef[]) => void
 }
 
 export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
-  const { driver, walletId, pluginId, prefix } = opts
+  const { changed, driver, walletId, pluginId, prefix } = opts
+
+  function announce(txs: Array<{ txid: string }>): void {
+    if (changed == null || txs.length === 0) return
+    changed(txs.map(tx => ({ walletId, txid: tx.txid })))
+  }
 
   // The declaration is mutable because `defineTables` is a method on this
   // object: an engine gets its handle first and declares its tables second.
@@ -98,6 +110,7 @@ export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
         driver,
         txs.map(tx => ({ ...tx, walletId }))
       )
+      announce(txs)
     },
 
     async getRows(requests: EdgeTableKeys[]): Promise<EdgeTableRows[]> {
@@ -118,6 +131,7 @@ export function makeTxDatabase(opts: TxDatabaseOptions): EdgeTxDatabase {
 
     async batchWrite(ops: EdgeBatchWrite): Promise<void> {
       await batchWrite({ driver, walletId, prefix, spec }, ops)
+      announce([...(ops.saveTxs ?? []), ...(ops.patchTxs ?? [])])
     },
 
     async runSql<T>(

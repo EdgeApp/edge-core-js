@@ -2,9 +2,11 @@ import { asMaybe } from 'cleaners'
 import { number as currencyFromNumber } from 'currency-codes'
 import { Disklet, justFiles, navigateDisklet } from 'disklet'
 
+import { fromEdgeTx } from '../../../types/tx-convert'
 import {
   EdgeAssetAction,
   EdgeCurrencyEngineCallbacks,
+  EdgeMetadata,
   EdgeMetadataChange,
   EdgeSubscribedAddress,
   EdgeTokenId,
@@ -15,11 +17,22 @@ import {
 import { makeJsonFile } from '../../../util/file-helpers'
 import { fetchAppIdInfo } from '../../account/lobby-api'
 import {
-  clearTxMetaDirty,
+  EdgeAccountDatabase,
+  findAccountDatabase,
+  getAccountDatabase
+} from '../../db/account-database'
+import { EdgeSqlDriver, makeSerializer } from '../../db/db-driver'
+import {
+  LegacyAssetKeys,
   readDirtyTxMeta,
+  readTxMetaEdits,
+  saveSyncedTxMetas,
   saveTxMetas,
+  TxMetaEdits,
+  TxMetaExtras,
   TxMetaWrite
 } from '../../db/meta-writer'
+import { readTx } from '../../db/tx-query'
 import { toApiInput } from '../../root-pixie'
 import { RootState } from '../../root-reducer'
 import {
@@ -27,7 +40,6 @@ import {
   getStorageWalletLocalDisklet,
   hashStorageWalletFilename
 } from '../../storage/storage-selectors'
-import { combineTxWithFile } from './currency-wallet-api'
 import {
   asLegacyAddressFile,
   asLegacyMapFile,
@@ -44,9 +56,13 @@ import {
   TransactionFile
 } from './currency-wallet-cleaners'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
-import { TxFileNames } from './currency-wallet-reducer'
-import { currencyCodesToTokenIds } from './enabled-tokens'
-import { mergeMetadata } from './metadata'
+import { MergedTransaction, TxFileNames } from './currency-wallet-reducer'
+import { currencyCodesToTokenIds, uniqueStrings } from './enabled-tokens'
+import {
+  EXCHANGE_AMOUNT_FIELD,
+  listMetadataFields,
+  mergeMetadata
+} from './metadata'
 
 const CURRENCY_FILE = 'Currency.json'
 const LEGACY_MAP_FILE = 'fixedLegacyFileNames.json'
@@ -378,7 +394,7 @@ export async function loadTxFiles(
   input: CurrencyWalletInput,
   txIdHashes: string[]
 ): Promise<{ [txidHash: string]: TransactionFile }> {
-  const { dispatch, walletId } = input.props
+  const { walletId } = input.props
   const disklet = getStorageWalletDisklet(input.props.state, walletId)
   const walletCurrency = input.props.walletState.currencyInfo.currencyCode
   const fileNames = input.props.walletState.fileNames
@@ -404,39 +420,200 @@ export async function loadTxFiles(
     })
   )
 
-  dispatch({
-    type: 'CURRENCY_WALLET_FILES_LOADED',
-    payload: { files: out, walletId }
-  })
-  mirrorTxMeta(
-    input,
-    Object.keys(out).map(txidHash => ({
-      txid: out[txidHash].txid,
-      file: out[txidHash]
-    }))
-  )
   return out
 }
 
 /**
- * Copies metadata files into the database, without waiting.
+ * Why the disk would not read a transaction's metadata file, if it has one
+ * that failed.
  *
- * The sync repo stays authoritative, so a mirror that fails costs a query
- * some rows until the next load -- never a user's annotation. Blocking a file
- * read on a database write would trade that for nothing.
+ * `loadTxFiles` skips this file the same way it skips one with broken
+ * contents, but trying again later can only help with this one.
  */
-function mirrorTxMeta(input: CurrencyWalletInput, writes: TxMetaWrite[]): void {
-  if (writes.length === 0) return
-  const { accountId, currencyInfo } = input.props.walletState
-  const database = input.props.output.accounts[accountId]?.database
-  if (database == null) return
+export async function findTxFileError(
+  input: CurrencyWalletInput,
+  txidHash: string
+): Promise<string | undefined> {
+  const { walletId } = input.props
+  const disklet = getStorageWalletDisklet(input.props.state, walletId)
+  const fileName = input.props.walletState.fileNames[txidHash]?.fileName
+  if (fileName == null) return
+
+  for (const path of [`transaction/${fileName}`, `Transactions/${fileName}`]) {
+    try {
+      const listing = await disklet.list(path)
+      if (listing[path] !== 'file') continue
+      await disklet.getText(path)
+    } catch (error: unknown) {
+      return `${path}: ${String(error)}`
+    }
+  }
+}
+
+/** Says once per copy that some metadata files did not reach their rows. */
+export function logTxFileErrors(
+  input: CurrencyWalletInput,
+  fileErrors: string[]
+): void {
+  if (fileErrors.length === 0) return
+  const { log, walletId } = input.props
+  log.warn(
+    `${walletId}: ${fileErrors.length} metadata files would not read, starting with ${fileErrors[0]}`
+  )
+}
+
+/**
+ * One queue per wallet for changes to its metadata files, in each context.
+ *
+ * An edit reads a file, merges into it and writes it back, and the flush
+ * writes a file from a row. Two of those at once would each put back what the
+ * other had just replaced.
+ */
+const metadataQueues = new WeakMap<
+  object,
+  Map<string, ReturnType<typeof makeSerializer>>
+>()
+
+export async function queueMetadataChange<T>(
+  input: CurrencyWalletInput,
+  task: () => Promise<T>
+): Promise<T> {
+  const { io, walletId } = input.props
+  const queues =
+    metadataQueues.get(io) ??
+    new Map<string, ReturnType<typeof makeSerializer>>()
+  metadataQueues.set(io, queues)
+  const queue = queues.get(walletId) ?? makeSerializer()
+  queues.set(walletId, queue)
+  return await queue(task)
+}
+
+/**
+ * The asset behind each currency code this wallet's older files may use.
+ *
+ * Two tokens can share a code, and a file keyed by code cannot say which it
+ * meant, so an enabled token is preferred and the chain's own asset wins
+ * over both.
+ */
+export function legacyAssetKeys(input: CurrencyWalletInput): LegacyAssetKeys {
+  const { accountId, allEnabledTokenIds, currencyInfo, pluginId } =
+    input.props.walletState
+  const allTokens =
+    input.props.state.accounts[accountId]?.allTokens[pluginId] ?? {}
+
+  const out: LegacyAssetKeys = {}
+  for (const tokenId of [...Object.keys(allTokens), ...allEnabledTokenIds]) {
+    const token = allTokens[tokenId]
+    if (token != null) out[token.currencyCode] = tokenId
+  }
+  out[currencyInfo.currencyCode] = ''
+  return out
+}
+
+/**
+ * Copies metadata files into the database.
+ *
+ * The sync repo stays authoritative, so a copy that fails is reported and
+ * leaves a query with older rows until the next login. Returns false when the
+ * rows were not written.
+ */
+async function mirrorTxMeta(
+  input: CurrencyWalletInput,
+  writes: TxMetaWrite[]
+): Promise<boolean> {
+  if (writes.length === 0) return true
+  const { accountId } = input.props.walletState
+
+  // A sync can finish after logout, with nothing left to write to:
+  const database = findAccountDatabase(input, accountId)
+  if (database == null) return false
 
   const walletId = input.props.walletId
-  saveTxMetas(database.driver, walletId, currencyInfo.currencyCode, writes)
-    .then(() =>
-      database.changed(writes.map(write => ({ walletId, txid: write.txid })))
+  try {
+    await saveSyncedTxMetas(
+      database.driver,
+      walletId,
+      legacyAssetKeys(input),
+      writes
     )
-    .catch(error => input.props.onError(error))
+    database.changed(writes.map(write => ({ walletId, txid: write.txid })))
+    return true
+  } catch (error: unknown) {
+    input.props.onError(error)
+    return false
+  }
+}
+
+/**
+ * Puts edits that never reached a file on top of the file.
+ *
+ * Another device may have synced its own changes into the file since, so only
+ * the fields the edits touched come from here. A field the user cleared is on
+ * that list and missing from the edited asset, which clears it in the file.
+ */
+export function mergeUnsavedFile(
+  file: TransactionFile | undefined,
+  unsaved: TransactionFile | undefined,
+  /** What the unsaved file changed, if that is not all of it. */
+  edits?: TxMetaEdits
+): TransactionFile | undefined {
+  if (file == null) return unsaved
+  if (unsaved == null) return file
+  if (edits != null) {
+    const tokens = new Map([...unsaved.tokens, ...file.tokens])
+    for (const [key, fields] of Object.entries(edits.tokens)) {
+      const tokenId = key === '' ? null : key
+      const asset = unsaved.tokens.get(tokenId)
+      if (asset == null) continue
+      const synced = file.tokens.get(tokenId)
+      tokens.set(
+        tokenId,
+        synced == null ? asset : copyAssetFields(synced, asset, fields)
+      )
+    }
+    return {
+      ...unsaved,
+      ...filterUndefined(file),
+      savedAction: edits.savedAction
+        ? unsaved.savedAction
+        : file.savedAction ?? unsaved.savedAction,
+      tokens
+    }
+  }
+  return {
+    ...file,
+    ...filterUndefined(unsaved),
+    currencies: new Map([...file.currencies, ...unsaved.currencies]),
+    tokens: new Map([...file.tokens, ...unsaved.tokens])
+  }
+}
+
+/** Takes the listed fields of one asset from an edited copy of it. */
+function copyAssetFields(
+  synced: TransactionAsset,
+  edited: TransactionAsset,
+  fields: string[]
+): TransactionAsset {
+  const from: EdgeMetadata = edited.metadata ?? {}
+  const amounts = new Map(Object.entries(synced.metadata?.exchangeAmount ?? {}))
+  const metadata: EdgeMetadata = { ...synced.metadata }
+  const out: TransactionAsset = { ...synced, metadata }
+
+  for (const field of fields) {
+    if (field === 'assetAction') out.assetAction = edited.assetAction
+    else if (field === 'bizId') metadata.bizId = from.bizId
+    else if (field === 'category') metadata.category = from.category
+    else if (field === 'name') metadata.name = from.name
+    else if (field === 'notes') metadata.notes = from.notes
+    else if (field.startsWith(EXCHANGE_AMOUNT_FIELD)) {
+      const fiatCode = field.slice(EXCHANGE_AMOUNT_FIELD.length)
+      const amount = from.exchangeAmount?.[fiatCode]
+      if (amount == null) amounts.delete(fiatCode)
+      else amounts.set(fiatCode, amount)
+    }
+  }
+  metadata.exchangeAmount = Object.fromEntries(amounts)
+  return out
 }
 
 /**
@@ -570,6 +747,8 @@ export async function updateCurrencyWalletTxMetadata(
 ): Promise<void> {
   const { dispatch, state, walletId } = input.props
   const disklet = getStorageWalletDisklet(state, walletId)
+  const database = getAccountDatabase(input, input.props.walletState.accountId)
+  const { driver } = database
 
   // Find the currency code:
   const { accountId, currencyInfo, pluginId } = input.props.walletState
@@ -577,6 +756,9 @@ export async function updateCurrencyWalletTxMetadata(
   const { currencyCode } = tokenId == null ? currencyInfo : allTokens[tokenId]
 
   // Find the tx:
+  if (!hasAsset(input.props.walletState.txs[txid], tokenId)) {
+    await loadStoredTx(input, driver, txid, tokenId, currencyCode)
+  }
   const tx = input.props.walletState.txs[txid]
   if (tx == null) {
     throw new Error(`Setting metatdata for missing tx ${txid}`)
@@ -590,47 +772,205 @@ export async function updateCurrencyWalletTxMetadata(
     tx.date
   )
 
-  // Get the old file data if it exists:
-  const oldFile = await transactionFile.load(disklet, `transaction/${fileName}`)
+  const newFile = await queueMetadataChange(input, async () => {
+    // Get the old data if it exists:
+    const [unsaved] = await readDirtyTxMeta(driver, walletId, txid)
+    const unsavedEdits = readTxMetaEdits(unsaved?.doc)
+    const oldFile = mergeUnsavedFile(
+      await transactionFile.load(disklet, `transaction/${fileName}`),
+      asMaybe(asTransactionFile)(unsaved?.doc),
+      unsavedEdits
+    )
 
-  // Merge with old file
-  const newFile: TransactionFile = {
-    ...oldFile,
-    creationDate,
-    currencies: new Map(oldFile?.currencies ?? []),
-    internal: true,
-    tokens: new Map(oldFile?.tokens ?? []),
-    txid
-  }
+    // Merge with old file
+    const newFile: TransactionFile = {
+      ...oldFile,
+      creationDate,
+      currencies: new Map(oldFile?.currencies ?? []),
+      internal: true,
+      tokens: new Map(oldFile?.tokens ?? []),
+      txid
+    }
 
-  // Migrate the asset data from currencyCode to tokenId:
-  const assetData: TransactionAsset = {
-    metadata: {},
-    ...newFile.currencies.get(currencyCode),
-    ...newFile.tokens.get(tokenId)
-  }
-  newFile.tokens.set(tokenId, assetData)
-  newFile.currencies.delete(currencyCode)
+    // Migrate the asset data from currencyCode to tokenId:
+    const assetData: TransactionAsset = {
+      metadata: {},
+      ...newFile.currencies.get(currencyCode),
+      ...newFile.tokens.get(tokenId)
+    }
+    newFile.tokens.set(tokenId, assetData)
+    newFile.currencies.delete(currencyCode)
 
-  // Make the change:
-  if (metadataChange != null) {
-    assetData.metadata = mergeMetadata(assetData.metadata ?? {}, metadataChange)
-  }
-  if (assetAction != null) assetData.assetAction = assetAction
-  if (savedAction != null) newFile.savedAction = savedAction
+    // Make the change:
+    if (metadataChange != null) {
+      assetData.metadata = mergeMetadata(
+        assetData.metadata ?? {},
+        metadataChange
+      )
+    }
+    if (assetAction != null) assetData.assetAction = assetAction
+    if (savedAction != null) newFile.savedAction = savedAction
 
-  // Save the new file:
-  dispatch({
-    type: 'CURRENCY_WALLET_FILE_CHANGED',
-    payload: { creationDate, fileName, json: newFile, txid, txidHash, walletId }
+    // Save the new file, and its row before any event:
+    dispatch({
+      type: 'CURRENCY_WALLET_FILE_CHANGED',
+      payload: { creationDate, fileName, txid, txidHash, walletId }
+    })
+    // An unsaved row with no edits listed is new as a whole, and stays so:
+    const edits: TxMetaEdits | undefined =
+      unsaved != null && unsavedEdits == null
+        ? undefined
+        : {
+            tokens: {
+              ...unsavedEdits?.tokens,
+              [tokenId ?? '']: uniqueStrings([
+                ...(unsavedEdits?.tokens[tokenId ?? ''] ?? []),
+                ...listMetadataFields(metadataChange),
+                ...(assetAction != null ? ['assetAction'] : [])
+              ])
+            },
+            savedAction:
+              savedAction != null || unsavedEdits?.savedAction === true
+          }
+    await writeTxMetadataFile(input, fileName, newFile, edits)
+    return newFile
   })
-  await transactionFile.save(disklet, 'transaction/' + fileName, newFile)
-  const callbackTx = combineTxWithFile(input, tx, newFile, tokenId)
+
+  // The engine may have reported this transaction again during the save:
+  const liveTx = input.props.walletState.txs[txid] ?? tx
+  if (!hasAsset(liveTx, tokenId)) {
+    // Nothing knows an amount for this asset, and reporting one would store
+    // it, so only announce the edit:
+    database.changed([{ walletId, txid }])
+    return
+  }
   fakeCallbacks.onTransactions([
     // This method is used to update metadata for existing/seen transactions,
     // so we should always mark the transaction as not new.
-    { isNew: false, transaction: callbackTx }
+    {
+      isNew: false,
+      transaction: withSavedFile(input, liveTx, newFile, tokenId, currencyCode)
+    }
   ])
+}
+
+/** True if Redux knows what a transaction did to an asset. */
+function hasAsset(
+  tx: MergedTransaction | undefined,
+  tokenId: EdgeTokenId
+): boolean {
+  return tx?.nativeAmount.has(tokenId) === true
+}
+
+/**
+ * Brings one asset of a stored transaction into Redux.
+ *
+ * Redux only holds what the engine reported this session. An older
+ * transaction is in the database alone, and is just as editable. When Redux
+ * has the transaction without this asset, the engine's report is the newer
+ * one, so only the asset's amounts come from the row.
+ */
+async function loadStoredTx(
+  input: CurrencyWalletInput,
+  driver: EdgeSqlDriver,
+  txid: string,
+  tokenId: EdgeTokenId,
+  currencyCode: string
+): Promise<void> {
+  const { dispatch, state, walletId } = input.props
+  const stored = await readTx(driver, walletId, txid)
+  if (stored == null) return
+
+  const liveTx = input.props.walletState.txs[txid]
+  if (!stored.nativeAmounts.has(tokenId)) {
+    // The row has no amount for this asset either, and making one up would
+    // store it. An asset it does have is enough for the edit to be saved:
+    if (liveTx != null || stored.nativeAmounts.size === 0) return
+    const [storedId] = stored.nativeAmounts.keys()
+    const { accountId, currencyInfo, pluginId } = input.props.walletState
+    const allTokens = state.accounts[accountId].allTokens[pluginId]
+    const storedInfo = storedId == null ? currencyInfo : allTokens[storedId]
+    tokenId = storedId
+    currencyCode = storedInfo?.currencyCode ?? storedId ?? ''
+  }
+
+  const storedTx = fromEdgeTx(stored, tokenId, currencyCode)
+  const tx =
+    liveTx == null
+      ? storedTx
+      : {
+          ...toCallbackTransaction(input, liveTx, tokenId, currencyCode),
+          chainAssetAction: storedTx.chainAssetAction,
+          nativeAmount: storedTx.nativeAmount,
+          networkFee: storedTx.networkFee,
+          parentNetworkFee: storedTx.parentNetworkFee
+        }
+  const txidHash = hashStorageWalletFilename(state, walletId, txid)
+  dispatch({
+    type: 'CURRENCY_ENGINE_CHANGED_TXS',
+    payload: {
+      txs: [tx],
+      walletId,
+      txidHashes: { [txidHash]: { date: tx.date, txid } }
+    }
+  })
+}
+
+/**
+ * The transaction the engine reported, carrying a file just saved for it.
+ *
+ * Events are read back from the database, where the file's row wins; what
+ * goes in here only has to be the engine's transaction with the edit on it,
+ * so the change check lets it through and the chain half stays the engine's.
+ */
+export function withSavedFile(
+  input: CurrencyWalletInput,
+  tx: MergedTransaction,
+  txFile: TransactionFile,
+  tokenId: EdgeTokenId,
+  currencyCode: string
+): EdgeTransaction {
+  const callbackTx = toCallbackTransaction(input, tx, tokenId, currencyCode)
+  const asset = txFile.tokens.get(tokenId)
+  callbackTx.metadata = asset?.metadata ?? {}
+  if (asset?.assetAction != null) callbackTx.assetAction = asset.assetAction
+  if (txFile.savedAction != null) callbackTx.savedAction = txFile.savedAction
+  return callbackTx
+}
+
+/** One asset's view of a transaction as Redux holds it. */
+function toCallbackTransaction(
+  input: CurrencyWalletInput,
+  tx: MergedTransaction,
+  tokenId: EdgeTokenId,
+  currencyCode: string
+): EdgeTransaction {
+  const { currencyInfo } = input.props.walletState
+  return {
+    blockHeight: tx.blockHeight,
+    chainAction: tx.chainAction,
+    chainAssetAction: tx.chainAssetAction.get(tokenId),
+    confirmations: tx.confirmations,
+    currencyCode,
+    date: tx.date,
+    feeRateUsed: tx.feeRateUsed,
+    isSend: tx.isSend,
+    memos: tx.memos,
+    metadata: {},
+    nativeAmount: tx.nativeAmount.get(tokenId) ?? '0',
+    networkFee: tx.networkFee.get(tokenId) ?? '0',
+    networkFees: [],
+    otherParams: { ...tx.otherParams },
+    ourReceiveAddresses: tx.ourReceiveAddresses,
+    parentNetworkFee:
+      currencyInfo.currencyCode === currencyCode
+        ? undefined
+        : tx.networkFee.get(null) ?? '0',
+    signedTx: tx.signedTx,
+    tokenId,
+    txid: tx.txid,
+    walletId: input.props.walletId
+  }
 }
 
 /**
@@ -696,7 +1036,6 @@ export async function setupNewTxMetadata(
     payload: {
       creationDate,
       fileName,
-      json: txFile,
       txid: tx.txid,
       txidHash,
       walletId
@@ -742,10 +1081,64 @@ export async function saveTxMetadataFile(
   fileName: string,
   txFile: TransactionFile
 ): Promise<void> {
+  await queueMetadataChange(
+    input,
+    async () => await writeTxMetadataFile(input, fileName, txFile)
+  )
+}
+
+/**
+ * The wallets known to have no metadata waiting for its file, so a quiet sync
+ * does not have to search for some.
+ *
+ * Keyed by the open database, since an earlier login may have left some.
+ */
+const flushedWallets = new WeakMap<EdgeSqlDriver, Set<string>>()
+
+function getFlushedWallets(driver: EdgeSqlDriver): Set<string> {
+  const out = flushedWallets.get(driver) ?? new Set<string>()
+  flushedWallets.set(driver, out)
+  return out
+}
+
+/** Leaves out keys that are present with no value. */
+function filterUndefined<T extends object>(value: T): Partial<T> {
+  const out: Partial<T> = {}
+  for (const key of Object.keys(value) as Array<keyof T>) {
+    if (value[key] !== undefined) out[key] = value[key]
+  }
+  return out
+}
+
+/** Writes a metadata file and its row, from inside the wallet's queue. */
+async function writeTxMetadataFile(
+  input: CurrencyWalletInput,
+  fileName: string,
+  txFile: TransactionFile,
+  /** What changed in the file, if it is not new as a whole. */
+  edits?: TxMetaEdits
+): Promise<void> {
   const { state, walletId } = input.props
-  const { accountId, currencyInfo } = input.props.walletState
+  const { accountId } = input.props.walletState
   const disklet = getStorageWalletDisklet(state, walletId)
-  const database = input.props.output.accounts[accountId]?.database
+  const { driver } = getAccountDatabase(input, accountId)
+
+  const saveRow = async (extras: TxMetaExtras): Promise<void> => {
+    if (extras.fileDirty) getFlushedWallets(driver).delete(walletId)
+    await saveTxMetas(
+      driver,
+      walletId,
+      legacyAssetKeys(input),
+      [{ txid: txFile.txid, file: txFile }],
+      extras
+    )
+  }
+
+  // An older edit still waiting for its file has to give way before the file
+  // is written. If it stayed, `flushDirtyTxMeta` would later write it over
+  // this one, so an edit that cannot replace it is refused:
+  const [unsaved] = await readDirtyTxMeta(driver, walletId, txFile.txid)
+  if (unsaved != null) await saveRow({ fileDirty: true, edits })
 
   try {
     await transactionFile.save(disklet, 'transaction/' + fileName, txFile)
@@ -753,62 +1146,99 @@ export async function saveTxMetadataFile(
     // The database keeps the edit and `flushDirtyTxMeta` retries the file.
     // Losing a user's annotation because a disk write failed once is the
     // outcome worth spending a row on.
-    if (database != null) {
-      await saveTxMetas(
-        database.driver,
-        walletId,
-        currencyInfo.currencyCode,
-        [{ txid: txFile.txid, file: txFile }],
-        { fileDirty: true }
-      ).catch(() => undefined)
+    if (unsaved == null) {
+      await saveRow({ fileDirty: true, edits }).catch(databaseError =>
+        input.props.onError(databaseError)
+      )
     }
     throw error
   }
 
-  if (database != null) {
-    await saveTxMetas(database.driver, walletId, currencyInfo.currencyCode, [
-      { txid: txFile.txid, file: txFile }
-    ]).catch(error => input.props.onError(error))
-  }
+  // If this fails, the next sync brings the file back and writes the row:
+  await saveRow({ fileDirty: false }).catch(error => input.props.onError(error))
 }
 
 /**
  * Retries metadata files whose write failed.
  *
- * Runs when a wallet's files reload, which is the natural retry point: it
- * happens on every sync, and a sync is when the disk is most likely to be
- * working again.
+ * Runs after every sync, including one that brings no changes, since that is
+ * when the disk is most likely to be working again.
  */
 export async function flushDirtyTxMeta(
   input: CurrencyWalletInput
 ): Promise<void> {
-  const { state, walletId } = input.props
+  const { walletId } = input.props
   const { accountId } = input.props.walletState
-  const database = input.props.output.accounts[accountId]?.database
+
+  // A sync can finish after logout, with nothing left to flush from:
+  const database = findAccountDatabase(input, accountId)
   if (database == null) return
 
-  const dirty = await readDirtyTxMeta(database.driver, walletId)
-  if (dirty.length === 0) return
+  const flushed = getFlushedWallets(database.driver)
+  if (flushed.has(walletId)) return
 
-  const disklet = getStorageWalletDisklet(state, walletId)
-  const written: string[] = []
-  for (const { txid, doc } of dirty) {
-    const file = asMaybe(asTransactionFile)(doc)
-    if (file == null) continue
-    const { fileName } = deriveFileNameFields(
-      state,
-      walletId,
-      txid,
-      file.creationDate
-    )
-    try {
-      await transactionFile.save(disklet, 'transaction/' + fileName, file)
-      written.push(txid)
-    } catch (error) {
-      // Still broken. The row stays dirty and the next reload tries again.
-    }
+  // Marked first, so an edit that fails in the meantime unmarks it again:
+  flushed.add(walletId)
+  try {
+    if (!(await flushTxMetaFiles(input, database))) flushed.delete(walletId)
+  } catch (error: unknown) {
+    flushed.delete(walletId)
+    throw error
   }
-  await clearTxMetaDirty(database.driver, walletId, written)
+}
+
+/** Returns false if an edit is still waiting for its file. */
+async function flushTxMetaFiles(
+  input: CurrencyWalletInput,
+  database: EdgeAccountDatabase
+): Promise<boolean> {
+  const { state, walletId } = input.props
+  const disklet = getStorageWalletDisklet(state, walletId)
+  let saved = true
+  for (const { txid } of await readDirtyTxMeta(database.driver, walletId)) {
+    await queueMetadataChange(input, async () => {
+      // An edit ahead of this one in the queue may have changed the row, or
+      // saved the file itself:
+      const [row] = await readDirtyTxMeta(database.driver, walletId, txid)
+      const unsaved = asMaybe(asTransactionFile)(row?.doc)
+      if (unsaved == null) return
+      const { fileName, txidHash } = deriveFileNameFields(
+        state,
+        walletId,
+        txid,
+        unsaved.creationDate
+      )
+
+      // A file that is there but will not read may hold another device's
+      // changes, so leave it for a later try:
+      const synced = await transactionFile.load(
+        disklet,
+        `transaction/${fileName}`
+      )
+      if (synced == null && (await findTxFileError(input, txidHash)) != null) {
+        saved = false
+        return
+      }
+      const file =
+        mergeUnsavedFile(synced, unsaved, readTxMetaEdits(row.doc)) ?? unsaved
+      try {
+        await transactionFile.save(disklet, 'transaction/' + fileName, file)
+      } catch (error: unknown) {
+        // Still broken. The row stays dirty and the next sync tries again.
+        saved = false
+        input.props.log.warn(
+          `${walletId.slice(0, 2)}: cannot save the metadata file for ` +
+            `${txid}: ${String(error)}`
+        )
+        return
+      }
+      await saveTxMetas(database.driver, walletId, legacyAssetKeys(input), [
+        { txid, file }
+      ])
+      database.changed([{ walletId, txid }])
+    })
+  }
+  return saved
 }
 
 /**
@@ -917,10 +1347,15 @@ export function changedTxidHashes(changes: string[]): string[] {
   return out
 }
 
+/**
+ * Reads the files a sync changed.
+ *
+ * Returns false when a metadata file did not reach the database.
+ */
 export async function reloadWalletFiles(
   input: CurrencyWalletInput,
   changes: string[]
-): Promise<void> {
+): Promise<boolean> {
   if (changes.includes(TOKENS_FILE) || changes.includes(LEGACY_TOKENS_FILE)) {
     await loadTokensFile(input)
   }
@@ -937,10 +1372,37 @@ export async function reloadWalletFiles(
   await loadTxFileNames(input)
 
   // Re-read the *contents* of changed transaction files, not just their
-  // names:
+  // names, and mirror them. A file a sync changed is newer than its row --
+  // except where the row is a local edit that never reached a file, which
+  // no file can be newer than, and which `flushDirtyTxMeta` below writes
+  // out instead:
   const changed = changedTxidHashes(changes)
-  if (changed.length > 0) await loadTxFiles(input, changed)
+  let copied = true
+  if (changed.length > 0) {
+    // In the queue, or an edit saved between the read and the write would
+    // have its row replaced by the file from before it:
+    await queueMetadataChange(input, async () => {
+      const files = await loadTxFiles(input, changed)
+      const fileErrors: string[] = []
+      for (const txidHash of changed) {
+        if (files[txidHash] != null) continue
+        const fileError = await findTxFileError(input, txidHash)
+        if (fileError != null) fileErrors.push(fileError)
+      }
+      logTxFileErrors(input, fileErrors)
+      if (fileErrors.length > 0) copied = false
+      const mirrored = await mirrorTxMeta(
+        input,
+        Object.keys(files).map(txidHash => ({
+          txid: files[txidHash].txid,
+          file: files[txidHash]
+        }))
+      )
+      if (!mirrored) copied = false
+    })
+  }
 
   await loadAddressFiles(input)
   await flushDirtyTxMeta(input).catch(error => input.props.onError(error))
+  return copied
 }

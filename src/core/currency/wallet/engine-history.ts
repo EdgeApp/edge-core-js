@@ -1,0 +1,202 @@
+import { asArray, asJSON, asString } from 'cleaners'
+
+import {
+  EdgeCurrencyEngine,
+  EdgeCurrencyEngineCallbacks,
+  EdgeTokenId,
+  EdgeTransaction
+} from '../../../types/types'
+import { findAccountDatabase } from '../../db/account-database'
+import { EdgeSqlDriver } from '../../db/db-driver'
+import { upsertWalletRow } from '../../db/wallet-store'
+import { walletQueue } from './currency-wallet-callbacks'
+import { CurrencyWalletInput } from './currency-wallet-pixie'
+
+/** What history reads wait for. */
+export interface EngineHistoryStatus {
+  imported: boolean
+  /** Why it is not imported, while the import keeps failing. */
+  error?: unknown
+  /** The assets that are whole anyway, when only some of them failed. */
+  storedTokenIds?: EdgeTokenId[]
+}
+
+export const engineHistoryConfig = {
+  firstRetryMs: 1000,
+  maxRetryMs: 30000
+}
+
+/**
+ * Copying the history an engine already holds into the database.
+ *
+ * An engine reports a transaction when it changes, so one that keeps its own
+ * storage never mentions what it stored before the database existed, or
+ * before the database was rebuilt. Without this the wallet would show only
+ * what arrives from now on.
+ *
+ * An engine that has declared tables keeps its transactions in the database
+ * and brings its own older files across while it is being created. An engine
+ * exists by the time this runs, so all there is to do is note that.
+ *
+ * This asks again at every start, even once everything is in. A report still
+ * waiting for its write at logout is lost, the engine will not repeat it, and
+ * comparing the two lists is what finds it. It only adds. An engine may still
+ * be loading its list, so an absence proves nothing, and one that drops a
+ * transaction reports it as dropped.
+ *
+ * Says which assets are in when the engine cannot answer for all of them, and
+ * rejects when what it answered has not reached the database.
+ */
+export async function importEngineHistory(
+  input: CurrencyWalletInput,
+  engine: EdgeCurrencyEngine,
+  callbacks: EdgeCurrencyEngineCallbacks,
+  tokenIds: EdgeTokenId[]
+): Promise<EngineHistoryStatus> {
+  const { walletId } = input.props
+  const { accountId, currencyInfo, pluginId } = input.props.walletState
+  const { allTokens } = input.props.state.accounts[accountId]
+
+  const database = findAccountDatabase(input, accountId)
+  if (database == null) return { imported: true }
+  const { driver } = database
+  const queue = walletQueue(input)
+  const { resetCount } = queue
+
+  const row = await readHistoryRow(driver, walletId)
+  if (row?.table_version == null) {
+    const reported: Array<[EdgeTokenId, EdgeTransaction[]]> = []
+    const errors: unknown[] = []
+    const answeredTokenIds: EdgeTokenId[] = []
+    for (const tokenId of tokenIds) {
+      const currencyCode =
+        tokenId == null
+          ? currencyInfo.currencyCode
+          : allTokens[pluginId]?.[tokenId]?.currencyCode
+      if (currencyCode == null) continue
+
+      // Older engines look the asset up by `currencyCode`:
+      const upgradedCurrency = { currencyCode, tokenId }
+      try {
+        const txs = await engine.getTransactions(upgradedCurrency)
+        if (txs.length > 0) reported.push([tokenId, txs])
+        answeredTokenIds.push(tokenId)
+      } catch (error: unknown) {
+        // The other assets can still be stored:
+        errors.push(error)
+      }
+    }
+
+    // After the engine's answers, so nothing it reported in the meantime
+    // looks missing:
+    const stored =
+      reported.length > 0
+        ? await readStoredTxs(driver, walletId)
+        : new Map<string, StoredTx>()
+
+    // These lists are older than anything the engine has reported since, and
+    // a resync makes all of them out of date:
+    if (queue.resetCount !== resetCount) return { imported: true }
+    const { txs: liveTxs } = input.props.walletState
+    for (const [tokenId, txs] of reported) {
+      const missing = txs.filter(tx => {
+        if (liveTxs[tx.txid]?.nativeAmount.has(tokenId)) return false
+        const storedTx = stored.get(tx.txid)
+        if (storedTx == null || !storedTx.assets.has(tokenId ?? '')) return true
+        // The confirmation itself can be the report that was lost:
+        return storedTx.blockHeight <= 0 && tx.blockHeight > 0
+      })
+      if (missing.length === 0) continue
+      callbacks.onTransactions(
+        missing.map(transaction => ({ isNew: false, transaction }))
+      )
+    }
+
+    if (errors.length === 0 && row?.history_imported === 1) {
+      return { imported: true }
+    }
+    const settled = await queue.settled()
+    if (errors.length > 0) {
+      return {
+        imported: false,
+        error: errors[0],
+        storedTokenIds: settled ? answeredTokenIds : []
+      }
+    }
+    if (!settled) {
+      throw new Error('The wallet history could not be stored yet')
+    }
+    if (queue.resetCount !== resetCount) return { imported: true }
+  }
+
+  if (row?.history_imported === 1) return { imported: true }
+  await upsertWalletRow(driver, walletId, { pluginId, historyImported: true })
+  return { imported: true }
+}
+
+interface StoredTx {
+  assets: Set<string>
+  blockHeight: number
+}
+
+/** What the database holds for a wallet, in one pass over its rows. */
+async function readStoredTxs(
+  driver: EdgeSqlDriver,
+  walletId: string
+): Promise<Map<string, StoredTx>> {
+  const rows = await driver.query<{
+    txid: string
+    block_height: number | null
+    assets: string
+  }>(
+    `SELECT txid, doc ->> '$.blockHeight' AS block_height,
+            (SELECT json_group_array(key)
+               FROM json_each(tx_chain.doc, '$.nativeAmounts')) AS assets
+       FROM tx_chain
+      WHERE wallet_id = ?`,
+    [walletId]
+  )
+  return new Map(
+    rows.map(row => [
+      row.txid,
+      {
+        assets: new Set(asAssetKeys(row.assets)),
+        blockHeight: row.block_height ?? 0
+      }
+    ])
+  )
+}
+
+/**
+ * True once the database can answer for a wallet's whole history.
+ *
+ * Before that, a reader has to wait for the engine, or it would take an
+ * import that has not happened yet for a wallet with no transactions. An
+ * engine that declares tables does so before it imports, so the tables being
+ * there proves nothing.
+ */
+export async function isHistoryStored(
+  driver: EdgeSqlDriver,
+  walletId: string
+): Promise<boolean> {
+  const row = await readHistoryRow(driver, walletId)
+  return row?.history_imported === 1
+}
+
+const asAssetKeys = asJSON(asArray(asString))
+
+interface HistoryRow {
+  table_version: number | null
+  history_imported: number
+}
+
+async function readHistoryRow(
+  driver: EdgeSqlDriver,
+  walletId: string
+): Promise<HistoryRow | undefined> {
+  const [row] = await driver.query<HistoryRow>(
+    'SELECT table_version, history_imported FROM wallet WHERE wallet_id = ?',
+    [walletId]
+  )
+  return row
+}

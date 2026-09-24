@@ -22,9 +22,22 @@ import type {
  * why the database stores the `EdgeTx`.
  */
 
-/** Seconds since the epoch, as `EdgeTransaction` spells a date. */
+/** The years SQLite can read a date in, 0000 through 9999, as seconds. */
+const MIN_DATE = Date.parse('0000-01-01T00:00:00Z') / 1000
+const MAX_DATE = Date.parse('9999-12-31T23:59:59Z') / 1000
+
+/**
+ * Seconds since the epoch, as `EdgeTransaction` spells a date.
+ *
+ * A chain can report any number here, and one bad date must not lose the
+ * transaction: a date the database could not read moves to the nearest one it
+ * can, and a missing one becomes the epoch.
+ */
 function toIsoDate(seconds: number): string {
-  return new Date(seconds * 1000).toISOString()
+  const safe = Number.isNaN(seconds)
+    ? 0
+    : Math.min(Math.max(seconds, MIN_DATE), MAX_DATE)
+  return new Date(safe * 1000).toISOString()
 }
 
 function fromIsoDate(date: string): number {
@@ -86,10 +99,15 @@ export function toEdgeTx(tx: EdgeTransaction, pluginId: string): EdgeTx {
   }
 
   /*
-   * The two verdicts a height cannot imply. Everything else `confirmations`
-   * reports follows from the heights, and is worked out on read.
+   * The verdicts that are final when the engine gives them. Everything else
+   * `confirmations` reports follows from the heights, and is worked out on
+   * read.
    */
-  if (tx.confirmations === 'failed' || tx.confirmations === 'dropped') {
+  if (
+    tx.confirmations === 'confirmed' ||
+    tx.confirmations === 'failed' ||
+    tx.confirmations === 'dropped'
+  ) {
     out.chainStatus = tx.confirmations
   }
 
@@ -100,6 +118,8 @@ export function toEdgeTx(tx: EdgeTransaction, pluginId: string): EdgeTx {
   if (tx.feeRateUsed != null) out.feeRateUsed = tx.feeRateUsed
   if (tx.deviceDescription != null) out.deviceDescription = tx.deviceDescription
   if (tx.swapData != null) out.swapData = tx.swapData
+  const explorerPath: unknown = tx.otherParams?.explorerPath
+  if (typeof explorerPath === 'string') out.explorerPath = explorerPath
 
   // Everything this device asked for when it built the transaction, kept
   // together so a reader can tell "we made this" from "we observed this":
@@ -112,8 +132,9 @@ export function toEdgeTx(tx: EdgeTransaction, pluginId: string): EdgeTx {
     out.makeTxParams = makeTxParams
   }
 
-  // `otherParams` has no home here, and that is deliberate: it is free-form
-  // and plugin-controlled. Chain detail a plugin needs belongs in that plugin's own table.
+  // The rest of `otherParams` has no home here, and that is deliberate: it is
+  // free-form and plugin-controlled. Chain detail a plugin needs belongs in
+  // that plugin's own table.
 
   return out
 }
@@ -179,6 +200,9 @@ export function fromEdgeTx(
   if (tx.deviceDescription != null) out.deviceDescription = tx.deviceDescription
   if (tx.txSecret != null) out.txSecret = tx.txSecret
   if (tx.swapData != null) out.swapData = tx.swapData
+  if (tx.explorerPath != null) {
+    out.otherParams = { explorerPath: tx.explorerPath }
+  }
 
   const { spendTargets, networkFeeOption, requestedCustomFee } =
     tx.makeTxParams ?? {}
@@ -187,17 +211,4 @@ export function fromEdgeTx(
   if (requestedCustomFee != null) out.requestedCustomFee = requestedCustomFee
 
   return out
-}
-
-/**
- * Every asset a transaction touched, which is what a caller reading an
- * `EdgeTx` as `EdgeTransaction`s has to iterate.
- *
- * The union of amounts and fees, because a token transfer moves the token and
- * pays its fee in the chain's own asset -- so neither map alone names both.
- */
-export function txAssets(tx: EdgeTx): EdgeTokenId[] {
-  const out = new Set<EdgeTokenId>(tx.nativeAmounts.keys())
-  for (const tokenId of tx.networkFees.keys()) out.add(tokenId)
-  return [...out]
 }

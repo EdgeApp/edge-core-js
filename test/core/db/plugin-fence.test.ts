@@ -142,6 +142,8 @@ describe('plugin SQL fence', function () {
       await expectRejection(a.runSql`SELECT * FROM tx_meta`)
       await expectRejection(a.runSql`SELECT * FROM tx_asset_idx`)
       await expectRejection(a.runSql`SELECT * FROM wallet`)
+      await expectRejection(a.runSql`SELECT * FROM tx_aside`)
+      await expectRejection(a.runSql`DELETE FROM tx_aside`)
     } finally {
       await driver.close()
     }
@@ -442,6 +444,71 @@ describe('plugin SQL fence', function () {
     }
   })
 
+  it('merges a second insert the way a saved transaction merges', async function () {
+    const { driver, a } = await setup()
+    try {
+      const base = {
+        date: '2024-06-02T00:00:00.000Z',
+        blockHeight: 1,
+        isSend: false,
+        ourReceiveAddresses: [],
+        memos: []
+      }
+      const savedAction = {
+        actionType: 'fiat',
+        orderId: 'order',
+        isEstimate: false,
+        fiatPlugin: { providerId: 'p', providerDisplayName: 'P' },
+        fiatAsset: { fiatCurrencyCode: 'iso:USD', fiatAmount: '1' },
+        cryptoAsset: { pluginId: 'bitcoin', tokenId: null },
+        payinAddress: 'address'
+      }
+      const insert = async (doc: object): Promise<void> => {
+        await a.runSql`
+          INSERT INTO ${a.tx_chain} (txid, doc)
+          VALUES (${'fresh'}, jsonb(${JSON.stringify(doc)}))`
+      }
+      await insert({
+        ...base,
+        chainStatus: 'dropped',
+        signedTx: 'signed',
+        nativeAmounts: { '': '5' },
+        networkFees: { '': '1' },
+        tokenData: { 'a.b"c': { metadata: { name: 'Alice' } } }
+      })
+      await insert({
+        ...base,
+        blockHeight: 2,
+        savedAction,
+        nativeAmounts: { 'a.b"c': '7' },
+        networkFees: {},
+        tokenData: { 'a.b"c': { assetAction: { assetActionType: 'swap' } } }
+      })
+
+      const [row] = await driver.query<{ doc: string }>(
+        `SELECT json(doc) AS doc FROM tx_chain WHERE txid = 'fresh'`
+      )
+      const doc = JSON.parse(row.doc)
+      // A null inside an action is a value, not a request to delete the key:
+      expect(doc.savedAction).deep.equals(savedAction)
+      expect(doc.blockHeight).equals(2)
+      expect(doc.signedTx).equals('signed')
+      // A report without a verdict takes the last one away:
+      expect(doc).not.has.property('chainStatus')
+      expect(doc.nativeAmounts).deep.equals({ '': '5', 'a.b"c': '7' })
+      expect(doc.networkFees).deep.equals({ '': '1' })
+      expect(doc.tokenData).deep.equals({
+        'a.b"c': {
+          metadata: { name: 'Alice' },
+          assetAction: { assetActionType: 'swap' }
+        }
+      })
+      expect(doc.walletId).equals(WALLET_A)
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('cannot write another wallet transaction through the view', async function () {
     const { driver, a } = await setup()
     try {
@@ -536,6 +603,44 @@ describe('plugin SQL fence', function () {
         a.runSql`SELECT count(*) AS n FROM ${a.utxo}`,
         saveTxs(driver, [makeTx(WALLET_A, 'later')])
       ])
+    } finally {
+      await driver.close()
+    }
+  })
+
+  it('files a document under its own wallet and plugin', async function () {
+    const { driver, a } = await setup()
+    try {
+      const forged = JSON.stringify({
+        walletId: WALLET_B,
+        pluginId: 'monero',
+        txid: 'other',
+        blockHeight: 5
+      })
+      await a.runSql`
+        INSERT INTO ${a.tx_chain} (txid, doc)
+        VALUES (${'mine'}, jsonb(${forged}))`
+      const inserted = await a.getTxs({ txids: ['mine'] })
+      expect(inserted[0].blockHeight).equals(5)
+
+      const replacement = JSON.stringify({
+        ...makeTx(WALLET_B, 'other'),
+        pluginId: 'monero',
+        nativeAmounts: { '': '9' },
+        networkFees: {},
+        tokenData: {}
+      })
+      await a.runSql`
+        UPDATE ${a.tx_chain} SET doc = jsonb(${replacement})
+         WHERE txid = ${'mine'}`
+      const [updated] = await a.getTxs({ txids: ['mine'] })
+      expect(updated.nativeAmounts.get(null)).equals('9')
+
+      for (const tx of [inserted[0], updated]) {
+        expect(tx.walletId).equals(WALLET_A)
+        expect(tx.pluginId).equals('bitcoin')
+        expect(tx.txid).equals('mine')
+      }
     } finally {
       await driver.close()
     }

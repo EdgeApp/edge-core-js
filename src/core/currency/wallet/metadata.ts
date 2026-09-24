@@ -44,6 +44,22 @@ export function mergeMetadata(
   return out
 }
 
+/** What the name of an edited fiat amount starts with. The code follows. */
+export const EXCHANGE_AMOUNT_FIELD = 'exchangeAmount.'
+
+/** Names the fields a change sets or clears. */
+export function listMetadataFields(change: EdgeMetadataChange = {}): string[] {
+  const { exchangeAmount = {}, ...simple } = change
+  return [
+    ...Object.entries(simple)
+      .filter(([, value]) => value !== undefined)
+      .map(([field]) => field),
+    ...Object.entries(exchangeAmount)
+      .filter(([, amount]) => amount !== undefined)
+      .map(([fiatCode]) => `${EXCHANGE_AMOUNT_FIELD}${fiatCode}`)
+  ]
+}
+
 const asDiskMetadata = asObject({
   bizId: asOptional(asNumber),
   category: asOptional(asString),

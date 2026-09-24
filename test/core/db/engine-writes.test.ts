@@ -3,7 +3,7 @@ import { describe, it } from 'mocha'
 
 import { openAccountDatabases } from '../../../src/core/db/account-database'
 import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
-import { EdgeAccount, makeFakeEdgeWorld } from '../../../src/index'
+import { EdgeAccount, EdgeTx, makeFakeEdgeWorld } from '../../../src/index'
 import { fakeTxDatabases } from '../../fake/fake-currency-plugin'
 import { fakeUser } from '../../fake/fake-user'
 
@@ -19,8 +19,7 @@ const quiet = { onLog() {} }
 const contextOptions = {
   apiKey: '',
   appId: '',
-  plugins: { fakecoin: true },
-  transactionDatabase: true
+  plugins: { fakecoin: true }
 }
 
 interface Fixture {
@@ -186,22 +185,6 @@ describe('engine transactions', function () {
 })
 
 describe('account.transactions', function () {
-  it('is absent until the database is open', async function () {
-    // Feature detection rather than a thrown error, because a platform
-    // without a database is a supported platform.
-    const world = await makeFakeEdgeWorld([fakeUser], quiet)
-    const context = await world.makeEdgeContext({
-      ...contextOptions,
-      transactionDatabase: false
-    })
-    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
-    try {
-      expect(account.transactions).equals(undefined)
-    } finally {
-      await account.logout()
-    }
-  })
-
   it('queries across every wallet in the account', async function () {
     const fixture = await setup()
     try {
@@ -245,6 +228,55 @@ describe('account.transactions', function () {
       expect(tx?.txid).equals('a')
       expect(tx?.pluginId).equals('fakecoin')
       expect(await store.getTx(fixture.walletId, 'nope')).equals(undefined)
+    } finally {
+      await fixture.logout()
+    }
+  })
+
+  it('says how confirmed each transaction is', async function () {
+    const fixture = await setup()
+    try {
+      await fixture.account.currencyConfig.fakecoin.changeUserSettings({
+        blockHeight: 50
+      })
+      await fixture.changeTxs({
+        failed: {
+          nativeAmount: '1',
+          blockHeight: 10,
+          confirmations: 'failed'
+        },
+        future: { nativeAmount: '1', blockHeight: 100 },
+        mined: { nativeAmount: '1', blockHeight: 10 },
+        waiting: { nativeAmount: '1', blockHeight: 0 }
+      })
+      await waitForRows(fixture.driver, 'SELECT * FROM tx_chain', 8)
+
+      const store = fixture.account.transactions
+      if (store == null) throw new Error('No transaction store')
+      const expected = {
+        failed: 'failed',
+        future: 'syncing',
+        mined: 'confirmed',
+        waiting: 'unconfirmed'
+      }
+      const byTxid = (
+        txs: EdgeTx[]
+      ): { [txid: string]: EdgeTx['confirmations'] } => {
+        const out: { [txid: string]: EdgeTx['confirmations'] } = {}
+        for (const tx of txs) out[tx.txid] = tx.confirmations
+        return out
+      }
+      const query = { walletIds: [fixture.walletId] }
+
+      const page = await store.queryTxs(query)
+      expect(byTxid(page.transactions)).deep.equals(expected)
+
+      const streamed: EdgeTx[] = []
+      for await (const txs of store.streamTxs(query)) streamed.push(...txs)
+      expect(byTxid(streamed)).deep.equals(expected)
+
+      const mined = await store.getTx(fixture.walletId, 'mined')
+      expect(mined?.confirmations).equals('confirmed')
     } finally {
       await fixture.logout()
     }

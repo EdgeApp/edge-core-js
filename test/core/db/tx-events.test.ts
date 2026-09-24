@@ -17,8 +17,7 @@ const quiet = { onLog() {} }
 const contextOptions = {
   apiKey: '',
   appId: '',
-  plugins: { fakecoin: true },
-  transactionDatabase: true
+  plugins: { fakecoin: true }
 }
 
 async function setup(): Promise<EdgeAccount> {
@@ -172,6 +171,68 @@ describe('localSettings.defaultIsoFiat', function () {
 
       // A setter that is not a no-op re-rates the whole account on each boot.
       expect(events).equals(0)
+    } finally {
+      await account.logout()
+    }
+  })
+})
+
+describe('fiatBackfilling', function () {
+  it('reaches the reader as a value and an event', async function () {
+    const account = await setup()
+    try {
+      const { transactions: store } = account
+      expect(store.fiatBackfilling).equals(false)
+
+      const seen: boolean[] = []
+      store.on('fiatBackfilling', value => seen.push(value))
+
+      // The fake world has no rate cache, so stand in for the fill:
+      const [database] = [...openAccountDatabases.values()]
+      const { fiatBackfill } = await database
+      fiatBackfill.set(true)
+      fiatBackfill.set(true)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(store.fiatBackfilling).equals(true)
+
+      fiatBackfill.set(false)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(store.fiatBackfilling).equals(false)
+      expect(seen).deep.equals([true, false])
+    } finally {
+      await account.logout()
+    }
+  })
+})
+
+describe('streamTxs', function () {
+  it('is an iterator on the far side of the bridge', async function () {
+    const account = await setup()
+    try {
+      const { transactions: store } = account
+      await account.currencyConfig.fakecoin.changeUserSettings({
+        txs: { a: { nativeAmount: '1' }, b: { nativeAmount: '2' } }
+      })
+      for (let i = 0; i < 200; ++i) {
+        const page = await store.queryTxs({})
+        if (page.transactions.length >= 4) break
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+
+      const sizes: number[] = []
+      for await (const page of store.streamTxs({ limit: 3 })) {
+        sizes.push(page.length)
+      }
+      const total = (await store.queryTxs({})).transactions.length
+      expect(sizes.reduce((sum, size) => sum + size, 0)).equals(total)
+      expect(sizes.length).is.above(1)
+
+      // Leaving early is allowed:
+      const pages = store.streamTxs({ limit: 1 })
+      const first = await pages.next()
+      expect(first.value.length).equals(1)
+      await pages.return?.()
+      expect((await pages.next()).done).equals(true)
     } finally {
       await account.logout()
     }
