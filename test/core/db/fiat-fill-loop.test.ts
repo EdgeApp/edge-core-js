@@ -1,0 +1,209 @@
+import { expect } from 'chai'
+import { mkdtempSync, rmSync } from 'fs'
+import { afterEach, beforeEach, describe, it } from 'mocha'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { makeLocalBridge } from 'yaob'
+
+import { fiatFillConfig } from '../../../src/core/account/account-pixie'
+import { makeFakeWorld } from '../../../src/core/core'
+import { EdgeAccount, EdgeContext, makeNodeIo } from '../../../src/index'
+import { hideProperties } from '../../../src/io/hidden-properties'
+import { makeNodeSqlDriverFactory } from '../../../src/io/node/node-sql-driver'
+import { fakeUser } from '../../fake/fake-user'
+import { findTestDatabase } from '../../fake/wallet-cache-rows'
+
+/**
+ * The loop that fills fiat amounts while an account is logged in.
+ *
+ * An in-memory database cannot attach the rate cache, so these run on real
+ * files, with a rate server that answers however each test says.
+ */
+describe('fiat fill loop', function () {
+  this.timeout(15000)
+
+  let path: string
+  let requests: number
+  let reply: (body: any) => any
+
+  beforeEach(function () {
+    path = mkdtempSync(join(tmpdir(), 'edge-fill-'))
+    requests = 0
+    fiatFillConfig.interval = 20
+    fiatFillConfig.maxInterval = 640
+  })
+
+  afterEach(function () {
+    rmSync(path, { force: true, recursive: true })
+    fiatFillConfig.interval = 30 * 1000
+    fiatFillConfig.maxInterval = 10 * 60 * 1000
+  })
+
+  async function setup(): Promise<{
+    context: EdgeContext
+    errors: string[]
+    warnings: string[]
+  }> {
+    const errors: string[] = []
+    const warnings: string[] = []
+    const io = {
+      ...makeNodeIo(path),
+      async fetch(uri: string, opts: any): Promise<any> {
+        if (!uri.includes('/v3/rates')) throw new Error('Offline')
+        ++requests
+        const body = reply(JSON.parse(opts.body))
+        return {
+          ok: true,
+          status: 200,
+          json: async () => body,
+          text: async () => JSON.stringify(body)
+        }
+      }
+    }
+    const world = makeLocalBridge(
+      makeFakeWorld(
+        { io, nativeIo: {} },
+        {
+          onLog(event) {
+            if (event.type === 'warn' && event.message.includes('Fiat rates')) {
+              warnings.push(event.message)
+            }
+          }
+        },
+        [fakeUser],
+        () => makeNodeSqlDriverFactory(path)
+      ),
+      {
+        cloneMessage: message => JSON.parse(JSON.stringify(message)),
+        hideProperties
+      }
+    )
+    const context = await world.makeEdgeContext({
+      apiKey: '',
+      appId: '',
+      allowNetworkAccess: true,
+      device: 'phone',
+      plugins: { fakecoin: true }
+    })
+    context.on('error', error => errors.push(String(error)))
+    return { context, errors, warnings }
+  }
+
+  async function login(context: EdgeContext): Promise<EdgeAccount> {
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const walletInfo = account.getFirstWalletInfo('wallet:fakecoin')
+    if (walletInfo == null) throw new Error('Broken test account')
+    await account.waitForCurrencyWallet(walletInfo.id)
+    return account
+  }
+
+  const wait = async (ms: number): Promise<void> =>
+    await new Promise(resolve => setTimeout(resolve, ms))
+
+  it('prices a transaction, and knows the currency at the next login', async function () {
+    reply = body => ({
+      ...body,
+      crypto: body.crypto.map((row: any) => ({ ...row, rate: 2 }))
+    })
+    const { context } = await setup()
+    const account = await login(context)
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    await account.currencyConfig.fakecoin.changeUserSettings({
+      txs: { a: { nativeAmount: '100' } }
+    })
+
+    let fiat: number | undefined
+    for (let i = 0; i < 300 && fiat == null; ++i) {
+      const page = await account.transactions.queryTxs({})
+      fiat = page.transactions[0]?.fiatAmounts?.get(null)
+      await wait(10)
+    }
+    expect(fiat).is.a('number')
+    await account.logout()
+
+    const next = await login(context)
+    expect(next.transactions.localSettings.defaultIsoFiat).equals('iso:USD')
+    await next.logout()
+  })
+
+  it('slows down when idle, and wakes for a new transaction', async function () {
+    fiatFillConfig.maxInterval = 60 * 1000
+    reply = body => ({
+      ...body,
+      crypto: body.crypto.map((row: any) => ({ ...row, rate: 2 }))
+    })
+    const { context } = await setup()
+    const account = await login(context)
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+
+    const { driver } = await findTestDatabase(account)
+    const { query } = driver
+    let passes = 0
+    driver.query = async (sql, params) => {
+      if (sql.includes('fiat_amount IS NULL')) ++passes
+      return await query(sql, params)
+    }
+    await wait(1500)
+    // At a steady 20 ms this would be near seventy:
+    expect(passes).lessThan(20)
+
+    // By now the next pass is more than a second away:
+    await account.currencyConfig.fakecoin.changeUserSettings({
+      txs: { a: { nativeAmount: '100' } }
+    })
+    const start = Date.now()
+    let fiat: number | undefined
+    while (fiat == null && Date.now() - start < 3000) {
+      const page = await account.transactions.queryTxs({})
+      fiat = page.transactions[0]?.fiatAmounts?.get(null)
+      await wait(10)
+    }
+    expect(fiat).is.a('number')
+    expect(Date.now() - start).lessThan(700)
+    await account.logout()
+  })
+
+  it('backs off from a server that fails, and reports it once', async function () {
+    reply = () => ({ wrong: true })
+    const { context, errors, warnings } = await setup()
+    const account = await login(context)
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    await account.currencyConfig.fakecoin.changeUserSettings({
+      txs: { a: { nativeAmount: '100' } }
+    })
+    await wait(1000)
+
+    // At a steady 20 ms this would be near fifty:
+    expect(requests).greaterThan(2)
+    expect(requests).lessThan(15)
+    expect(errors.length).equals(1)
+    expect(warnings).deep.equals([])
+
+    // A new cause is worth a line, and so is the end of the trouble:
+    reply = () => {
+      throw new Error('Server on fire')
+    }
+    for (let i = 0; i < 300 && warnings.length < 1; ++i) await wait(10)
+    expect(warnings.length).equals(1)
+    expect(warnings[0]).includes('Server on fire')
+    reply = body => ({
+      ...body,
+      crypto: body.crypto.map((row: any) => ({ ...row, rate: 2 }))
+    })
+    for (let i = 0; i < 300 && warnings.length < 2; ++i) await wait(10)
+    expect(warnings.length).equals(2)
+    expect(warnings[1]).matches(/working again after \d+ failures/)
+    expect(errors.length).equals(1)
+
+    await account.logout()
+    const before = requests
+    await wait(700)
+    expect(requests).equals(before)
+  })
+})

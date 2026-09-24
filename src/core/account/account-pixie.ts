@@ -17,6 +17,8 @@ import {
 } from '../../types/types'
 import { makePeriodicTask } from '../../util/periodic-task'
 import { snooze } from '../../util/snooze'
+import { getCurrencyMultiplier } from '../currency/currency-selectors'
+import { importWalletCacheFiles } from '../currency/wallet/wallet-cache-import'
 import {
   bulkLoadWalletCaches,
   loadAccountSeed,
@@ -24,10 +26,13 @@ import {
 } from '../currency/wallet/wallet-cache-loader'
 import {
   closeAccountDatabase,
+  EdgeAccountDatabase,
+  findAccountDatabase,
   getAccountDatabase,
   openAccountDatabaseOnce
 } from '../db/account-database'
-import { fillFiatAmounts } from '../db/rate-fill'
+import { fillFiatAmounts, TokenLookup } from '../db/rate-fill'
+import { logUnreadableTxs } from '../db/tx-query'
 import { syncLogin } from '../login/login'
 import { waitForPlugins } from '../plugins/plugins-selectors'
 import { RootProps, toApiInput } from '../root-pixie'
@@ -55,7 +60,10 @@ export const EXPEDITED_SYNC_INTERVAL = 5000
  * and the whole design is that a pass costs a query when there is nothing to
  * do.
  */
-export const FIAT_FILL_INTERVAL = 30000
+export const fiatFillConfig = {
+  interval: 30 * 1000,
+  maxInterval: 10 * 60 * 1000
+}
 
 export interface AccountOutput {
   readonly accountApi: EdgeAccount
@@ -69,6 +77,19 @@ export type AccountProps = RootProps & {
 }
 
 export type AccountInput = PixieInput<AccountProps>
+
+/** Opens the account's database, or joins the open already under way. */
+function openDatabase(
+  input: AccountInput
+): Promise<EdgeAccountDatabase | null> {
+  const { accountId, accountState, state } = input.props
+  return openAccountDatabaseOnce(
+    toApiInput(input),
+    accountState.accountWalletInfo,
+    accountId,
+    { temporary: state.temporaryDatabase }
+  )
+}
 
 const accountPixie: TamePixie<AccountProps> = combinePixies({
   accountApi(input: AccountInput) {
@@ -99,7 +120,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
       async update() {
         const ai = toApiInput(input)
         const { accountId, accountState, log } = input.props
-        const { accountWalletInfo, accountWalletInfos } = accountState
+        const { accountWalletInfos } = accountState
 
         async function loadAllFiles(): Promise<void> {
           await Promise.all([
@@ -136,18 +157,31 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           // Wait for the currency plugins (should already be loaded by now):
           await waitForPlugins(ai)
 
-          // Open the account database. There is no boot without it, since
-          // it is the only place transactions go. A rejection lands in the
-          // catch below as a failed login, and `null` means the account
-          // logged out while it was opening:
-          const database = await openAccountDatabaseOnce(
-            ai,
-            accountWalletInfo,
-            accountId
-          )
+          // Open the account database. `null` means the account logged out
+          // while it was opening. A device that cannot open one still logs
+          // in, so the user can always reach their keys:
+          const database = await openDatabase(input)
           if (database == null) return await stopUpdates
+          if (database.openError != null) {
+            log.error(
+              `Login: using ${database.storage} storage: ${String(
+                database.openError
+              )}`
+            )
+          }
+          logUnreadableTxs(database.driver, message => log.error(message))
+          for (const warning of database.openWarnings) {
+            log.warn(`Login: ${warning}`)
+          }
           if (database.reindexed.length > 0) {
-            log.warn(`Login: reindexed ${database.reindexed.join(', ')}`)
+            log(`Login: reindexed ${database.reindexed.join(', ')}`)
+          }
+
+          // A device that still has the wallet cache files moves them into
+          // the database, once. The database itself is the marker. The files
+          // are deleted afterwards, so they only move into one that lasts:
+          if (database.storage === 'file') {
+            await importWalletCacheFiles(ai, accountId, database.driver)
           }
 
           // Try the account boot cache. On a hit, seed Redux and emit
@@ -156,8 +190,11 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           // The loads below then overwrite the seeded state
           // authoritatively. On a miss (first login, corruption) or an
           // account with legacy Airbitz wallets (their infos cannot be
-          // cached), this is today's boot, unchanged:
-          const accountSeed = await loadAccountSeed(ai, database.driver)
+          // cached), the account is emitted once everything has loaded:
+          const accountSeed =
+            database.storage === 'none'
+              ? undefined
+              : await loadAccountSeed(ai, database.driver)
           if (accountSeed != null) {
             input.props.dispatch({
               type: 'ACCOUNT_CACHE_LOADED',
@@ -372,6 +409,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         if (saver == null) {
           const ai = toApiInput(input)
           const { accountId } = input.props
+          const database = findAccountDatabase(ai, accountId)
+          if (database == null || database.storage === 'none') return
           saver = makeAccountCacheSaver(
             input,
             () => getAccountDatabase(ai, accountId).driver
@@ -434,14 +473,9 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
   database(input: AccountInput) {
     return {
       async update() {
-        const ai = toApiInput(input)
-        const { accountId, accountState, log } = input.props
+        const { log } = input.props
         try {
-          await openAccountDatabaseOnce(
-            ai,
-            accountState.accountWalletInfo,
-            accountId
-          )
+          await openDatabase(input)
         } catch (error: unknown) {
           log.error(error)
         }
@@ -460,7 +494,9 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
    * Runs on a timer rather than on every write, because coverage is the point:
    * a hundred transactions arriving together want one pass, not a hundred.
    * Every pass is a no-op once the cache covers what is stored, so the steady
-   * state costs one cheap query.
+   * state costs one cheap query. While some amounts stay blank, passes that
+   * fill nothing get further apart, until a transaction changes. So do passes
+   * that fail, and only the first failure in a row is reported as an error.
    *
    * A periodic task runs its first pass the moment it starts, so it starts
    * only once the database is open. An open that fails is the login task's
@@ -468,35 +504,121 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
    */
   fiatFill(input: AccountInput) {
     let destroyed = false
-    const task = makePeriodicTask(
-      async () => {
-        if (destroyed) return
+    const missing = new Set<string>()
+
+    const lookupToken: TokenLookup = (pluginId, tokenId) => {
+      const { accountState, state } = input.props
+      if (tokenId != null) {
+        const token = accountState.allTokens[pluginId]?.[tokenId]
+        // Without a multiplier an amount has no value to show:
+        const multiplier = token?.denominations[0]?.multiplier
+        if (token == null || multiplier == null) return
+        return { currencyCode: token.currencyCode, multiplier }
+      }
+      const plugin = state.plugins.currency[pluginId]
+      if (plugin == null) return
+      const { currencyInfo } = plugin
+      return {
+        currencyCode: currencyInfo.currencyCode,
+        multiplier: getCurrencyMultiplier(
+          currencyInfo,
+          {},
+          currencyInfo.currencyCode
+        )
+      }
+    }
+
+    // Consecutive passes that failed, and that had nothing new to fill:
+    let failures = 0
+    let lastCause: string | undefined
+    let idlePasses = 0
+
+    function updateDelay(): void {
+      const { interval, maxInterval } = fiatFillConfig
+      const waits = Math.max(failures, idlePasses)
+      task.setDelay(Math.min(interval * 2 ** waits, maxInterval))
+    }
+
+    /** Fills until there is no progress to make, and says if there was any. */
+    async function fill(onError: (error: unknown) => void): Promise<boolean> {
+      let progress = false
+      // Passes run back to back while there is progress to make, so a long
+      // history does not wait out the interval between one and the next:
+      // eslint-disable-next-line no-unmodified-loop-condition -- `destroy` sets it
+      while (!destroyed) {
         const { accountId, io, state } = input.props
         const database = getAccountDatabase(toApiInput(input), accountId)
-        if (database.rateDriver == null) return
+        if (database.rateDriver == null) return progress
 
+        const missingBefore = missing.size
         const result = await fillFiatAmounts({
           driver: database.driver,
           rateDriver: database.rateDriver,
           fetch: io.fetch,
           server: state.ratesServer,
-          onError: error => input.props.onError(error)
+          lookupToken,
+          missing,
+          onError,
+          onFetch: () => database.fiatBackfill.set(true)
         })
+        // The account may have logged out during the pass:
+        if (destroyed) return progress
         if (result.changed.length > 0) database.changed(result.changed)
-      },
-      FIAT_FILL_INTERVAL,
-      { onError: error => input.props.onError(error) }
-    )
+        if (result.complete) database.fiatBackfill.set(false)
+
+        const advanced = result.rates > 0 || missing.size > missingBefore
+        progress = progress || advanced || result.changed.length > 0
+        if (result.complete || !advanced) return progress
+      }
+      return progress
+    }
+
+    const task = makePeriodicTask(async () => {
+      const errors: unknown[] = []
+      const progress = await fill(error => errors.push(error)).catch(
+        (error: unknown) => {
+          errors.push(error)
+          return false
+        }
+      )
+      if (destroyed) return
+
+      if (errors.length === 0) {
+        if (failures > 0) {
+          input.props.log.warn(
+            `Fiat rates: working again after ${failures} failures`
+          )
+        }
+        failures = 0
+        lastCause = undefined
+        idlePasses = progress ? 0 : idlePasses + 1
+      } else {
+        const cause = String(errors[0])
+        if (failures === 0) input.props.onError(errors[0])
+        else if (cause !== lastCause)
+          input.props.log.warn(`Fiat rates: ${cause}`)
+        lastCause = cause
+        ++failures
+      }
+      updateDelay()
+    }, fiatFillConfig.interval)
+
+    /** Goes back to the short interval, since there may be amounts to fill. */
+    function wake(): void {
+      if (destroyed || idlePasses === 0 || failures > 0) return
+      idlePasses = 0
+      updateDelay()
+      task.stop()
+      task.start({ wait: true })
+    }
 
     return {
       async update() {
-        const { accountId, accountState } = input.props
-        const database = await openAccountDatabaseOnce(
-          toApiInput(input),
-          accountState.accountWalletInfo,
-          accountId
-        ).catch(() => null)
-        if (database != null && !destroyed) task.start()
+        const database = await openDatabase(input).catch(() => null)
+        if (database != null && !destroyed) {
+          database.onChanged(wake)
+          task.start()
+        }
         return await stopUpdates
       },
       destroy() {
