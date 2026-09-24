@@ -230,13 +230,21 @@ export const userFiatAmount = (assetDoc: string): string =>
     ${assetDoc}, '$.metadata.exchangeAmount."' || ${DEFAULT_FIAT_SQL} || '"'
   )`
 
+/** True where one asset of either document says something about it. */
+const hasMetadata = (assetDoc: string): string =>
+  `(${['name', 'notes', 'category', 'bizId']
+    .map(field => `${assetDoc} ->> '$.metadata.${field}' IS NOT NULL`)
+    .join(' OR ')})`
+
 /**
  * Every asset a transaction touches, from both documents.
  *
  * The union matters. A token transfer moves the token but pays its fee in the
  * chain's own asset, so it produces a token row with an amount and no fee, and
  * a chain-asset row with a fee and no amount. Metadata adds a third source:
- * the user can annotate an asset the chain data has not arrived for yet.
+ * the user can annotate an asset the chain data has not arrived for yet. The
+ * plugin's own metadata counts as well, for an asset the user's document has
+ * none for, since `mergeTxMeta` shows it to readers then.
  *
  * `max()` picks the one non-NULL contribution per column, since each source
  * row fills exactly one of them.
@@ -274,14 +282,21 @@ function assetRows(scope?: ReindexScope): string {
        ${chainWhere}
       UNION ALL
       SELECT m.wallet_id, m.txid, key, NULL, NULL,
-             CASE WHEN value ->> '$.metadata.name'     IS NOT NULL
-                    OR value ->> '$.metadata.notes'    IS NOT NULL
-                    OR value ->> '$.metadata.category' IS NOT NULL
-                    OR value ->> '$.metadata.bizId'    IS NOT NULL
-                  THEN 1 ELSE 0 END,
+             CASE WHEN ${hasMetadata('value')} THEN 1 ELSE 0 END,
              ${userFiatAmount('value')}
         FROM tx_meta m, json_each(m.doc, '$.tokens')
        ${metaWhere}
+      UNION ALL
+      SELECT c.wallet_id, c.txid, asset.key, NULL, NULL, 1, NULL
+        FROM tx_chain c, json_each(c.doc, '$.tokenData') asset
+       ${chainWhere === '' ? 'WHERE' : `${chainWhere} AND`}
+             ${hasMetadata('asset.value')}
+         AND NOT EXISTS (
+           SELECT 1 FROM tx_meta m, json_each(m.doc, '$.tokens') user
+            WHERE m.wallet_id = c.wallet_id AND m.txid = c.txid
+              AND user.key = asset.key
+              AND user.value -> '$.metadata' IS NOT NULL
+         )
     )
     GROUP BY wallet_id, txid, token_id`
 }
@@ -299,6 +314,7 @@ const assetKeys = (scope: ReindexScope): string => {
        WHERE c.wallet_id = ${scope.wallet} AND c.txid = ${scope.txid}`
   return `${chainKeys('$.nativeAmounts')}
       UNION ALL ${chainKeys('$.networkFees')}
+      UNION ALL ${chainKeys('$.tokenData')} AND ${hasMetadata('value')}
       UNION ALL
       SELECT key FROM tx_meta m, json_each(m.doc, '$.tokens')
        WHERE m.wallet_id = ${scope.wallet} AND m.txid = ${scope.txid}`

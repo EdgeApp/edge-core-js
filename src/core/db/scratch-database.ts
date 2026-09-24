@@ -4,6 +4,11 @@ import { prepareDatabase } from './db-open'
 import { ensureOwnerPrefix } from './plugin-tables'
 import { makeTxDatabase } from './tx-database-api'
 
+export const scratchDatabaseHooks = {
+  /** Test hook: runs once the file is open; throwing fails the open. */
+  afterOpen: undefined as (() => void) | undefined
+}
+
 /**
  * Throwaway storage, for a wallet that is not the user's.
  *
@@ -35,22 +40,24 @@ export async function makeScratchDatabase(
 
   const driver = await makeSqlDriver(name, io.random(32))
   try {
+    scratchDatabaseHooks.afterOpen?.()
     await prepareDatabase(driver)
     const prefix = await ensureOwnerPrefix(driver, 'wallet', walletId, pluginId)
     const database = makeTxDatabase({ driver, walletId, pluginId, prefix })
 
-    return {
-      ...database,
-      async close() {
+    // Added to the handle rather than to a copy of it: `defineTables` puts
+    // each table on the object `makeTxDatabase` returned.
+    return Object.assign(database, {
+      async close(): Promise<void> {
         await driver.close()
         if (deleteSqlDatabase != null) await deleteSqlDatabase(name)
       }
-    }
+    })
   } catch (error) {
     await driver.close().catch(() => undefined)
     if (deleteSqlDatabase != null) {
       await deleteSqlDatabase(name).catch(() => undefined)
     }
-    throw error
+    throw new Error(`Cannot open a scratch database: ${String(error)}`)
   }
 }

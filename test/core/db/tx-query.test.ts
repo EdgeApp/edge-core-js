@@ -774,6 +774,46 @@ describe('query metadata', function () {
     }
   })
 
+  it('filters on the metadata a reader is shown', async function () {
+    const driver = await makeDb([
+      makeTx({ txid: 'none' }),
+      makeTx({
+        txid: 'engine',
+        tokenData: new Map([[null, { metadata: { name: 'From the chain' } }]])
+      }),
+      // The engine knows this one by an asset it reports no amount for:
+      makeTx({
+        txid: 'other',
+        tokenData: new Map([['usdc', { metadata: { notes: 'Mint' } }]])
+      }),
+      makeTx({
+        txid: 'cleared',
+        tokenData: new Map([[null, { metadata: { name: 'From the chain' } }]])
+      })
+    ])
+    const filter = async (hasMetadata: boolean): Promise<string[]> =>
+      (await txids(driver, { hasMetadata, tokenIds: [null] })).sort((a, b) =>
+        a.localeCompare(b)
+      )
+    try {
+      // A user's document that says nothing replaces what the engine said:
+      const cleared = file({
+        txid: 'cleared',
+        tokens: { '': { metadata: {} } }
+      })
+      await saveTxMetas(driver, 'W1', {}, [{ txid: 'cleared', file: cleared }])
+
+      expect(await filter(true)).deep.equals(['engine'])
+      expect(await filter(false)).deep.equals(['cleared', 'none', 'other'])
+      expect(await txids(driver, { hasMetadata: true })).has.members([
+        'engine',
+        'other'
+      ])
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('reports the date it sorted on', async function () {
     const driver = await makeDb([makeTx({ date: '2024-06-01T12:00:00.000Z' })])
     try {

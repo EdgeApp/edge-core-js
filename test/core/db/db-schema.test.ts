@@ -42,6 +42,7 @@ interface ChainDoc {
   isSend?: boolean
   nativeAmounts?: { [tokenKey: string]: string }
   networkFees?: { [tokenKey: string]: string }
+  tokenData?: { [tokenKey: string]: object }
 }
 
 function putChain(db: Db, walletId: string, txid: string, doc: ChainDoc): void {
@@ -216,6 +217,26 @@ describe('transaction schema', function () {
         tokens: { '': { metadata: {} } }
       })
       expect(assets(db)[0].has_metadata).equals(0)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('follows engine metadata as it comes and goes', function () {
+    const db = makeDb()
+    try {
+      const nativeAmounts = { '': '-100' }
+      const tokenData = { abc: { metadata: { name: 'Mint' } } }
+      putChain(db, 'W1', 'tx1', { nativeAmounts, tokenData })
+      const flags = (): unknown[] =>
+        assets(db).map(row => [row.token_id, row.has_metadata])
+      expect(flags()).deep.equals([
+        ['', 0],
+        ['abc', 1]
+      ])
+
+      putChain(db, 'W1', 'tx1', { nativeAmounts })
+      expect(flags()).deep.equals([['', 0]])
     } finally {
       db.close()
     }

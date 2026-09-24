@@ -37,6 +37,7 @@ import {
 } from '../../storage/storage-selectors'
 import { asIntegerString } from './currency-wallet-cleaners'
 import {
+  findShownAssets,
   findStaleConfirmations,
   readTxEvents,
   TxEventKey
@@ -62,21 +63,21 @@ import { uniqueStrings } from './enabled-tokens'
 let throttleRateLimitMs = 5000
 
 /**
- * Wraps a transaction-accepting callback with throttling logic.
+ * Wraps a callback that takes transactions, or their ids, with throttling.
  * Returns a function that can be called at high frequency, and batches its
  * inputs to only call the real callback every 5 seconds.
  */
-export function makeThrottledTxCallback(
+export function makeThrottledTxCallback<T = EdgeTransaction>(
   input: { props: { log: (message: string) => void; walletId: string } },
-  callback: (txArray: EdgeTransaction[]) => void
-): (txs: EdgeTransaction[]) => void {
+  callback: (txArray: T[]) => void
+): (txs: T[]) => void {
   const { log, walletId } = input.props
 
   let delayCallback = false
   let lastCallbackTime = 0
-  let pendingTxs: EdgeTransaction[] = []
+  let pendingTxs: T[] = []
 
-  return (txArray: EdgeTransaction[]) => {
+  return (txArray: T[]) => {
     if (delayCallback) {
       log(`throttledTxCallback delay, walletId: ${walletId}`)
       pendingTxs.push(...txArray)
@@ -139,6 +140,61 @@ export function walletQueue(input: CurrencyWalletInput): TxWriteQueue {
       walletId
     })
   })
+}
+
+/**
+ * Tells a wallet's listeners about metadata that reached the database from a
+ * file, rather than from an engine or an edit.
+ *
+ * A list that was read before the rows arrived shows those transactions with
+ * no name or note, and it only listens to its wallet. The transactions are
+ * read once the throttle lets the event go, so one that waited cannot replace
+ * a newer edit.
+ */
+export function makeMetadataReporter(
+  input: CurrencyWalletInput
+): (txids: string[]) => void {
+  // Captured now, since the wallet's state is gone after a logout:
+  const { accountId, currencyInfo, pluginId } = input.props.walletState
+
+  async function report(txids: string[]): Promise<void> {
+    const database = findAccountDatabase(input, accountId)
+    if (database == null) return
+    const { driver } = database
+
+    const allTokens = input.props.state.accounts[accountId].allTokens[pluginId]
+    const keys: TxEventKey[] = []
+    for (const { txid, tokenId } of await findShownAssets(
+      input,
+      driver,
+      txids
+    )) {
+      const { currencyCode } =
+        tokenId == null ? currencyInfo : allTokens[tokenId] ?? {}
+      // Nothing can list a token the account does not know:
+      if (currencyCode == null) continue
+      keys.push({ txid, tokenId, currencyCode, isNew: false })
+    }
+    if (keys.length === 0) return
+
+    const { changed } = await readTxEvents(input, driver, keys)
+    const walletApi = input.props.walletOutput?.walletApi
+    if (walletApi != null && changed.length > 0) {
+      emit(walletApi, 'transactionsChanged', changed)
+    }
+  }
+
+  const throttledReport = makeThrottledTxCallback<string>(input, txids => {
+    report([...new Set(txids)]).catch((error: unknown) => {
+      // A logout closes the database under a read, which is not an error:
+      if (findAccountDatabase(input, accountId) == null) return
+      input.props.onError(error)
+    })
+  })
+
+  return txids => {
+    if (txids.length > 0) throttledReport(txids)
+  }
 }
 
 /**
@@ -522,7 +578,11 @@ export function makeCurrencyWalletCallbacks(
 /**
  * Monitors a currency wallet for changes and fires appropriate callbacks.
  */
-export function watchCurrencyWallet(input: CurrencyWalletInput): void {
+export function watchCurrencyWallet(
+  input: CurrencyWalletInput,
+  /** Called with the transactions whose metadata a sync changed. */
+  reportMetadata: (txids: string[]) => void
+): void {
   const { walletId } = input.props
 
   let lastChanges: string[]
@@ -539,7 +599,7 @@ export function watchCurrencyWallet(input: CurrencyWalletInput): void {
     try {
       if (changes !== lastChanges) {
         lastChanges = changes
-        const reloaded = await reloadWalletFiles(input, changes)
+        const reloaded = await reloadWalletFiles(input, changes, reportMetadata)
         copied = copied && reloaded
       } else if (status !== lastStatus) {
         // A sync that brought nothing is still a chance to retry a write:

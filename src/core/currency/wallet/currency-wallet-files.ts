@@ -1354,7 +1354,9 @@ export function changedTxidHashes(changes: string[]): string[] {
  */
 export async function reloadWalletFiles(
   input: CurrencyWalletInput,
-  changes: string[]
+  changes: string[],
+  /** Called with the transactions whose metadata changed. */
+  reportMetadata: (txids: string[]) => void
 ): Promise<boolean> {
   if (changes.includes(TOKENS_FILE) || changes.includes(LEGACY_TOKENS_FILE)) {
     await loadTokensFile(input)
@@ -1377,6 +1379,7 @@ export async function reloadWalletFiles(
   // no file can be newer than, and which `flushDirtyTxMeta` below writes
   // out instead:
   const changed = changedTxidHashes(changes)
+  const changedTxids: string[] = []
   let copied = true
   if (changed.length > 0) {
     // In the queue, or an edit saved between the read and the write would
@@ -1391,18 +1394,20 @@ export async function reloadWalletFiles(
       }
       logTxFileErrors(input, fileErrors)
       if (fileErrors.length > 0) copied = false
-      const mirrored = await mirrorTxMeta(
-        input,
-        Object.keys(files).map(txidHash => ({
-          txid: files[txidHash].txid,
-          file: files[txidHash]
-        }))
-      )
-      if (!mirrored) copied = false
+      const writes = Object.keys(files).map(txidHash => ({
+        txid: files[txidHash].txid,
+        file: files[txidHash]
+      }))
+      if (await mirrorTxMeta(input, writes)) {
+        changedTxids.push(...writes.map(write => write.txid))
+      } else {
+        copied = false
+      }
     })
   }
 
   await loadAddressFiles(input)
   await flushDirtyTxMeta(input).catch(error => input.props.onError(error))
+  reportMetadata(changedTxids)
   return copied
 }

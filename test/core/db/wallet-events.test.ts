@@ -1138,12 +1138,21 @@ describe('wallet events', function () {
       await otherWallet.sync()
       await otherAccount.logout()
 
+      // Let the events for the edits above go out first:
+      await new Promise(resolve => setTimeout(resolve, 100))
+      fixture.events.length = 0
       await wallet.sync()
       await waitFor(
         async () => (await metaRow(account, wallet.id, 'x'))?.name === 'X2',
         'the synced edit'
       )
       expect(await readRow('y')).deep.equals(yBefore)
+
+      // A list on screen listens to its wallet, and hears about it:
+      await waitFor(
+        () => lastEventFor(fixture.events, 'x')?.metadata?.name === 'X2',
+        'the wallet event'
+      )
     } finally {
       await account.logout()
     }
@@ -1156,6 +1165,8 @@ describe('one-shot metadata mirror', function () {
     txMetaMirrorConfig.beforeChunk = undefined
     fakeWorldTestConfig.failWrite = undefined
     fakeWorldTestConfig.onRead = undefined
+    fakePluginTestConfig.engineGate = undefined
+    accountCacheSaverConfig.throttleMs = 5000
   })
 
   /**
@@ -1185,11 +1196,21 @@ describe('one-shot metadata mirror', function () {
       })
     }
     await wallet.sync()
+    // The settings are saved, and the next engine would report from them:
+    await first.changeSettings({ txs: {} })
+    // Let the wallet cache save, so a login can show it with no engine:
+    await new Promise(resolve => setTimeout(resolve, 200))
 
     // Forget every row, as a new database would:
     const { driver } = await findTestDatabase(account)
     await driver.exec([
       { sql: 'DELETE FROM tx_meta WHERE wallet_id = ?', params: [wallet.id] },
+      // An edit goes back through the engine's report, which stores it too:
+      {
+        sql: `UPDATE tx_chain SET doc = jsonb_set(doc, '$.tokenData', jsonb('{}'))
+               WHERE wallet_id = ?`,
+        params: [wallet.id]
+      },
       {
         sql: 'UPDATE wallet SET meta_hash = NULL WHERE wallet_id = ?',
         params: [wallet.id]
@@ -1247,6 +1268,43 @@ describe('one-shot metadata mirror', function () {
     await new Promise(resolve => setTimeout(resolve, 100))
     expect(chunks).deep.equals([])
     await again.account.logout()
+  })
+
+  it('tells a list it was read before the names arrived', async function () {
+    this.timeout(15000)
+    accountCacheSaverConfig.throttleMs = 50
+    const { world } = await makeDeviceWithFiles()
+
+    // The wallet shows from its cache, and nothing is copied yet:
+    const engineGate = createEngineGate()
+    fakePluginTestConfig.engineGate = engineGate.gate
+    txMetaMirrorConfig.chunkSize = 1
+    const next = await setup(world, 'phone')
+    try {
+      const page = await next.wallet.getTransactions({ tokenId: null })
+      expect(page.map(tx => tx.metadata?.name)).deep.equals([
+        undefined,
+        undefined,
+        undefined
+      ])
+
+      // The engine reports none of them again:
+      engineGate.release()
+      const txids = ['m1', 'm2', 'm3']
+      await waitFor(
+        () => txids.every(txid => lastEventFor(next.events, txid) != null),
+        'the wallet events'
+      )
+      for (const txid of txids) {
+        const tx = lastEventFor(next.events, txid)
+        expect(tx?.metadata?.name).equals(`Name ${txid}`)
+        expect(tx?.metadata?.notes).equals(`Notes ${txid}`)
+        expect(tx?.tokenId).equals(null)
+      }
+    } finally {
+      engineGate.release()
+      await next.account.logout()
+    }
   })
 
   it('comes back for a file the disk would not read', async function () {

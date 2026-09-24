@@ -120,6 +120,29 @@ export async function countTxsInDatabase(
   return row?.count ?? 0
 }
 
+/** The assets of these transactions that a wallet's lists can show. */
+export async function findShownAssets(
+  input: CurrencyWalletInput,
+  driver: EdgeSqlDriver,
+  txids: string[]
+): Promise<Array<{ txid: string; tokenId: EdgeTokenId }>> {
+  const out: Array<{ txid: string; tokenId: EdgeTokenId }> = []
+  for (let start = 0; start < txids.length; start += MAX_LIMIT) {
+    const chunk = txids.slice(start, start + MAX_LIMIT)
+    const rows = await driver.query<{ txid: string; token_id: string }>(
+      `SELECT txid, token_id
+         FROM tx_asset_idx
+        WHERE wallet_id = ? AND txid IN (${chunk.map(() => '?').join(', ')})
+          AND has_chain = 1 AND native_amount_key IS NOT NULL`,
+      [input.props.walletId, ...chunk]
+    )
+    for (const { txid, token_id: tokenKey } of rows) {
+      out.push({ txid, tokenId: tokenKey === '' ? null : tokenKey })
+    }
+  }
+  return out
+}
+
 /** A confirmation a reader holds, which a later height can make wrong. */
 interface ShownConfirmation {
   blockHeight: number
