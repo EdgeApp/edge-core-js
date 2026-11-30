@@ -2138,11 +2138,14 @@ export interface EdgeAccount {
    * the account's own repo.
    *
    * With `create`, a missing app login or repo is created, under the
-   * logged-in app's login, which outside duress mode must be the login
-   * this session holds the key for. In duress mode the app ID becomes
-   * `<appId>.duress`, under the duress login however the session
-   * logged in, so the duress account opens its own, separate repo,
-   * which starts empty, and never the real one.
+   * logged-in app's login, which must be the login this session holds
+   * the key for.
+   *
+   * In duress mode this always rejects, with or without `create` and
+   * for every app ID, including the logged-in app's own, exactly as it
+   * does for an app that was never set up. It opens, creates and syncs
+   * nothing, so a duress account never reaches another app's repo,
+   * real or duress.
    *
    * A repo an earlier login on this context left mounted syncs before
    * the first open of a session returns. Once opened, the repo syncs

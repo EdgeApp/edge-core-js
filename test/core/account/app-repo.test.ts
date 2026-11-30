@@ -51,6 +51,13 @@ function findDumps(node: LoginDump, appId: string): LoginDump[] {
   return out
 }
 
+/** How many logins a server dump holds, the root included. */
+function countLogins(node: LoginDump): number {
+  let out = 1
+  for (const child of node.children ?? []) out += countLogins(child)
+  return out
+}
+
 /** The root login, as the fake server holds it. */
 async function dumpServerTree(
   world: EdgeFakeWorld,
@@ -285,7 +292,96 @@ describe('openAppRepo', function () {
     expect(again.id).equals(repo.id)
   })
 
-  it('opens a separate, empty repo in duress mode', async function () {
+  it('refuses every open in duress mode, as for an app never set up', async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const context = await world.makeEdgeContext(edgeOptions)
+    const account = await makeUser(context, 'alice')
+    const missing = `Error: No login for app ${VAULT} under this account`
+    await expectRejection(account.openAppRepo(VAULT), missing)
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    const before = countLogins(await dumpServerTree(world, account))
+    await account.logout()
+
+    const duressAccount = await context.loginWithPIN('alice', '0000')
+    expect(duressAccount.isDuressAccount).equals(true)
+    await expectRejection(duressAccount.openAppRepo(VAULT), missing)
+    await expectRejection(
+      duressAccount.openAppRepo(VAULT, { create: true }),
+      missing
+    )
+
+    // No server call: offline, the refusal is the same, not a
+    // network error:
+    await world.goOffline()
+    await expectRejection(
+      duressAccount.openAppRepo(VAULT, { create: true }),
+      missing
+    )
+    await world.goOffline(false)
+    await duressAccount.logout()
+
+    const mainAccount = await context.loginWithPIN('alice', '1111')
+    const tree = await dumpServerTree(world, mainAccount)
+    expect(countLogins(tree)).equals(before)
+    expect(findDumps(tree, VAULT)).has.length(0)
+    expect(findDumps(tree, `${VAULT}.duress`)).has.length(0)
+  })
+
+  it('refuses in duress mode when the app has its own duress login', async function () {
+    this.timeout(30000)
+    const world = await makeFakeEdgeWorld([], quiet)
+    const edgeContext = await world.makeEdgeContext(edgeOptions)
+    const account = await makeUser(edgeContext, 'alice')
+
+    // The vault app sets up its own duress PIN, so it has its own
+    // `.duress` login:
+    const vaultContext = await world.makeEdgeContext({
+      apiKey: '',
+      appId: VAULT
+    })
+    const vaultAccount = await edgeLogin(vaultContext, account)
+    await vaultAccount.changePin({ pin: '0000', forDuressAccount: true })
+    await vaultAccount.logout()
+
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    const before = countLogins(await dumpServerTree(world, account))
+    expect(
+      findDumps(await dumpServerTree(world, account), `${VAULT}.duress`)
+    ).has.length(1)
+    await account.logout()
+
+    // Edge's duress session never reaches the vault's duress repo:
+    const duressAccount = await edgeContext.loginWithPIN('alice', '0000')
+    expect(duressAccount.isDuressAccount).equals(true)
+    const missing = `Error: No login for app ${VAULT} under this account`
+    await expectRejection(duressAccount.openAppRepo(VAULT), missing)
+    await expectRejection(
+      duressAccount.openAppRepo(VAULT, { create: true }),
+      missing
+    )
+    await duressAccount.logout()
+
+    // The vault's duress session never reaches anything, its own
+    // account's repo included:
+    const vaultDuress = await vaultContext.loginWithPIN('alice', '0000')
+    expect(vaultDuress.isDuressAccount).equals(true)
+    await expectRejection(
+      vaultDuress.openAppRepo(VAULT, { create: true }),
+      missing
+    )
+    await expectRejection(
+      vaultDuress.openAppRepo(OTHER, { create: true }),
+      `Error: No login for app ${OTHER} under this account`
+    )
+    await vaultDuress.logout()
+
+    const mainAccount = await edgeContext.loginWithPIN('alice', '1111')
+    const tree = await dumpServerTree(world, mainAccount)
+    expect(countLogins(tree)).equals(before)
+    expect(findDumps(tree, `${VAULT}.duress`)).has.length(1)
+  })
+
+  it('refuses in duress mode though the real repo exists', async function () {
     const world = await makeFakeEdgeWorld([], quiet)
     const context = await world.makeEdgeContext(edgeOptions)
     const account = await makeUser(context, 'alice')
@@ -293,59 +389,30 @@ describe('openAppRepo', function () {
     await real.disklet.setText('items/one.json', 'secret')
     await real.sync()
     await account.changePin({ pin: '0000', forDuressAccount: true })
+    const before = countLogins(await dumpServerTree(world, account))
     await account.logout()
 
     const duressAccount = await context.loginWithPIN('alice', '0000')
     expect(duressAccount.isDuressAccount).equals(true)
-    const duress = await duressAccount.openAppRepo(VAULT, { create: true })
-    expect(duress.type).equals(`account-repo:${VAULT}.duress`)
-    expect(duress.id).not.equals(real.id)
-    expect(await duress.disklet.list()).deep.equals({})
+    const missing = `Error: No login for app ${VAULT} under this account`
+    await expectRejection(duressAccount.openAppRepo(VAULT), missing)
+    await expectRejection(
+      duressAccount.openAppRepo(VAULT, { create: true }),
+      missing
+    )
     await duressAccount.logout()
 
+    // Normal mode is unchanged:
     const mainAccount = await context.loginWithPIN('alice', '1111')
     expect(mainAccount.isDuressAccount).equals(false)
     const reopened = await mainAccount.openAppRepo(VAULT)
     expect(reopened.id).equals(real.id)
-    expect(reopened.id).not.equals(duress.id)
+    expect(await reopened.disklet.getText('items/one.json')).equals('secret')
 
-    // The duress app login sits under the duress login, not the root:
     const tree = await dumpServerTree(world, mainAccount)
-    const [duressLogin] = findDumps(tree, '.duress')
-    expect(findDumps(duressLogin, `${VAULT}.duress`)).has.length(1)
-    expect(
-      (tree.children ?? []).filter(child => child.appId === `${VAULT}.duress`)
-    ).has.length(0)
-  })
-
-  it('creates the duress repo from a key login with the main key', async function () {
-    const world = await makeFakeEdgeWorld([], quiet)
-    const context = await world.makeEdgeContext(edgeOptions)
-    const account = await makeUser(context, 'alice')
-    const mainKey = await account.getLoginKey()
-    await account.changePin({ pin: '0000', forDuressAccount: true })
-    await account.logout()
-    await (await context.loginWithPIN('alice', '0000')).logout()
-
-    // The session key is the root's, but the active login is the duress
-    // login:
-    const keyAccount = await context.loginWithKey('alice', mainKey)
-    expect(keyAccount.isDuressAccount).equals(true)
-    const duress = await keyAccount.openAppRepo(VAULT, { create: true })
-    expect(duress.type).equals(`account-repo:${VAULT}.duress`)
-    await keyAccount.logout()
-
-    // A duress PIN session reaches the same login:
-    const pinAccount = await context.loginWithPIN('alice', '0000')
-    expect(pinAccount.isDuressAccount).equals(true)
-    expect((await pinAccount.openAppRepo(VAULT)).id).equals(duress.id)
-    await pinAccount.logout()
-
-    const mainAccount = await context.loginWithPIN('alice', '1111')
-    const tree = await dumpServerTree(world, mainAccount)
-    const [duressLogin] = findDumps(tree, '.duress')
-    expect(findDumps(duressLogin, `${VAULT}.duress`)).has.length(1)
-    expect(findDumps(tree, `${VAULT}.duress`)).has.length(1)
+    expect(countLogins(tree)).equals(before)
+    expect(findDumps(tree, VAULT)).has.length(1)
+    expect(findDumps(tree, `${VAULT}.duress`)).has.length(0)
   })
 
   it('never reaches a sibling app from a child-app account', async function () {
@@ -587,8 +654,7 @@ describe('openAppRepo', function () {
     })
   })
 
-  it('PIN-logs in to the logins the open created', async function () {
-    this.timeout(30000)
+  it('PIN-logs in to the login the open created', async function () {
     const world = await makeFakeEdgeWorld([], quiet)
     const edgeContext = await world.makeEdgeContext(edgeOptions)
     const vaultContext = await world.makeEdgeContext({
@@ -604,25 +670,6 @@ describe('openAppRepo', function () {
     await (await vaultContext.loginWithPassword('dave', PASSWORD)).logout()
     const davePin = await vaultContext.loginWithPIN('dave', '1111')
     expect(davePin.id).equals(daveRepo.id)
-    await davePin.logout()
-
-    // The duress app login turns on that app's duress PIN:
-    const erin = await makeUser(edgeContext, 'erin')
-    const realRepo = await erin.openAppRepo(VAULT, { create: true })
-    await erin.changePin({ pin: '0000', forDuressAccount: true })
-    await erin.logout()
-    const erinDuress = await edgeContext.loginWithPIN('erin', '0000')
-    const duressRepo = await erinDuress.openAppRepo(VAULT, { create: true })
-    await erinDuress.logout()
-
-    await (await vaultContext.loginWithPassword('erin', PASSWORD)).logout()
-    const vaultDuress = await vaultContext.loginWithPIN('erin', '0000')
-    expect(vaultDuress.isDuressAccount).equals(true)
-    expect(vaultDuress.id).equals(duressRepo.id)
-    await vaultDuress.logout()
-    const vaultMain = await vaultContext.loginWithPIN('erin', '1111')
-    expect(vaultMain.isDuressAccount).equals(false)
-    expect(vaultMain.id).equals(realRepo.id)
   })
 
   it('reopens a held repo offline, but never creates', async function () {

@@ -108,22 +108,19 @@ export async function openAppRepo(
   }
 
   const accountState = getAccountState(ai, accountId)
-  const isDuress = accountState.activeAppId.endsWith('.duress')
-  const targetAppId = isDuress ? `${appId}.duress` : appId
-  const rootKey = base58.stringify(accountState.stashTree.loginId)
 
+  // Duress mode reaches no app repo, not even its own account's, and
+  // refuses exactly as an app that was never set up does, before it
+  // touches the login tree or the server:
+  if (accountState.activeAppId.endsWith('.duress')) {
+    throw new Error(`No login for app ${appId} under this account`)
+  }
+
+  const rootKey = base58.stringify(accountState.stashTree.loginId)
   return await runQueued(
     openQueues,
     rootKey,
-    async () =>
-      await openQueuedAppRepo(
-        ai,
-        accountId,
-        appId,
-        targetAppId,
-        isDuress,
-        create
-      )
+    async () => await openQueuedAppRepo(ai, accountId, appId, create)
   )
 }
 
@@ -149,16 +146,11 @@ async function openQueuedAppRepo(
   ai: ApiInput,
   accountId: string,
   appId: string,
-  targetAppId: string,
-  isDuress: boolean,
   create: boolean
 ): Promise<EdgeAppRepo> {
   const { sessionKey, login } = getAccountState(ai, accountId)
-  // In duress mode the active login is the duress login, so the
-  // `<appId>.duress` login is looked up and created under it, however
-  // the session logged in:
   const parentId = login.loginId
-  const accountType = makeAccountType(targetAppId)
+  const accountType = makeAccountType(appId)
 
   // Refresh, so a login another device created is found, not duplicated:
   let refreshError: unknown
@@ -170,7 +162,7 @@ async function openQueuedAppRepo(
 
   // Find:
   let stashTree = getAccountState(ai, accountId).stashTree
-  const search = findAppLogin(stashTree, parentId, targetAppId)
+  const search = findAppLogin(stashTree, parentId, appId)
   let target = search.type === 'found' ? search.stash : undefined
   let walletInfo =
     target == null
@@ -186,36 +178,24 @@ async function openQueuedAppRepo(
       if (search.type === 'unreachable' || !create) {
         throw new Error(`No login for app ${appId} under this account`)
       }
-      if (!isDuress && !verifyData(parentId, sessionKey.loginId)) {
+      if (!verifyData(parentId, sessionKey.loginId)) {
         throw new Error(`This session cannot create a login for app ${appId}`)
       }
     } else if (!create) {
       throw new Error(`No storage repo for app ${appId}`)
     }
 
-    // A key login with the main login's key holds the root's key, not
-    // the duress login's, so duress mode creates with the duress
-    // login's own key, which that key reaches:
-    const createKey = isDuress
-      ? decryptChildKey(stashTree, sessionKey, parentId)
-      : sessionKey
-
-    // Only the creating key's own stash has a PIN box that key can
+    // Only the session key's own stash has a PIN box that key can
     // decrypt, and the new login's PIN ID derives from the root's
     // username:
-    const { stash: createStash } = getStashById(ai, createKey.loginId)
-    const createView: LoginStash = {
-      ...createStash,
+    const { stash: sessionStash } = getStashById(ai, sessionKey.loginId)
+    const sessionView: LoginStash = {
+      ...sessionStash,
       username: stashTree.username
     }
-    stashTree = await ensureAccountExists(
-      ai,
-      createView,
-      createKey,
-      targetAppId
-    )
+    stashTree = await ensureAccountExists(ai, sessionView, sessionKey, appId)
 
-    const again = findAppLogin(stashTree, parentId, targetAppId)
+    const again = findAppLogin(stashTree, parentId, appId)
     target = again.type === 'found' ? again.stash : undefined
     walletInfo =
       target == null
