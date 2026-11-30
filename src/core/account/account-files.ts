@@ -3,6 +3,7 @@ import { base64 } from 'rfc4648'
 
 import { EdgeWalletInfo, EdgeWalletStates } from '../../types/types'
 import { makeJsonFile } from '../../util/file-helpers'
+import { runQueued } from '../../util/promise'
 import { makeKeyInfo } from '../login/keys'
 import { wasEdgeStorageKeys } from '../login/storage-keys'
 import { ApiInput } from '../root-pixie'
@@ -36,21 +37,7 @@ async function withSettingsFileQueue<T>(
   accountId: string,
   task: () => Promise<T>
 ): Promise<T> {
-  const prev = settingsWriteQueues.get(accountId) ?? Promise.resolve()
-  const out = prev.then(task)
-  const tail = out.then(
-    () => undefined,
-    () => undefined
-  )
-  settingsWriteQueues.set(accountId, tail)
-  tail
-    .then(() => {
-      if (settingsWriteQueues.get(accountId) === tail) {
-        settingsWriteQueues.delete(accountId)
-      }
-    })
-    .catch(() => undefined)
-  return await out
+  return await runQueued(settingsWriteQueues, accountId, task)
 }
 
 interface LoadedWalletList {

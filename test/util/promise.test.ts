@@ -1,7 +1,7 @@
 import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
-import { fuzzyTimeout } from '../../src/util/promise'
+import { fuzzyTimeout, runQueued } from '../../src/util/promise'
 import { snooze } from '../../src/util/snooze'
 import { expectRejection } from '../expect-rejection'
 
@@ -45,5 +45,45 @@ describe('promise', function () {
       results: [20],
       errors: [error]
     })
+  })
+
+  it('runQueued runs one key at a time', async function () {
+    const queues = new Map<string, Promise<unknown>>()
+    const order: string[] = []
+    let releaseFirst: () => void = () => {}
+
+    const first = runQueued(queues, 'k', async () => {
+      order.push('first start')
+      await new Promise<void>(resolve => {
+        releaseFirst = resolve
+      })
+      order.push('first end')
+      throw new Error('boom')
+    })
+    const second = runQueued(queues, 'k', async () => {
+      order.push('second start')
+      return 2
+    })
+    const other = runQueued(queues, 'j', async () => {
+      order.push('other')
+      return 'j'
+    })
+
+    await snooze(10)
+    expect(order).deep.equals(['first start', 'other'])
+    expect(await other).equals('j')
+
+    releaseFirst()
+    await expectRejection(first, 'Error: boom')
+    expect(await second).equals(2)
+    expect(order).deep.equals([
+      'first start',
+      'other',
+      'first end',
+      'second start'
+    ])
+
+    await snooze(0)
+    expect(queues.size).equals(0)
   })
 })
