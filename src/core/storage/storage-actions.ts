@@ -60,9 +60,10 @@ export async function addStorageWallet(
  * folder before its network round trip and deletes those paths after
  * it, so two in-flight syncs on one repo could double-upload or drop
  * a write that landed between them. Every caller funnels through
- * here (the boot's `addStorageWallet`, the periodic timers, and the
- * user-facing `sync()` methods), so overlapping requests simply run
- * one after the other.
+ * here (among them the boot's `addStorageWallet`, the periodic timers,
+ * the user-facing `sync()` methods, and `openAppRepo`'s first-sync
+ * retry and catch-up), so overlapping requests simply run one after
+ * the other.
  */
 const storageSyncQueues = new Map<string, Promise<unknown>>()
 
