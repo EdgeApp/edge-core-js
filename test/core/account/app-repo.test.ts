@@ -1067,4 +1067,93 @@ describe('openAppRepo', function () {
     const tree = await dumpServerTree(world, account)
     expect(findDumps(tree, 'com.example.missing')).has.length(0)
   })
+
+  describe('a repo this device synced in an earlier run', function () {
+    afterEach(function () {
+      fakeServerTestConfig.holdSync = undefined
+    })
+
+    /**
+     * Device A makes the repo and a file. The dump carries both into a
+     * new world, whose contexts start with the repo synced on disk but
+     * not mounted, as an app launch finds it.
+     */
+    async function makeSyncedDisk(): Promise<{
+      world: EdgeFakeWorld
+      repoId: string
+      syncKey: string
+    }> {
+      const world = await makeFakeEdgeWorld([fakeUser], quiet)
+      const accountA = await pinLogin(await world.makeEdgeContext(edgeOptions))
+      const repoA = await accountA.openAppRepo(VAULT, { create: true })
+      await repoA.disklet.setText('one.txt', 'from A')
+      await repoA.sync()
+      const syncKey = await syncKeyOf(accountA, repoA.id)
+      const user = await world.dumpFakeUser(accountA)
+      return {
+        world: await makeFakeEdgeWorld([user], quiet),
+        repoId: repoA.id,
+        syncKey
+      }
+    }
+
+    it('opens offline from disk and reports its sync', async function () {
+      const { world, repoId } = await makeSyncedDisk()
+      const context = await world.makeEdgeContext(edgeOptions)
+      const account = await pinLogin(context)
+      // Let the boot's sync of the account's own repo finish online:
+      await account.sync()
+      const errors: unknown[] = []
+      context.on('error', error => errors.push(error))
+
+      await world.goOffline()
+      const repo = await account.openAppRepo(VAULT)
+      expect(repo.id).equals(repoId)
+      expect(await repo.disklet.getText('one.txt')).equals('from A')
+      for (const end = Date.now() + SAVE_WAIT_MS; Date.now() < end; ) {
+        if (errors.length > 0) break
+        await snooze(FAST_SYNC_MS)
+      }
+      expect(errors.map(String)).deep.equals([SYNC_OFFLINE])
+      await world.goOffline(false)
+    })
+
+    it('opens at once and syncs in the background', async function () {
+      const { world, repoId, syncKey } = await makeSyncedDisk()
+
+      // Another device adds a file this disk lacks:
+      const accountB = await pinLogin(await world.makeEdgeContext(edgeOptions))
+      const repoB = await accountB.openAppRepo(VAULT)
+      await repoB.disklet.setText('two.txt', 'from B')
+      await repoB.sync()
+
+      const account = await pinLogin(await world.makeEdgeContext(edgeOptions))
+      const { gate, release } = createEngineGate()
+      let reached: () => void = () => {}
+      const held = new Promise<void>(resolve => {
+        reached = resolve
+      })
+      fakeServerTestConfig.holdSync = key => {
+        if (key !== syncKey) return
+        reached()
+        return gate
+      }
+
+      const repo = await Promise.race([
+        account.openAppRepo(VAULT),
+        snooze(SAVE_WAIT_MS).then(() => undefined)
+      ])
+      if (repo == null) {
+        release()
+        throw new Error('The open waited for its sync')
+      }
+      await held
+      expect(repo.id).equals(repoId)
+      expect(await repo.disklet.getText('one.txt')).equals('from A')
+      await expectRejection(repo.disklet.getText('two.txt'))
+
+      release()
+      expect(await pollText(repo, 'two.txt', SAVE_WAIT_MS)).equals('from B')
+    })
+  })
 })
