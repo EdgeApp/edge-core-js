@@ -36,6 +36,12 @@ export interface AccountState {
   readonly currencyWalletErrors: { [walletId: string]: Error }
   readonly currencyWalletIds: string[]
   readonly activeWalletIds: string[]
+  /**
+   * Every repo `openAppRepo` has returned this session, in open order,
+   * the account's own repo included. The sync loop syncs those that
+   * are not among `accountWalletInfos`.
+   */
+  readonly appRepoIds: string[]
   readonly archivedWalletIds: string[]
   readonly hiddenWalletIds: string[]
   readonly bulkWalletSeedPending: boolean
@@ -177,6 +183,14 @@ const accountInner = buildReducer<AccountState, RootAction, AccountNext>({
     (walletInfos, ids, keysLoaded): string[] =>
       keysLoaded ? ids.filter(id => !walletInfos[id].archived) : []
   ),
+
+  appRepoIds(state = [], action): string[] {
+    if (action.type === 'ACCOUNT_APP_REPO_OPENED') {
+      const { walletId } = action.payload
+      return state.includes(walletId) ? state : [...state, walletId]
+    }
+    return state
+  },
 
   archivedWalletIds: memoizeReducer(
     (next: AccountNext) => next.self.walletInfos,
