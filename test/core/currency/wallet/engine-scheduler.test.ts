@@ -15,16 +15,11 @@ import {
   createEngineGate,
   fakePluginTestConfig
 } from '../../../fake/fake-currency-plugin'
+import { RACE_WAIT_MS, SAVE_WAIT_MS } from '../../../fake/fake-test-helpers'
 import { fakeUser } from '../../../fake/fake-user'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
-
-// Generous wait for the throttled cache saver (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
-
-// Short wait to prove something has *not* happened:
-const RACE_WAIT_MS = 150
 
 interface MultiWalletWorld {
   context: EdgeContext

@@ -2,12 +2,12 @@ import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
 import {
-  EdgeAccount,
   EdgeFakeWorld,
   EdgeLobby,
   EdgePendingEdgeLogin,
   makeFakeEdgeWorld
 } from '../../../src/index'
+import { waitForEdgeLogin } from '../../fake/fake-test-helpers'
 import { fakeUser } from '../../fake/fake-user'
 
 const contextOptions = { apiKey: '', appId: '' }
@@ -38,14 +38,7 @@ describe('edge login', function () {
     })
 
     const pending: EdgePendingEdgeLogin = await context.requestEdgeLogin()
-    const out: Promise<EdgeAccount> = new Promise((resolve, reject) => {
-      pending.watch('state', state => {
-        if (state === 'done' && pending.account != null) {
-          resolve(pending.account)
-        }
-        if (state === 'error') reject(pending.error)
-      })
-    })
+    const out = waitForEdgeLogin(pending)
 
     await simulateRemoteApproval(world, pending.id)
     const account = await out

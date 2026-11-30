@@ -1,43 +1,45 @@
 import { expect } from 'chai'
 import { afterEach, beforeEach, describe, it } from 'mocha'
-import { base64 } from 'rfc4648'
+import { base16, base64 } from 'rfc4648'
 
-import {
-  ACCOUNT_CACHE_FILES,
-  accountCacheSaverConfig
-} from '../../../src/core/account/account-cache-file'
-import { findAppLogin, runQueued } from '../../../src/core/account/app-repo'
-import { walletCacheLoaderHooks } from '../../../src/core/currency/wallet/wallet-cache-loader'
-import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
+import { ACCOUNT_CACHE_FILES } from '../../../src/core/account/account-cache-file'
+import { accountPixieConfig } from '../../../src/core/account/account-pixie-config'
+import { findAppLogin } from '../../../src/core/account/app-repo'
+import { fakeServerTestConfig } from '../../../src/core/fake/fake-server'
 import { LoginStash } from '../../../src/core/login/login-stash'
 import {
   EdgeAccount,
   EdgeContext,
   EdgeFakeWorld,
-  EdgePendingEdgeLogin,
   makeFakeEdgeWorld
 } from '../../../src/index'
-import { base58 } from '../../../src/util/encoding'
+import { runQueued } from '../../../src/util/promise'
 import { snooze } from '../../../src/util/snooze'
 import { expectRejection } from '../../expect-rejection'
 import {
   createEngineGate,
   fakePluginTestConfig
 } from '../../fake/fake-currency-plugin'
+import {
+  localPath,
+  RACE_WAIT_MS,
+  resetCacheTestHooks,
+  SAVE_WAIT_MS,
+  waitForEdgeLogin
+} from '../../fake/fake-test-helpers'
 import { fakeUser } from '../../fake/fake-user'
 
 const edgeOptions = { apiKey: '', appId: '' }
+const fakecoinOptions = { ...edgeOptions, plugins: { fakecoin: true } }
 const quiet = { onLog() {} }
 
 const VAULT = 'com.example.vault'
 const OTHER = 'com.example.other'
 const PASSWORD = 'Correct-Horse-9'
+const OFFLINE = 'NetworkError: Could not reach the auth server: /v2/login'
 
-// Generous wait for the throttled cache savers (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
-
-// Short wait to prove something has *not* happened:
-const RACE_WAIT_MS = 150
+// A fast account sync loop, so background-sync cases run in moments:
+const FAST_SYNC_MS = 50
 
 interface LoginDump {
   appId: string
@@ -83,15 +85,8 @@ async function edgeLogin(
   context: EdgeContext,
   approver: EdgeAccount
 ): Promise<EdgeAccount> {
-  const pending: EdgePendingEdgeLogin = await context.requestEdgeLogin()
-  const out: Promise<EdgeAccount> = new Promise((resolve, reject) => {
-    pending.watch('state', state => {
-      if (state === 'done' && pending.account != null) {
-        resolve(pending.account)
-      }
-      if (state === 'error') reject(pending.error)
-    })
-  })
+  const pending = await context.requestEdgeLogin()
+  const out = waitForEdgeLogin(pending)
   const lobby = await approver.fetchLobby(pending.id)
   const { loginRequest } = lobby
   if (loginRequest == null) throw new Error('No login request')
@@ -103,8 +98,46 @@ function keyTypes(account: EdgeAccount): string[] {
   return account.allKeys.map(info => info.type)
 }
 
-function localPath(id: string, file: string): string {
-  return `local/${base58.stringify(base64.parse(id))}/${file}`
+/**
+ * The account's currency wallet lists. A key that entered the state's
+ * `currencyWalletIds` would show in one of these.
+ */
+function walletLists(account: EdgeAccount): {
+  active: string[]
+  archived: string[]
+} {
+  return {
+    active: [...account.activeWalletIds],
+    archived: [...account.archivedWalletIds]
+  }
+}
+
+/** The fake sync server's name for a repo: its sync key in hex. */
+async function syncKeyOf(
+  account: EdgeAccount,
+  walletId: string
+): Promise<string> {
+  const keys: { syncKey?: string } = await account.getRawPrivateKey(walletId)
+  if (keys.syncKey == null) throw new Error(`No sync key for ${walletId}`)
+  return base16.stringify(base64.parse(keys.syncKey)).toLowerCase()
+}
+
+/** Polls a file until it reads, and fails with the last read error. */
+async function pollText(
+  repo: { disklet: { getText: (path: string) => Promise<string> } },
+  path: string,
+  timeoutMs: number
+): Promise<string> {
+  let lastError: unknown
+  for (const end = Date.now() + timeoutMs; Date.now() < end; ) {
+    try {
+      return await repo.disklet.getText(path)
+    } catch (error: unknown) {
+      lastError = error
+      await snooze(FAST_SYNC_MS)
+    }
+  }
+  throw new Error(`Never read ${path}: ${String(lastError)}`)
 }
 
 describe('openAppRepo', function () {
@@ -112,16 +145,18 @@ describe('openAppRepo', function () {
 
   it('creates a child login and repo on a fresh account', async function () {
     const world = await makeFakeEdgeWorld([], quiet)
-    const context = await world.makeEdgeContext(edgeOptions)
+    const context = await world.makeEdgeContext(fakecoinOptions)
     const account = await makeUser(context, 'alice')
-    const walletIds = [...account.activeWalletIds]
+    await account.createCurrencyWallet('wallet:fakecoin')
+    const lists = walletLists(account)
+    expect(lists.active).has.length(1)
 
     const repo = await account.openAppRepo(VAULT, { create: true })
     expect(repo.type).equals(`account-repo:${VAULT}`)
     expect(account.allKeys.find(info => info.id === repo.id)?.type).equals(
       `account-repo:${VAULT}`
     )
-    expect(account.activeWalletIds).deep.equals(walletIds)
+    expect(walletLists(account)).deep.equals(lists)
 
     await repo.disklet.setText('items/one.json', '{"n":1}')
     expect(await repo.disklet.getText('items/one.json')).equals('{"n":1}')
@@ -261,6 +296,137 @@ describe('openAppRepo', function () {
     expect(await reopened.disklet.getText('two.txt')).equals('from B')
   })
 
+  it('finds a login another device created after this one logged in', async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const contextA = await world.makeEdgeContext(edgeOptions)
+    const accountA = await makeUser(contextA, 'alice')
+    const contextB = await world.makeEdgeContext(edgeOptions)
+    const accountB = await contextB.loginWithPassword('alice', PASSWORD)
+
+    // B's stash predates the login, so only the open's refresh finds it:
+    const repoA = await accountA.openAppRepo(VAULT, { create: true })
+    await repoA.disklet.setText('items/one.json', 'from A')
+    await repoA.sync()
+
+    const repoB = await accountB.openAppRepo(VAULT, { create: true })
+    await repoB.sync()
+    expect(repoB.id).equals(repoA.id)
+    expect(await repoB.disklet.getText('items/one.json')).equals('from A')
+    const tree = await dumpServerTree(world, accountA)
+    expect(findDumps(tree, VAULT)).has.length(1)
+  })
+
+  describe('a repo an earlier login left mounted', function () {
+    afterEach(function () {
+      fakeServerTestConfig.failingSyncKeys = undefined
+    })
+
+    /**
+     * Device A opens the repo and logs out, device B writes a file,
+     * and A logs in again with the repo still mounted.
+     */
+    async function makeStaleMount(): Promise<{
+      world: EdgeFakeWorld
+      contextA: EdgeContext
+      againA: EdgeAccount
+      repoId: string
+      syncKey: string
+    }> {
+      const world = await makeFakeEdgeWorld([], quiet)
+      const contextA = await world.makeEdgeContext(edgeOptions)
+      const accountA = await makeUser(contextA, 'alice')
+      const repoA = await accountA.openAppRepo(VAULT, { create: true })
+      await repoA.disklet.setText('one.txt', 'from A')
+      await repoA.sync()
+      const syncKey = await syncKeyOf(accountA, repoA.id)
+      await accountA.logout()
+
+      const contextB = await world.makeEdgeContext(edgeOptions)
+      const accountB = await contextB.loginWithPassword('alice', PASSWORD)
+      const repoB = await accountB.openAppRepo(VAULT)
+      await repoB.disklet.setText('two.txt', 'from B')
+      await repoB.sync()
+
+      const againA = await contextA.loginWithPassword('alice', PASSWORD)
+      return { world, contextA, againA, repoId: repoA.id, syncKey }
+    }
+
+    it('skips the catch-up when the refresh fails', async function () {
+      const { world, againA, repoId } = await makeStaleMount()
+
+      await world.goOffline()
+      const reopened = await againA.openAppRepo(VAULT)
+      expect(reopened.id).equals(repoId)
+      expect(await reopened.disklet.getText('one.txt')).equals('from A')
+      await expectRejection(reopened.disklet.getText('two.txt'))
+      await world.goOffline(false)
+    })
+
+    it('reports a failed catch-up and still opens', async function () {
+      const { contextA, againA, repoId, syncKey } = await makeStaleMount()
+      const errors: unknown[] = []
+      contextA.on('error', error => errors.push(error))
+
+      fakeServerTestConfig.failingSyncKeys = [syncKey]
+      const reopened = await againA.openAppRepo(VAULT)
+      expect(reopened.id).equals(repoId)
+      expect(await reopened.disklet.getText('one.txt')).equals('from A')
+      expect(errors).has.length(1)
+    })
+  })
+
+  describe('a repo whose first sync failed', function () {
+    afterEach(function () {
+      fakeServerTestConfig.failingSyncKeys = undefined
+    })
+
+    /** Device A makes the repo and a file; B logs in, never opening it. */
+    async function makeUnpulledRepo(): Promise<{
+      world: EdgeFakeWorld
+      accountB: EdgeAccount
+      repoId: string
+      syncKey: string
+    }> {
+      const world = await makeFakeEdgeWorld([], quiet)
+      const contextA = await world.makeEdgeContext(edgeOptions)
+      const accountA = await makeUser(contextA, 'alice')
+      const repoA = await accountA.openAppRepo(VAULT, { create: true })
+      await repoA.disklet.setText('one.txt', 'from A')
+      await repoA.sync()
+
+      const contextB = await world.makeEdgeContext(edgeOptions)
+      const accountB = await contextB.loginWithPassword('alice', PASSWORD)
+      const syncKey = await syncKeyOf(accountA, repoA.id)
+      return { world, accountB, repoId: repoA.id, syncKey }
+    }
+
+    it('rejects a retry whose sync fails again', async function () {
+      const { accountB, repoId, syncKey } = await makeUnpulledRepo()
+
+      fakeServerTestConfig.failingSyncKeys = [syncKey]
+      await expectRejection(accountB.openAppRepo(VAULT))
+      await expectRejection(accountB.openAppRepo(VAULT))
+
+      fakeServerTestConfig.failingSyncKeys = undefined
+      const repo = await accountB.openAppRepo(VAULT)
+      expect(repo.id).equals(repoId)
+      expect(await repo.disklet.getText('one.txt')).equals('from A')
+    })
+
+    it('rejects an offline retry', async function () {
+      const { world, accountB, repoId } = await makeUnpulledRepo()
+
+      await world.goOffline()
+      await expectRejection(accountB.openAppRepo(VAULT))
+      await expectRejection(accountB.openAppRepo(VAULT))
+
+      await world.goOffline(false)
+      const repo = await accountB.openAppRepo(VAULT)
+      expect(repo.id).equals(repoId)
+      expect(await repo.disklet.getText('one.txt')).equals('from A')
+    })
+  })
+
   it('rejects a missing login without create', async function () {
     const world = await makeFakeEdgeWorld([], quiet)
     const context = await world.makeEdgeContext(edgeOptions)
@@ -297,7 +463,7 @@ describe('openAppRepo', function () {
     const context = await world.makeEdgeContext(edgeOptions)
     const account = await makeUser(context, 'alice')
     const missing = `Error: No login for app ${VAULT} under this account`
-    const offline = 'NetworkError: Could not reach the auth server: /v2/login'
+    const offline = OFFLINE
     await expectRejection(account.openAppRepo(VAULT), missing)
 
     // Offline, a never-set-up app rejects with the refresh error:
@@ -504,32 +670,88 @@ describe('openAppRepo', function () {
     )
   })
 
-  it('syncs in the background with the account', async function () {
-    this.timeout(100000)
-    const world = await makeFakeEdgeWorld([], quiet)
-    const contextA = await world.makeEdgeContext(edgeOptions)
-    const accountA = await makeUser(contextA, 'alice')
-    const repoA = await accountA.openAppRepo(VAULT, { create: true })
-    const accountFiles = await accountA.disklet.list()
-    const walletIds = [...accountA.activeWalletIds]
+  describe('background sync', function () {
+    beforeEach(function () {
+      accountPixieConfig.dataSyncMs = FAST_SYNC_MS
+    })
 
-    const contextB = await world.makeEdgeContext(edgeOptions)
-    const accountB = await contextB.loginWithPassword('alice', PASSWORD)
-    const repoB = await accountB.openAppRepo(VAULT)
-    await repoB.disklet.setText('items/background.json', 'from B')
-    await repoB.sync()
+    afterEach(function () {
+      accountPixieConfig.dataSyncMs = 30000
+      fakeServerTestConfig.failingSyncKeys = undefined
+    })
 
-    let text: string | undefined
-    for (let i = 0; i < 95 && text == null; ++i) {
-      try {
-        text = await repoA.disklet.getText('items/background.json')
-      } catch (error: unknown) {
-        await snooze(1000)
-      }
-    }
-    expect(text).equals('from B')
-    expect(await accountA.disklet.list()).deep.equals(accountFiles)
-    expect(accountA.activeWalletIds).deep.equals(walletIds)
+    it('syncs in the background with the account', async function () {
+      const world = await makeFakeEdgeWorld([], quiet)
+      const contextA = await world.makeEdgeContext(fakecoinOptions)
+      const accountA = await makeUser(contextA, 'alice')
+      await accountA.createCurrencyWallet('wallet:fakecoin')
+      const repoA = await accountA.openAppRepo(VAULT, { create: true })
+      const accountFiles = await accountA.disklet.list()
+      const lists = walletLists(accountA)
+      expect(lists.active).has.length(1)
+
+      const contextB = await world.makeEdgeContext(edgeOptions)
+      const accountB = await contextB.loginWithPassword('alice', PASSWORD)
+      const repoB = await accountB.openAppRepo(VAULT)
+      await repoB.disklet.setText('items/background.json', 'from B')
+      await repoB.sync()
+
+      // A change to the account's own repo too, so A's loop reloads:
+      await accountB.disklet.setText('account.txt', 'from B')
+      await accountB.sync()
+
+      const text = await pollText(repoA, 'items/background.json', 5000)
+      expect(text).equals('from B')
+      expect(await pollText(accountA, 'account.txt', 5000)).equals('from B')
+      await snooze(RACE_WAIT_MS)
+
+      // Only B's account-repo file reached the account repo:
+      expect(await accountA.disklet.list()).deep.equals({
+        ...accountFiles,
+        'account.txt': 'file'
+      })
+      expect(walletLists(accountA)).deep.equals(lists)
+    })
+
+    it("syncs app repos when the account's own repo fails to", async function () {
+      const world = await makeFakeEdgeWorld([], quiet)
+      const contextA = await world.makeEdgeContext(edgeOptions)
+      const accountA = await makeUser(contextA, 'alice')
+      const repoA = await accountA.openAppRepo(VAULT, { create: true })
+      const contextB = await world.makeEdgeContext(edgeOptions)
+      const accountB = await contextB.loginWithPassword('alice', PASSWORD)
+      const repoB = await accountB.openAppRepo(VAULT)
+
+      // From here on, every sync of the account's own repo fails:
+      fakeServerTestConfig.failingSyncKeys = [
+        await syncKeyOf(accountA, accountA.id)
+      ]
+      await expectRejection(accountA.sync())
+      await repoB.disklet.setText('items/background.json', 'from B')
+      await repoB.sync()
+
+      const text = await pollText(repoA, 'items/background.json', 5000)
+      expect(text).equals('from B')
+    })
+
+    it("syncs the account's own repo when an app repo fails to", async function () {
+      const world = await makeFakeEdgeWorld([], quiet)
+      const contextA = await world.makeEdgeContext(edgeOptions)
+      const accountA = await makeUser(contextA, 'alice')
+      const repoA = await accountA.openAppRepo(VAULT, { create: true })
+      const contextB = await world.makeEdgeContext(edgeOptions)
+      const accountB = await contextB.loginWithPassword('alice', PASSWORD)
+
+      // From here on, every sync of the app repo fails:
+      fakeServerTestConfig.failingSyncKeys = [
+        await syncKeyOf(accountA, repoA.id)
+      ]
+      await expectRejection(repoA.sync())
+      await accountB.disklet.setText('account.txt', 'from B')
+      await accountB.sync()
+
+      expect(await pollText(accountA, 'account.txt', 5000)).equals('from B')
+    })
   })
 
   it('findAppLogin stays within the parent subtree', function () {
@@ -599,30 +821,25 @@ describe('openAppRepo', function () {
   })
 
   describe('warm login', function () {
+    this.timeout(15000)
+
     beforeEach(function () {
-      fakePluginTestConfig.builtinTokensGate = undefined
-      fakePluginTestConfig.engineGate = undefined
-      walletCacheLoaderHooks.onAccountSeed = undefined
-      walletCacheLoaderHooks.onBulkSeed = undefined
-      walletCacheLoaderHooks.onFallbackSeed = undefined
-      fakeWorldTestConfig.readGate = undefined
-      fakeWorldTestConfig.writeGate = undefined
-      accountCacheSaverConfig.throttleMs = 50
+      resetCacheTestHooks(50)
     })
 
     afterEach(function () {
-      fakePluginTestConfig.builtinTokensGate = undefined
-      fakePluginTestConfig.engineGate = undefined
-      walletCacheLoaderHooks.onAccountSeed = undefined
-      walletCacheLoaderHooks.onBulkSeed = undefined
-      walletCacheLoaderHooks.onFallbackSeed = undefined
-      fakeWorldTestConfig.readGate = undefined
-      fakeWorldTestConfig.writeGate = undefined
-      accountCacheSaverConfig.throttleMs = 5000
+      resetCacheTestHooks(5000)
+      accountPixieConfig.bootRetryMs = 5000
     })
 
-    it("waits for the boot to mount the account's own repo", async function () {
-      this.timeout(15000)
+    /**
+     * Makes a vault account and its local cache, then returns a fresh
+     * process's context that boots from that cache.
+     */
+    async function makeWarmContext(): Promise<{
+      account: EdgeAccount
+      context2: EdgeContext
+    }> {
       const world = await makeFakeEdgeWorld([], quiet)
       const context = await world.makeEdgeContext({
         apiKey: '',
@@ -650,6 +867,48 @@ describe('openAppRepo', function () {
         plugins: { fakecoin: true },
         extraFiles
       })
+      return { account, context2 }
+    }
+
+    it('rejects a held open when the account logs out', async function () {
+      const { context2 } = await makeWarmContext()
+      const { gate, release } = createEngineGate()
+      fakePluginTestConfig.builtinTokensGate = gate
+      const account2 = await context2.loginWithPassword('alice', PASSWORD)
+
+      const opening = account2.openAppRepo(VAULT)
+      await snooze(RACE_WAIT_MS)
+      await account2.logout()
+      await expectRejection(
+        opening,
+        'PixieShutdownError: Pixie has been destroyed'
+      )
+
+      // The open released the queue, so the next login's open runs:
+      fakePluginTestConfig.builtinTokensGate = undefined
+      release()
+      const account3 = await context2.loginWithPassword('alice', PASSWORD)
+      expect((await account3.openAppRepo(VAULT)).id).equals(account3.id)
+    })
+
+    it('rejects a held open when the boot fails', async function () {
+      accountPixieConfig.bootRetryMs = 10
+      const { context2 } = await makeWarmContext()
+      const { gate, fail } = createEngineGate()
+      fakePluginTestConfig.builtinTokensGate = gate
+      const account2 = await context2.loginWithPassword('alice', PASSWORD)
+
+      const opening = account2.openAppRepo(VAULT)
+      await snooze(RACE_WAIT_MS)
+      fail(new Error('Boot failed'))
+      await expectRejection(opening, 'Error: Boot failed')
+
+      // The open released the queue, so the next open settles:
+      await expectRejection(account2.openAppRepo(VAULT), 'Error: Boot failed')
+    })
+
+    it("waits for the boot to mount the account's own repo", async function () {
+      const { account, context2 } = await makeWarmContext()
       const { gate, release } = createEngineGate()
       fakePluginTestConfig.builtinTokensGate = gate
       const account2 = await context2.loginWithPassword('alice', PASSWORD)
