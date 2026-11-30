@@ -45,8 +45,8 @@ export type RootAction =
       }
     }
   | {
-      // `EdgeAccount.openAppRepo` has mounted another app's repo,
-      // so the account's sync loop keeps it current:
+      // `EdgeAccount.openAppRepo` has opened a repo (possibly the
+      // account's own), so the account's sync loop keeps it current:
       type: 'ACCOUNT_APP_REPO_OPENED'
       payload: {
         accountId: string

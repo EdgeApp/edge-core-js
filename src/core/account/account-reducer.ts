@@ -36,7 +36,11 @@ export interface AccountState {
   readonly currencyWalletErrors: { [walletId: string]: Error }
   readonly currencyWalletIds: string[]
   readonly activeWalletIds: string[]
-  /** Repos `openAppRepo` has mounted, in open order, for the sync loop. */
+  /**
+   * Every repo `openAppRepo` has returned this session, in open order,
+   * the account's own repo included. The sync loop syncs those that
+   * are not among `accountWalletInfos`.
+   */
   readonly appRepoIds: string[]
   readonly archivedWalletIds: string[]
   readonly hiddenWalletIds: string[]
