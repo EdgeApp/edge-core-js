@@ -247,7 +247,10 @@ async function openQueuedAppRepo(
   } else if (refreshError == null && !appRepoIds.includes(id)) {
     // An earlier login in this context left the repo mounted, so it
     // missed what other devices wrote since. Catch up, as the boot
-    // does for the account's own repos. This is best effort: the
+    // does for the account's own repos. Unlike the boot, and unlike the
+    // open of a synced repo this context never mounted, which both
+    // leave the sync to run in the background (`addStorageWallet`),
+    // the open waits for this catch-up. It is best effort: the
     // repo has synced before, so a failure goes to `onError` and the
     // periodic sync retries. When the refresh failed, the sync server
     // is likely out of reach too, so the open skips the sync, returns

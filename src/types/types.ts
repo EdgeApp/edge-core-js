@@ -2163,14 +2163,19 @@ export interface EdgeAccount {
    * mode rejects. It opens, creates and mounts no repo, so a duress
    * account never reaches another app's repo, real or duress.
    *
-   * A repo an earlier login on this context left mounted tries to
-   * sync before the first open of a session returns. That catch-up is
-   * best effort: it is skipped when the refresh failed, and a failed
-   * sync goes to `onError`, so the open may return data that is not
-   * current yet. A repo that has never synced is different: the open
-   * rejects unless its first sync succeeds. Once opened, the repo
-   * syncs with the account's periodic sync for the rest of the
-   * session. `sync` syncs it right away.
+   * A repo this device has synced before, in an earlier run or
+   * session, opens from disk at once: its sync runs in the background
+   * and a failure goes to `onError`, so the open returns the local
+   * copy, without what other devices wrote since. The one exception is
+   * a repo an earlier login on this context left mounted: the first
+   * open of a session waits for it to sync. That catch-up is best
+   * effort too: it is skipped when the refresh failed, and a failed
+   * sync goes to `onError`. A repo that has never synced on this
+   * device is different: the open rejects unless its first sync
+   * succeeds. Once opened, the repo syncs with the account's periodic
+   * sync for the rest of the session. `sync` syncs it right away, so
+   * a caller that needs other devices' latest writes awaits `sync`
+   * after the open.
    */
   readonly openAppRepo: (
     appId: string,
