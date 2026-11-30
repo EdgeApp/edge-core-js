@@ -7,6 +7,7 @@ import {
 } from '../../types/types'
 import { verifyData } from '../../util/crypto/verify'
 import { base58 } from '../../util/encoding'
+import { runQueued } from '../../util/promise'
 import { decryptKeyInfos, findFirstKey, makeAccountType } from '../login/keys'
 import { decryptChildKey, searchTree, syncLogin } from '../login/login'
 import { getChildStash, getStashById } from '../login/login-selectors'
@@ -18,13 +19,15 @@ import {
   getStorageWalletDisklet,
   getStorageWalletLocalDisklet
 } from '../storage/storage-selectors'
+import { waitForAccountRepo } from './account-files'
 import { ensureAccountExists } from './account-init'
 import { AccountState } from './account-reducer'
 
 /**
  * The outcome of looking for an app's login under a parent login.
  * `unreachable` means a login with that app ID exists in the tree,
- * but not in the parent's subtree, so the session must not touch it.
+ * but the session must not touch it: either none is in the parent's
+ * subtree, or one is, but the tree-wide search lands on another.
  */
 export type AppLoginSearch =
   | { type: 'found'; stash: LoginStash }
@@ -44,51 +47,29 @@ export function findAppLogin(
   parentId: Uint8Array,
   appId: string
 ): AppLoginSearch {
+  // A login in the parent's subtree is in the tree too, so a tree-wide
+  // miss means the subtree has none either:
+  const anywhere = searchTree(stashTree, stash => stash.appId === appId)
+  if (anywhere == null) return { type: 'missing' }
+
   const parent = getChildStash(stashTree, parentId)
   const inReach = searchTree(parent, stash => stash.appId === appId)
-  const anywhere = searchTree(stashTree, stash => stash.appId === appId)
-
-  if (inReach == null && anywhere == null) return { type: 'missing' }
-  if (
-    inReach == null ||
-    anywhere == null ||
-    !verifyData(inReach.loginId, anywhere.loginId)
-  ) {
+  if (inReach == null || !verifyData(inReach.loginId, anywhere.loginId)) {
     return { type: 'unreachable' }
   }
   return { type: 'found', stash: inReach }
 }
 
 /**
- * Runs `run` once every earlier run queued under the same key has
- * settled, whether it resolved or threw. Runs under different keys
- * go side by side. A key's entry is removed once its queue drains.
- */
-export function runQueued<T>(
-  queues: Map<string, Promise<unknown>>,
-  key: string,
-  run: () => Promise<T>
-): Promise<T> {
-  const prev = queues.get(key) ?? Promise.resolve()
-  const out = prev.then(async () => await run())
-  const tail = out.then(
-    () => undefined,
-    () => undefined
-  )
-  queues.set(key, tail)
-  tail
-    .then(() => {
-      if (queues.get(key) === tail) queues.delete(key)
-    })
-    .catch(() => undefined)
-  return out
-}
-
-/**
- * Opens are serialized per root login. Creating a login applies a kit
- * that reads the whole root stash and saves its own updated copy, so
- * two creates side by side would each save a tree without the other's
- * login. Queued, each open starts from the tree the previous one saved.
+ * Opens are serialized per root login, for two reasons:
+ *
+ * - Creating a login applies a kit that reads the whole root stash
+ *   and saves its own updated copy, so two creates side by side would
+ *   each save a tree without the other's login. Queued, each open
+ *   starts from the tree the previous one saved.
+ * - The mount checks `state.storageWallets` and then awaits
+ *   `addStorageWallet`, so two opens of one repo side by side would
+ *   both mount it.
  */
 const openQueues = new Map<string, Promise<unknown>>()
 
@@ -117,8 +98,8 @@ export async function openAppRepo(
 }
 
 /**
- * Syncs every repo `openAppRepo` has mounted, except the account's own
- * repos, which the account's sync loop already syncs.
+ * Syncs every repo `openAppRepo` has opened this session, except the
+ * account's own repos, which the account's sync loop already syncs.
  */
 export async function syncAppRepos(
   ai: ApiInput,
@@ -155,8 +136,9 @@ async function openQueuedAppRepo(
   }
 
   // Duress mode reaches no app repo, not even its own account's. It
-  // refuses exactly as an app that was never set up does, the refresh
-  // error included, and finds, creates, decrypts and mounts nothing:
+  // refuses with the error an app that was never set up gives without
+  // `create`, the refresh error included, and finds, creates, decrypts
+  // and mounts nothing:
   if (activeAppId.endsWith('.duress')) {
     if (refreshError != null) throw refreshError
     throw new Error(`No login for app ${appId} under this account`)
@@ -164,19 +146,23 @@ async function openQueuedAppRepo(
 
   // Find:
   let stashTree = getAccountState(ai, accountId).stashTree
-  const search = findAppLogin(stashTree, parentId, appId)
-  let target = search.type === 'found' ? search.stash : undefined
-  let walletInfo =
-    target == null
-      ? undefined
-      : findRepoInfo(stashTree, sessionKey, target, accountType)
+  const search = locateRepo(stashTree, parentId, sessionKey, appId, accountType)
+  let { walletInfo } = search
 
-  // Offline, only a repo the local stash already holds can open:
-  if (refreshError != null && walletInfo == null) throw refreshError
+  // When the refresh fails, only a repo the local stash already holds
+  // can open:
+  if (refreshError != null) {
+    if (walletInfo == null) throw refreshError
+    ai.props.log.warn(
+      `openAppRepo: refresh failed, using the local stash: ${String(
+        refreshError
+      )}`
+    )
+  }
 
   // Create:
-  if (target == null || walletInfo == null) {
-    if (target == null) {
+  if (walletInfo == null) {
+    if (search.target == null) {
       if (search.type === 'unreachable' || !create) {
         throw new Error(`No login for app ${appId} under this account`)
       }
@@ -197,12 +183,14 @@ async function openQueuedAppRepo(
     }
     stashTree = await ensureAccountExists(ai, sessionView, sessionKey, appId)
 
-    const again = findAppLogin(stashTree, parentId, appId)
-    target = again.type === 'found' ? again.stash : undefined
-    walletInfo =
-      target == null
-        ? undefined
-        : findRepoInfo(stashTree, sessionKey, target, accountType)
+    const created = locateRepo(
+      stashTree,
+      parentId,
+      sessionKey,
+      appId,
+      accountType
+    )
+    walletInfo = created.walletInfo
     if (walletInfo == null) {
       throw new Error(`No storage repo for app ${appId}`)
     }
@@ -211,17 +199,29 @@ async function openQueuedAppRepo(
   // Mount:
   const { id } = walletInfo
   const { accountWalletInfos, appRepoIds } = getAccountState(ai, accountId)
+  const mounted = ai.props.state.storageWallets[id]
   if (accountWalletInfos.some(info => info.id === id)) {
     // The account pixie's boot mounts its own repos, possibly after
     // the API exists (a cache-seeded login), so wait for that instead
     // of mounting the repo a second time:
-    await waitForRepo(ai, accountId, id)
-  } else if (ai.props.state.storageWallets[id] == null) {
+    await waitForAccountRepo(ai, accountId, id)
+  } else if (mounted == null) {
+    // The open queue keeps a second open of this repo from getting
+    // here before this one has mounted it:
     await addStorageWallet(ai, walletInfo)
+  } else if (mounted.status.lastSync === 0) {
+    // An earlier open mounted the repo, but its first sync failed, so
+    // the repo holds no synced data. As `addStorageWallet` does for a
+    // repo that never synced, the open needs this sync to succeed:
+    await syncStorageWallet(ai, id)
   } else if (refreshError == null && !appRepoIds.includes(id)) {
     // An earlier login in this context left the repo mounted, so it
     // missed what other devices wrote since. Catch up, as the boot
-    // does for the account's own repos:
+    // does for the account's own repos. This is best effort: the
+    // repo has synced before, so a failure goes to `onError` and the
+    // periodic sync retries. When the refresh failed, the sync server
+    // is likely out of reach too, so the open skips the sync, returns
+    // the local copy at once, and leaves the catch-up to that loop:
     await syncStorageWallet(ai, id).catch((error: unknown) => {
       ai.props.onError(error)
     })
@@ -248,39 +248,32 @@ async function openQueuedAppRepo(
 }
 
 /**
- * Decrypts the target login's own keys and returns its account repo.
+ * Finds the app's login within the parent's subtree, and the repo
+ * among that login's own keys.
  */
-function findRepoInfo(
+function locateRepo(
   stashTree: LoginStash,
+  parentId: Uint8Array,
   sessionKey: SessionKey,
-  target: LoginStash,
+  appId: string,
   accountType: string
-): EdgeWalletInfo | undefined {
+): {
+  type: AppLoginSearch['type']
+  target?: LoginStash
+  walletInfo?: EdgeWalletInfo
+} {
+  const search = findAppLogin(stashTree, parentId, appId)
+  if (search.type !== 'found') return { type: search.type }
+
+  const target = search.stash
   const targetKey = decryptChildKey(stashTree, sessionKey, target.loginId)
   const keyInfos = decryptKeyInfos(target, targetKey.loginKey)
-  return findFirstKey(keyInfos, accountType)
+  const walletInfo = findFirstKey(keyInfos, accountType)
+  return { type: search.type, target, walletInfo }
 }
 
 function getAccountState(ai: ApiInput, accountId: string): AccountState {
   const accountState = ai.props.state.accounts[accountId]
   if (accountState == null) throw new Error('The account was logged out')
   return accountState
-}
-
-/**
- * Waits for the account pixie to mount one of the account's own repos.
- */
-async function waitForRepo(
-  ai: ApiInput,
-  accountId: string,
-  walletId: string
-): Promise<void> {
-  await ai.waitFor(props => {
-    const accountState = props.state.accounts[accountId]
-    if (accountState == null) {
-      throw new Error('The account was logged out')
-    }
-    if (props.state.storageWallets[walletId] != null) return true
-    if (accountState.loadFailure != null) throw accountState.loadFailure
-  })
 }
