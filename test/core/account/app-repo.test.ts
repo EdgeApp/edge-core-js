@@ -1008,6 +1008,29 @@ describe('openAppRepo', function () {
     expect(repo.type).equals(`account-repo:${VAULT}`)
   })
 
+  it("applies what the account's own repo pulls when it syncs", async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const contextA = await world.makeEdgeContext(vaultFakecoinOptions)
+    const accountA = await makeUser(contextA, 'alice')
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    await accountA.sync()
+
+    const contextB = await world.makeEdgeContext(vaultFakecoinOptions)
+    const accountB = await contextB.loginWithPassword('alice', PASSWORD)
+    const repoB = await accountB.openAppRepo(VAULT)
+    expect(repoB.id).equals(accountB.id)
+    expect(walletLists(accountB).active).includes(wallet.id)
+
+    // Device A archives the wallet, and B pulls that through its repo:
+    await accountA.changeWalletStates({ [wallet.id]: { archived: true } })
+    await accountA.sync()
+    await repoB.sync()
+    expect(walletLists(accountB)).deep.equals({
+      active: [],
+      archived: [wallet.id]
+    })
+  })
+
   describe('warm login', function () {
     this.timeout(15000)
 

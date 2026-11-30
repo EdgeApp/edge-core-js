@@ -2078,6 +2078,8 @@ export interface EdgeAppRepo {
 
   /**
    * Pushes local changes and pulls remote ones right away.
+   * For the account's own repo, what it pulls reaches the account's
+   * wallet states and settings before this resolves.
    * Rejects once the account has logged out.
    */
   readonly sync: () => Promise<void>

@@ -19,7 +19,11 @@ import {
   getStorageWalletDisklet,
   getStorageWalletLocalDisklet
 } from '../storage/storage-selectors'
-import { waitForAccountRepo } from './account-files'
+import {
+  loadAllWalletStates,
+  reloadPluginSettings,
+  waitForAccountRepo
+} from './account-files'
 import { ensureAccountExists } from './account-init'
 import { AccountState } from './account-reducer'
 
@@ -230,8 +234,9 @@ async function openQueuedAppRepo(
   const { id } = walletInfo
   const { accountWalletInfos, appRepoIds } = getAccountState(ai, accountId)
   const mounted = ai.props.state.storageWallets[id]
+  const isAccountRepo = accountWalletInfos.some(info => info.id === id)
   try {
-    if (accountWalletInfos.some(info => info.id === id)) {
+    if (isAccountRepo) {
       // The account pixie's boot mounts its own repos, possibly after
       // the API exists (a cache-seeded login), so wait for that instead
       // of mounting the repo a second time:
@@ -294,7 +299,18 @@ async function openQueuedAppRepo(
       // The repo stays mounted after logout, so refuse a call that
       // reaches core before the logout's close does:
       getAccountState(ai, accountId)
-      await syncStorageWallet(ai, id)
+      const changes = await syncStorageWallet(ai, id)
+
+      // The account's own repo: apply what this sync pulled, as the
+      // account's sync loop does, since that loop's next pass finds
+      // nothing new and so reloads nothing:
+      if (isAccountRepo && changes.length > 0) {
+        getAccountState(ai, accountId)
+        await Promise.all([
+          reloadPluginSettings(ai, accountId),
+          loadAllWalletStates(ai, accountId)
+        ])
+      }
     }
   }
   bridgifyObject(out)
