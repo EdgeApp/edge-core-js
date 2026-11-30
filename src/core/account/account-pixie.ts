@@ -43,6 +43,7 @@ import {
 } from './account-cache-file'
 import { AccountCacheFile, AccountCacheWallet } from './account-cleaners'
 import { loadAllWalletStates, reloadPluginSettings } from './account-files'
+import { accountPixieConfig } from './account-pixie-config'
 import { AccountState, initialCustomTokens } from './account-reducer'
 import { syncAppRepos } from './app-repo'
 import {
@@ -219,7 +220,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
                   })
                   return await stopUpdates
                 }
-                await snooze(5000)
+                await snooze(accountPixieConfig.bootRetryMs)
               }
             }
             log.warn('Login: complete')
@@ -262,20 +263,37 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         const { accountWalletInfos } = accountState
 
         if (input.props.state.accounts[accountId] == null) return
-        const changeLists = await Promise.all(
-          accountWalletInfos.map(info => syncStorageWallet(ai, info.id))
-        )
-        const changes: string[] = []
-        for (const list of changeLists) changes.push(...list)
-        if (changes.length > 0) {
-          await Promise.all([
-            reloadPluginSettings(ai, accountId),
-            loadAllWalletStates(ai, accountId)
-          ])
+
+        async function syncAccountRepos(): Promise<void> {
+          const changeLists = await Promise.all(
+            accountWalletInfos.map(info => syncStorageWallet(ai, info.id))
+          )
+          const changes: string[] = []
+          for (const list of changeLists) changes.push(...list)
+          if (changes.length > 0) {
+            await Promise.all([
+              reloadPluginSettings(ai, accountId),
+              loadAllWalletStates(ai, accountId)
+            ])
+          }
         }
 
-        // Other apps' repos reload nothing in core:
-        await syncAppRepos(ai, accountId)
+        // Other apps' repos reload nothing in core, and depend on
+        // nothing above, so the two run side by side, and a failure in
+        // one never keeps the other from syncing:
+        const errors = await Promise.all([
+          syncAccountRepos().then(
+            () => undefined,
+            (error: unknown) => ({ error })
+          ),
+          syncAppRepos(ai, accountId).then(
+            () => undefined,
+            (error: unknown) => ({ error })
+          )
+        ])
+        for (const failure of errors) {
+          if (failure != null) throw failure.error
+        }
       }
 
       async function doLoginSync(): Promise<void> {
@@ -287,7 +305,10 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
       }
 
       // We don't report sync failures, since that could be annoying:
-      const dataTask = makePeriodicTask(doDataSync, SYNC_INTERVAL)
+      const dataTask = makePeriodicTask(
+        doDataSync,
+        accountPixieConfig.dataSyncMs
+      )
       const loginTask = makePeriodicTask(doLoginSync, SYNC_INTERVAL, {
         onError(error) {
           // Only send OTP errors to the GUI:
@@ -309,11 +330,12 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
               ? EXPEDITED_SYNC_INTERVAL
               : SYNC_INTERVAL
 
-          dataTask.setDelay(SYNC_INTERVAL)
+          const { dataSyncMs } = accountPixieConfig
+          dataTask.setDelay(dataSyncMs)
           loginTask.setDelay(loginInterval)
 
           // Start once the EdgeAccount API exists:
-          dataTask.start({ wait: SYNC_INTERVAL * (1 + Math.random()) })
+          dataTask.start({ wait: dataSyncMs * (1 + Math.random()) })
           loginTask.start({ wait: loginInterval * (1 + Math.random()) })
         },
 
