@@ -496,6 +496,31 @@ describe('openAppRepo', function () {
     expect(again.id).equals(repo.id)
   })
 
+  it('adds a repo to an existing login from a root session in a child app', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      apiKey: '',
+      appId: 'test-child'
+    })
+
+    // The root has the PIN login, so the session holds the root's key,
+    // not the key of the logged-in app's login:
+    const account = await pinLogin(context)
+    expect(account.appId).equals('test-child')
+
+    await expectRejection(
+      account.openAppRepo('test-child-child'),
+      'Error: No storage repo for app test-child-child'
+    )
+    const repo = await account.openAppRepo('test-child-child', {
+      create: true
+    })
+    expect(repo.type).equals('account-repo:test-child-child')
+
+    const again = await account.openAppRepo('test-child-child')
+    expect(again.id).equals(repo.id)
+  })
+
   it('refuses every open in duress mode, as for an app never set up', async function () {
     const world = await makeFakeEdgeWorld([], quiet)
     const context = await world.makeEdgeContext(edgeOptions)
