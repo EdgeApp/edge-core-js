@@ -92,3 +92,28 @@ export function fuzzyTimeout<T>(
     }
   })
 }
+
+/**
+ * Runs `run` once every earlier run queued under the same key has
+ * settled, whether it resolved or threw. Runs under different keys
+ * go side by side. A key's entry is removed once its queue drains.
+ */
+export function runQueued<T>(
+  queues: Map<string, Promise<unknown>>,
+  key: string,
+  run: () => Promise<T>
+): Promise<T> {
+  const prev = queues.get(key) ?? Promise.resolve()
+  const out = prev.then(async () => await run())
+  const tail = out.then(
+    () => undefined,
+    () => undefined
+  )
+  queues.set(key, tail)
+  tail
+    .then(() => {
+      if (queues.get(key) === tail) queues.delete(key)
+    })
+    .catch(() => undefined)
+  return out
+}

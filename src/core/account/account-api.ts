@@ -9,6 +9,7 @@ import {
   EdgeAccount,
   EdgeActivationOptions,
   EdgeActivationQuote,
+  EdgeAppRepo,
   EdgeCreateCurrencyWallet,
   EdgeCreateCurrencyWalletOptions,
   EdgeCurrencyConfig,
@@ -18,6 +19,7 @@ import {
   EdgeGetActivationAssetsResults,
   EdgeLobby,
   EdgeMemoryWallet,
+  EdgeOpenAppRepoOptions,
   EdgePendingVoucher,
   EdgePendingWalletShare,
   EdgePluginMap,
@@ -84,6 +86,7 @@ import { fetchSwapQuotes } from '../swap/swap-api'
 import { changeWalletStates } from './account-files'
 import { ensureAccountExists } from './account-init'
 import { AccountState } from './account-reducer'
+import { openAppRepo } from './app-repo'
 import { makeDataStoreApi } from './data-store-api'
 import { makeLobbyApi } from './lobby-api'
 import { makeMemoryWalletInner } from './memory-wallet'
@@ -272,6 +275,14 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
 
     get dataStore(): EdgeDataStore {
       return dataStore
+    },
+
+    async openAppRepo(
+      appId: string,
+      opts?: EdgeOpenAppRepoOptions
+    ): Promise<EdgeAppRepo> {
+      lockdown()
+      return await openAppRepo(ai, accountId, appId, opts)
     },
 
     // ----------------------------------------------------------------

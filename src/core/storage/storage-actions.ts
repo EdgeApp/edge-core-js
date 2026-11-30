@@ -1,6 +1,7 @@
 import { bridgifyObject } from 'yaob'
 
 import { EdgeWalletInfo } from '../../types/types'
+import { runQueued } from '../../util/promise'
 import { asEdgeStorageKeys } from '../login/storage-keys'
 import { ApiInput } from '../root-pixie'
 import {
@@ -69,21 +70,11 @@ export function syncStorageWallet(
   ai: ApiInput,
   walletId: string
 ): Promise<string[]> {
-  const prev = storageSyncQueues.get(walletId) ?? Promise.resolve()
-  const out = prev.then(async () => await doSyncStorageWallet(ai, walletId))
-  const tail = out.then(
-    () => undefined,
-    () => undefined
+  return runQueued(
+    storageSyncQueues,
+    walletId,
+    async () => await doSyncStorageWallet(ai, walletId)
   )
-  storageSyncQueues.set(walletId, tail)
-  tail
-    .then(() => {
-      if (storageSyncQueues.get(walletId) === tail) {
-        storageSyncQueues.delete(walletId)
-      }
-    })
-    .catch(() => undefined)
-  return out
 }
 
 async function doSyncStorageWallet(

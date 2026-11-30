@@ -1,6 +1,5 @@
 import { expect } from 'chai'
 import { afterEach, beforeEach, describe, it } from 'mocha'
-import { base64 } from 'rfc4648'
 
 import {
   ACCOUNT_CACHE_FILES,
@@ -14,22 +13,21 @@ import {
   EdgeFakeWorld,
   makeFakeEdgeWorld
 } from '../../../src/index'
-import { base58 } from '../../../src/util/encoding'
 import { snooze } from '../../../src/util/snooze'
 import {
   createEngineGate,
   fakePluginTestConfig
 } from '../../fake/fake-currency-plugin'
+import {
+  localPath,
+  RACE_WAIT_MS,
+  resetCacheTestHooks,
+  SAVE_WAIT_MS
+} from '../../fake/fake-test-helpers'
 import { fakeUser } from '../../fake/fake-user'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
-
-// Generous wait for the throttled cache savers (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
-
-// Short wait to prove something has *not* happened:
-const RACE_WAIT_MS = 150
 
 interface AccountCachedWorld {
   context: EdgeContext
@@ -111,25 +109,11 @@ async function readAccountCache(account: EdgeAccount): Promise<any> {
 
 describe('account cache', function () {
   beforeEach(function () {
-    fakePluginTestConfig.builtinTokensGate = undefined
-    fakePluginTestConfig.engineGate = undefined
-    walletCacheLoaderHooks.onAccountSeed = undefined
-    walletCacheLoaderHooks.onBulkSeed = undefined
-    walletCacheLoaderHooks.onFallbackSeed = undefined
-    fakeWorldTestConfig.readGate = undefined
-    fakeWorldTestConfig.writeGate = undefined
-    accountCacheSaverConfig.throttleMs = 50
+    resetCacheTestHooks(50)
   })
 
   afterEach(function () {
-    fakePluginTestConfig.builtinTokensGate = undefined
-    fakePluginTestConfig.engineGate = undefined
-    walletCacheLoaderHooks.onAccountSeed = undefined
-    walletCacheLoaderHooks.onBulkSeed = undefined
-    walletCacheLoaderHooks.onFallbackSeed = undefined
-    fakeWorldTestConfig.readGate = undefined
-    fakeWorldTestConfig.writeGate = undefined
-    accountCacheSaverConfig.throttleMs = 5000
+    resetCacheTestHooks(5000)
   })
 
   it('cold login without an account cache boots as on master', async function () {
@@ -969,11 +953,6 @@ describe('write-path staleness', function () {
     await snooze(SAVE_WAIT_MS)
   })
 })
-
-/** The disklet path of a file on a wallet's or account's local storage. */
-function localPath(id: string, file: string): string {
-  return `local/${base58.stringify(base64.parse(id))}/${file}`
-}
 
 /** Returns a sorted copy, so order-insensitive comparisons read cleanly. */
 function sorted(list: string[]): string[] {
