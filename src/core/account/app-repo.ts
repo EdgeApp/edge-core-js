@@ -105,17 +105,15 @@ export async function openAppRepo(
   opts: EdgeOpenAppRepoOptions = {}
 ): Promise<EdgeAppRepo> {
   const { create = false } = opts
-  const { contextAppId } = ai.props.state.login
   if (
     typeof appId !== 'string' ||
     appId === '' ||
     appId.endsWith('.duress') ||
-    // Another app ID with the context app's own repo type, such as
-    // `co.airbitz.wallet` from Edge, would make a repo the account
-    // takes for its own. The check uses the context's app ID, not the
-    // login's, so duress mode refuses the same IDs:
-    (appId !== contextAppId &&
-      makeAccountType(appId) === makeAccountType(contextAppId))
+    // `co.airbitz.wallet` has Edge's own account repo type, so its
+    // repo, opened or created from any context, would become one of
+    // Edge's account repos. No other app ID shares a repo type, and
+    // the check reads only the app ID, so duress mode refuses it too:
+    makeAccountType(appId) === makeAccountType('')
   ) {
     throw new TypeError(`Invalid app ID "${String(appId)}"`)
   }

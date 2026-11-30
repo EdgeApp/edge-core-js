@@ -587,6 +587,10 @@ describe('openAppRepo', function () {
       vaultDuress.openAppRepo(OTHER, { create: true }),
       `Error: No login for app ${OTHER} under this account`
     )
+    await expectRejection(
+      vaultDuress.openAppRepo(AIRBITZ, { create: true }),
+      `TypeError: Invalid app ID "${AIRBITZ}"`
+    )
     await vaultDuress.logout()
 
     const mainAccount = await edgeContext.loginWithPIN('alice', '1111')
@@ -656,6 +660,28 @@ describe('openAppRepo', function () {
 
     const tree = await dumpServerTree(world, edgeAccount)
     expect(findDumps(tree, OTHER)).has.length(1)
+    const [vaultLogin] = findDumps(tree, VAULT)
+    expect(vaultLogin.children ?? []).has.length(0)
+  })
+
+  it("refuses Edge's account repo type from a child-app session", async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const edgeContext = await world.makeEdgeContext(edgeOptions)
+    const edgeAccount = await makeUser(edgeContext, 'dave')
+    const vaultContext = await world.makeEdgeContext(vaultOptions)
+    const vaultAccount = await edgeLogin(vaultContext, edgeAccount)
+
+    // The session holds the vault login's key, so without the refusal
+    // the create would plant a repo of Edge's account repo type:
+    const invalid = `TypeError: Invalid app ID "${AIRBITZ}"`
+    await expectRejection(
+      vaultAccount.openAppRepo(AIRBITZ, { create: true }),
+      invalid
+    )
+    await expectRejection(vaultAccount.openAppRepo(AIRBITZ), invalid)
+
+    const tree = await dumpServerTree(world, edgeAccount)
+    expect(findDumps(tree, AIRBITZ)).has.length(0)
     const [vaultLogin] = findDumps(tree, VAULT)
     expect(vaultLogin.children ?? []).has.length(0)
   })

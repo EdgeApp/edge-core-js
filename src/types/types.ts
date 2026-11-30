@@ -2140,8 +2140,9 @@ export interface EdgeAccount {
    * rejects as missing. Asking for the logged-in app's own ID returns
    * the account's own repo, except for Edge itself: its app ID is
    * empty, which this refuses, so Edge uses `account.disklet` instead.
-   * From Edge, `co.airbitz.wallet` is refused as well, because its
-   * repo type is Edge's own account repo type.
+   * `co.airbitz.wallet` is refused as well, from every app and in
+   * duress mode too, because its repo type is Edge's own account repo
+   * type.
    *
    * With `create`, a missing app login or repo is created. A missing
    * login is created under the logged-in app's login, which must be
