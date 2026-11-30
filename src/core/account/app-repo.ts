@@ -116,7 +116,14 @@ export async function openAppRepo(
     openQueues,
     rootKey,
     async () =>
-      await openQueuedAppRepo(ai, accountId, appId, targetAppId, create)
+      await openQueuedAppRepo(
+        ai,
+        accountId,
+        appId,
+        targetAppId,
+        isDuress,
+        create
+      )
   )
 }
 
@@ -143,11 +150,13 @@ async function openQueuedAppRepo(
   accountId: string,
   appId: string,
   targetAppId: string,
+  isDuress: boolean,
   create: boolean
 ): Promise<EdgeAppRepo> {
   const { sessionKey, login } = getAccountState(ai, accountId)
   // In duress mode the active login is the duress login, so the
-  // `<appId>.duress` login is looked up and created under it:
+  // `<appId>.duress` login is looked up and created under it, however
+  // the session logged in:
   const parentId = login.loginId
   const accountType = makeAccountType(targetAppId)
 
@@ -177,25 +186,32 @@ async function openQueuedAppRepo(
       if (search.type === 'unreachable' || !create) {
         throw new Error(`No login for app ${appId} under this account`)
       }
-      if (!verifyData(parentId, sessionKey.loginId)) {
+      if (!isDuress && !verifyData(parentId, sessionKey.loginId)) {
         throw new Error(`This session cannot create a login for app ${appId}`)
       }
     } else if (!create) {
       throw new Error(`No storage repo for app ${appId}`)
     }
 
-    // Only the session key's own stash has a PIN box that key can
+    // A key login with the main login's key holds the root's key, not
+    // the duress login's, so duress mode creates with the duress
+    // login's own key, which that key reaches:
+    const createKey = isDuress
+      ? decryptChildKey(stashTree, sessionKey, parentId)
+      : sessionKey
+
+    // Only the creating key's own stash has a PIN box that key can
     // decrypt, and the new login's PIN ID derives from the root's
     // username:
-    const { stash: sessionStash } = getStashById(ai, sessionKey.loginId)
-    const sessionView: LoginStash = {
-      ...sessionStash,
+    const { stash: createStash } = getStashById(ai, createKey.loginId)
+    const createView: LoginStash = {
+      ...createStash,
       username: stashTree.username
     }
     stashTree = await ensureAccountExists(
       ai,
-      sessionView,
-      sessionKey,
+      createView,
+      createKey,
       targetAppId
     )
 
@@ -212,7 +228,7 @@ async function openQueuedAppRepo(
 
   // Mount:
   const { id } = walletInfo
-  const { accountWalletInfos } = getAccountState(ai, accountId)
+  const { accountWalletInfos, appRepoIds } = getAccountState(ai, accountId)
   if (accountWalletInfos.some(info => info.id === id)) {
     // The account pixie's boot mounts its own repos, possibly after
     // the API exists (a cache-seeded login), so wait for that instead
@@ -220,6 +236,13 @@ async function openQueuedAppRepo(
     await waitForRepo(ai, accountId, id)
   } else if (ai.props.state.storageWallets[id] == null) {
     await addStorageWallet(ai, walletInfo)
+  } else if (refreshError == null && !appRepoIds.includes(id)) {
+    // An earlier login in this context left the repo mounted, so it
+    // missed what other devices wrote since. Catch up, as the boot
+    // does for the account's own repos:
+    await syncStorageWallet(ai, id).catch((error: unknown) => {
+      ai.props.onError(error)
+    })
   }
   // Throws if the account logged out while the repo was mounting:
   getAccountState(ai, accountId)

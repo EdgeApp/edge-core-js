@@ -232,6 +232,28 @@ describe('openAppRepo', function () {
     expect(await repoB.disklet.getText('items/one.json')).equals('from A')
   })
 
+  it('catches up a repo an earlier login left mounted', async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const contextA = await world.makeEdgeContext(edgeOptions)
+    const accountA = await makeUser(contextA, 'alice')
+    const repoA = await accountA.openAppRepo(VAULT, { create: true })
+    await repoA.disklet.setText('one.txt', 'from A')
+    await repoA.sync()
+    await accountA.logout()
+
+    const contextB = await world.makeEdgeContext(edgeOptions)
+    const accountB = await contextB.loginWithPassword('alice', PASSWORD)
+    const repoB = await accountB.openAppRepo(VAULT)
+    await repoB.disklet.setText('two.txt', 'from B')
+    await repoB.sync()
+
+    // The repo is still mounted in context A, from the first login:
+    const againA = await contextA.loginWithPassword('alice', PASSWORD)
+    const reopened = await againA.openAppRepo(VAULT)
+    expect(reopened.id).equals(repoA.id)
+    expect(await reopened.disklet.getText('two.txt')).equals('from B')
+  })
+
   it('rejects a missing login without create', async function () {
     const world = await makeFakeEdgeWorld([], quiet)
     const context = await world.makeEdgeContext(edgeOptions)
@@ -294,6 +316,36 @@ describe('openAppRepo', function () {
     expect(
       (tree.children ?? []).filter(child => child.appId === `${VAULT}.duress`)
     ).has.length(0)
+  })
+
+  it('creates the duress repo from a key login with the main key', async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const context = await world.makeEdgeContext(edgeOptions)
+    const account = await makeUser(context, 'alice')
+    const mainKey = await account.getLoginKey()
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    await account.logout()
+    await (await context.loginWithPIN('alice', '0000')).logout()
+
+    // The session key is the root's, but the active login is the duress
+    // login:
+    const keyAccount = await context.loginWithKey('alice', mainKey)
+    expect(keyAccount.isDuressAccount).equals(true)
+    const duress = await keyAccount.openAppRepo(VAULT, { create: true })
+    expect(duress.type).equals(`account-repo:${VAULT}.duress`)
+    await keyAccount.logout()
+
+    // A duress PIN session reaches the same login:
+    const pinAccount = await context.loginWithPIN('alice', '0000')
+    expect(pinAccount.isDuressAccount).equals(true)
+    expect((await pinAccount.openAppRepo(VAULT)).id).equals(duress.id)
+    await pinAccount.logout()
+
+    const mainAccount = await context.loginWithPIN('alice', '1111')
+    const tree = await dumpServerTree(world, mainAccount)
+    const [duressLogin] = findDumps(tree, '.duress')
+    expect(findDumps(duressLogin, `${VAULT}.duress`)).has.length(1)
+    expect(findDumps(tree, `${VAULT}.duress`)).has.length(1)
   })
 
   it('never reaches a sibling app from a child-app account', async function () {
