@@ -2059,6 +2059,35 @@ export interface EdgeDataStore {
   ) => Promise<void>
 }
 
+/**
+ * The synced storage repo of an app's login under the account,
+ * as returned by `EdgeAccount.openAppRepo`.
+ */
+export interface EdgeAppRepo {
+  /** The repo's wallet id. */
+  readonly id: string
+
+  /** The repo's key type, `account-repo:<appId>`. */
+  readonly type: string
+
+  /** Encrypted files that sync to the account's other devices. */
+  readonly disklet: Disklet
+
+  /** Files that stay on this device. */
+  readonly localDisklet: Disklet
+
+  /** Pushes local changes and pulls remote ones right away. */
+  readonly sync: () => Promise<void>
+}
+
+export interface EdgeOpenAppRepoOptions {
+  /**
+   * Create the app's login and its repo when they are missing.
+   * Defaults to false, which rejects instead.
+   */
+  create?: boolean
+}
+
 // account -------------------------------------------------------------
 
 export interface EdgeAccountEvents {
@@ -2096,6 +2125,37 @@ export interface EdgeAccount {
   readonly currencyConfig: EdgePluginMap<EdgeCurrencyConfig>
   readonly swapConfig: EdgePluginMap<EdgeSwapConfig>
   readonly dataStore: EdgeDataStore
+
+  /**
+   * Opens the synced storage repo of another app's login under this
+   * account, such as a password manager's repo, so this app can read
+   * and write it.
+   *
+   * The app login is found only within the logged-in app's own
+   * subtree of the login tree: a sibling app's login, or anything
+   * else outside that subtree, is never reached, and asking for one
+   * rejects as missing. Asking for the logged-in app's own ID returns
+   * the account's own repo.
+   *
+   * With `create`, a missing app login or repo is created, under the
+   * logged-in app's login, which must be the login this session holds
+   * the key for.
+   *
+   * In duress mode this always rejects, with or without `create` and
+   * for every app ID, including the logged-in app's own, exactly as it
+   * does for an app that was never set up. It opens, creates and syncs
+   * nothing, so a duress account never reaches another app's repo,
+   * real or duress.
+   *
+   * A repo an earlier login on this context left mounted syncs before
+   * the first open of a session returns. Once opened, the repo syncs
+   * with the account's periodic sync for the rest of the session.
+   * `sync` syncs it right away.
+   */
+  readonly openAppRepo: (
+    appId: string,
+    opts?: EdgeOpenAppRepoOptions
+  ) => Promise<EdgeAppRepo>
 
   // What login method was used?
   readonly edgeLogin: boolean
