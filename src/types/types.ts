@@ -2176,6 +2176,9 @@ export interface EdgeAccount {
    * sync for the rest of the session. `sync` syncs it right away, so
    * a caller that needs other devices' latest writes awaits `sync`
    * after the open.
+   *
+   * An open the account's logout interrupts rejects with the
+   * logged-out error and reports nothing to `onError`.
    */
   readonly openAppRepo: (
     appId: string,

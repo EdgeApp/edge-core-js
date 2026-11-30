@@ -4,6 +4,7 @@ import { EdgeWalletInfo } from '../../types/types'
 import { runQueued } from '../../util/promise'
 import { asEdgeStorageKeys } from '../login/storage-keys'
 import { ApiInput } from '../root-pixie'
+import { RootState } from '../root-reducer'
 import {
   loadRepoStatus,
   makeLocalDisklet,
@@ -26,6 +27,8 @@ export async function addStorageWallet(
   bridgifyObject(localDisklet)
 
   const status: StorageWalletStatus = await loadRepoStatus(paths)
+  // The login logged out while the status loaded, so mount nothing:
+  if (isDetached(ai)) throw new Error(DETACHED)
   dispatch({
     type: 'STORAGE_WALLET_ADDED',
     payload: {
@@ -43,6 +46,8 @@ export async function addStorageWallet(
   const syncPromise = syncStorageWallet(ai, walletInfo.id)
   if (status.lastSync > 0) {
     syncPromise.catch(error => {
+      // A sync that fails because its login logged out is no error:
+      if (isDetached(ai)) return
       const { syncKey } = walletInfo.keys
       const { lastHash } = status
       ai.props.log.error(
@@ -82,14 +87,13 @@ async function doSyncStorageWallet(
   ai: ApiInput,
   walletId: string
 ): Promise<string[]> {
-  const { dispatch, syncClient, state } = ai.props
+  const { dispatch, syncClient } = ai.props
 
   // The wallet may have been deleted (or the user logged out)
   // while this sync waited in line:
-  const storageWallet = state.storageWallets[walletId]
-  if (storageWallet == null) {
-    throw new Error('This storage wallet is no longer attached')
-  }
+  if (isDetached(ai)) throw new Error(DETACHED)
+  const storageWallet = ai.props.state.storageWallets[walletId]
+  if (storageWallet == null) throw new Error(DETACHED)
   const { paths, status } = storageWallet
 
   return await syncRepo(syncClient, paths, { ...status }).then(
@@ -101,4 +105,17 @@ async function doSyncStorageWallet(
       return Object.keys(changes)
     }
   )
+}
+
+const DETACHED = 'This storage wallet is no longer attached'
+
+/**
+ * True once the login whose pixie owns `ai` has logged out. The
+ * account pixie's `destroy` replaces its `state` with one that holds
+ * only an empty `accounts` table, so an action still running on that
+ * input finds no storage wallets at all.
+ */
+function isDetached(ai: ApiInput): boolean {
+  const state: Partial<RootState> = ai.props.state
+  return state.storageWallets == null
 }

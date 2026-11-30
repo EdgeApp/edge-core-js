@@ -10,6 +10,7 @@ import { fakeServerTestConfig } from '../../../src/core/fake/fake-server'
 import { LoginStash } from '../../../src/core/login/login-stash'
 import {
   EdgeAccount,
+  EdgeAppRepo,
   EdgeContext,
   EdgeFakeWorld,
   makeFakeEdgeWorld
@@ -165,6 +166,27 @@ async function pollText(
     }
   }
   throw new Error(`Never read ${path}: ${String(lastError)}`)
+}
+
+/**
+ * Holds every sync of one repo on the fake sync server until
+ * `release`. `held` resolves once the first of them arrives.
+ */
+function holdRepoSync(syncKey: string): {
+  held: Promise<void>
+  release: () => void
+} {
+  const { gate, release } = createEngineGate()
+  let reached: () => void = () => {}
+  const held = new Promise<void>(resolve => {
+    reached = resolve
+  })
+  fakeServerTestConfig.holdSync = key => {
+    if (key !== syncKey) return
+    reached()
+    return gate
+  }
+  return { held, release }
 }
 
 describe('openAppRepo', function () {
@@ -329,6 +351,7 @@ describe('openAppRepo', function () {
   describe('a repo an earlier login left mounted', function () {
     afterEach(function () {
       fakeServerTestConfig.failingSyncKeys = undefined
+      fakeServerTestConfig.holdSync = undefined
     })
 
     /**
@@ -339,6 +362,7 @@ describe('openAppRepo', function () {
       world: EdgeFakeWorld
       contextA: EdgeContext
       againA: EdgeAccount
+      repoB: EdgeAppRepo
       repoId: string
       syncKey: string
     }> {
@@ -358,7 +382,7 @@ describe('openAppRepo', function () {
       await repoB.sync()
 
       const againA = await pinLogin(contextA)
-      return { world, contextA, againA, repoId: repoA.id, syncKey }
+      return { world, contextA, againA, repoB, repoId: repoA.id, syncKey }
     }
 
     it('skips the catch-up when the refresh fails', async function () {
@@ -383,6 +407,26 @@ describe('openAppRepo', function () {
       expect(await reopened.disklet.getText('one.txt')).equals('from A')
       expect(errors).has.length(1)
     })
+
+    it('reports nothing when the account logs out during the catch-up', async function () {
+      const { contextA, againA, repoB, syncKey } = await makeStaleMount()
+      const errors: unknown[] = []
+      contextA.on('error', error => errors.push(error))
+
+      // Device B's sync holds the repo's sync queue, so the open's
+      // catch-up waits in line behind it until after the logout:
+      const { held, release } = holdRepoSync(syncKey)
+      const syncingB = repoB.sync()
+      await held
+      const opening = againA.openAppRepo(VAULT)
+      await snooze(RACE_WAIT_MS)
+      await againA.logout()
+      release()
+      await syncingB
+      await expectRejection(opening, 'Error: The account was logged out')
+      await snooze(RACE_WAIT_MS)
+      expect(errors.map(String)).deep.equals([])
+    })
   })
 
   describe('a repo this device never pulled', function () {
@@ -394,6 +438,8 @@ describe('openAppRepo', function () {
     /** Device A makes the repo and a file; B logs in, never opening it. */
     async function makeUnpulledRepo(): Promise<{
       world: EdgeFakeWorld
+      repoA: EdgeAppRepo
+      contextB: EdgeContext
       accountB: EdgeAccount
       repoId: string
       syncKey: string
@@ -408,7 +454,7 @@ describe('openAppRepo', function () {
       const contextB = await world.makeEdgeContext(edgeOptions)
       const accountB = await pinLogin(contextB)
       const syncKey = await syncKeyOf(accountA, repoA.id)
-      return { world, accountB, repoId: repoA.id, syncKey }
+      return { world, repoA, contextB, accountB, repoId: repoA.id, syncKey }
     }
 
     it('rejects a retry whose sync fails again', async function () {
@@ -430,16 +476,7 @@ describe('openAppRepo', function () {
 
     it('rejects an open whose account logs out while it mounts', async function () {
       const { accountB, syncKey } = await makeUnpulledRepo()
-      const { gate, release } = createEngineGate()
-      let reached: () => void = () => {}
-      const held = new Promise<void>(resolve => {
-        reached = resolve
-      })
-      fakeServerTestConfig.holdSync = key => {
-        if (key !== syncKey) return
-        reached()
-        return gate
-      }
+      const { held, release } = holdRepoSync(syncKey)
 
       // The first sync is in flight when the account logs out:
       const opening = accountB.openAppRepo(VAULT)
@@ -447,6 +484,26 @@ describe('openAppRepo', function () {
       await accountB.logout()
       release()
       await expectRejection(opening, 'Error: The account was logged out')
+    })
+
+    it('rejects an open whose account logs out while its first sync waits', async function () {
+      const { repoA, contextB, accountB, syncKey } = await makeUnpulledRepo()
+      const errors: unknown[] = []
+      contextB.on('error', error => errors.push(error))
+
+      // Device A's sync holds the repo's sync queue, so the open's
+      // first sync waits in line behind it until after the logout:
+      const { held, release } = holdRepoSync(syncKey)
+      const syncingA = repoA.sync()
+      await held
+      const opening = accountB.openAppRepo(VAULT)
+      await snooze(RACE_WAIT_MS)
+      await accountB.logout()
+      release()
+      await syncingA
+      await expectRejection(opening, 'Error: The account was logged out')
+      await snooze(RACE_WAIT_MS)
+      expect(errors.map(String)).deep.equals([])
     })
 
     it('rejects an offline retry', async function () {
@@ -1004,10 +1061,7 @@ describe('openAppRepo', function () {
       const opening = account2.openAppRepo(VAULT)
       await snooze(RACE_WAIT_MS)
       await account2.logout()
-      await expectRejection(
-        opening,
-        'PixieShutdownError: Pixie has been destroyed'
-      )
+      await expectRejection(opening, 'Error: The account was logged out')
 
       // The open released the queue, so the next login's open runs:
       fakePluginTestConfig.builtinTokensGate = undefined
@@ -1153,16 +1207,7 @@ describe('openAppRepo', function () {
       await repoB.sync()
 
       const account = await pinLogin(await world.makeEdgeContext(edgeOptions))
-      const { gate, release } = createEngineGate()
-      let reached: () => void = () => {}
-      const held = new Promise<void>(resolve => {
-        reached = resolve
-      })
-      fakeServerTestConfig.holdSync = key => {
-        if (key !== syncKey) return
-        reached()
-        return gate
-      }
+      const { held, release } = holdRepoSync(syncKey)
 
       const repo = await Promise.race([
         account.openAppRepo(VAULT),
@@ -1179,6 +1224,29 @@ describe('openAppRepo', function () {
 
       release()
       expect(await pollText(repo, 'two.txt', SAVE_WAIT_MS)).equals('from B')
+    })
+
+    it('reports nothing when the account logs out before its sync', async function () {
+      const { world, syncKey } = await makeSyncedDisk()
+      const accountB = await pinLogin(await world.makeEdgeContext(edgeOptions))
+      const repoB = await accountB.openAppRepo(VAULT)
+
+      const context = await world.makeEdgeContext(edgeOptions)
+      const account = await pinLogin(context)
+      const errors: unknown[] = []
+      context.on('error', error => errors.push(error))
+
+      // Device B's sync holds the repo's sync queue, so the open's
+      // background sync waits in line behind it until after the logout:
+      const { held, release } = holdRepoSync(syncKey)
+      const syncingB = repoB.sync()
+      await held
+      await account.openAppRepo(VAULT)
+      await account.logout()
+      release()
+      await syncingB
+      await snooze(RACE_WAIT_MS)
+      expect(errors.map(String)).deep.equals([])
     })
   })
 })

@@ -230,34 +230,44 @@ async function openQueuedAppRepo(
   const { id } = walletInfo
   const { accountWalletInfos, appRepoIds } = getAccountState(ai, accountId)
   const mounted = ai.props.state.storageWallets[id]
-  if (accountWalletInfos.some(info => info.id === id)) {
-    // The account pixie's boot mounts its own repos, possibly after
-    // the API exists (a cache-seeded login), so wait for that instead
-    // of mounting the repo a second time:
-    await waitForAccountRepo(ai, accountId, id)
-  } else if (mounted == null) {
-    // The open queue keeps a second open of this repo from getting
-    // here before this one has mounted it:
-    await addStorageWallet(ai, walletInfo)
-  } else if (mounted.status.lastSync === 0) {
-    // An earlier open mounted the repo, but its first sync failed, so
-    // the repo holds no synced data. As `addStorageWallet` does for a
-    // repo that never synced, the open needs this sync to succeed:
-    await syncStorageWallet(ai, id)
-  } else if (refreshError == null && !appRepoIds.includes(id)) {
-    // An earlier login in this context left the repo mounted, so it
-    // missed what other devices wrote since. Catch up, as the boot
-    // does for the account's own repos. Unlike the boot, and unlike the
-    // open of a synced repo this context never mounted, which both
-    // leave the sync to run in the background (`addStorageWallet`),
-    // the open waits for this catch-up. It is best effort: the
-    // repo has synced before, so a failure goes to `onError` and the
-    // periodic sync retries. When the refresh failed, the sync server
-    // is likely out of reach too, so the open skips the sync, returns
-    // the local copy at once, and leaves the catch-up to that loop:
-    await syncStorageWallet(ai, id).catch((error: unknown) => {
-      ai.props.onError(error)
-    })
+  try {
+    if (accountWalletInfos.some(info => info.id === id)) {
+      // The account pixie's boot mounts its own repos, possibly after
+      // the API exists (a cache-seeded login), so wait for that instead
+      // of mounting the repo a second time:
+      await waitForAccountRepo(ai, accountId, id)
+    } else if (mounted == null) {
+      // The open queue keeps a second open of this repo from getting
+      // here before this one has mounted it:
+      await addStorageWallet(ai, walletInfo)
+    } else if (mounted.status.lastSync === 0) {
+      // An earlier open mounted the repo, but its first sync failed, so
+      // the repo holds no synced data. As `addStorageWallet` does for a
+      // repo that never synced, the open needs this sync to succeed:
+      await syncStorageWallet(ai, id)
+    } else if (refreshError == null && !appRepoIds.includes(id)) {
+      // An earlier login in this context left the repo mounted, so it
+      // missed what other devices wrote since. Catch up, as the boot
+      // does for the account's own repos. Unlike the boot, and unlike
+      // the open of a synced repo this context never mounted, which
+      // both leave the sync to run in the background
+      // (`addStorageWallet`), the open waits for this catch-up. It is
+      // best effort: the repo has synced before, so a failure goes to
+      // `onError` and the periodic sync retries. When the refresh
+      // failed, the sync server is likely out of reach too, so the
+      // open skips the sync, returns the local copy at once, and
+      // leaves the catch-up to that loop:
+      await syncStorageWallet(ai, id).catch((error: unknown) => {
+        // A logout is the open's error, not the sync's:
+        if (ai.props.state.accounts[accountId] == null) return
+        ai.props.onError(error)
+      })
+    }
+  } catch (error: unknown) {
+    // A logout while the repo mounted fails the mount, whatever the
+    // step it stopped, so report the logout:
+    getAccountState(ai, accountId)
+    throw error
   }
   // Throws if the account logged out while the repo was mounting:
   getAccountState(ai, accountId)
