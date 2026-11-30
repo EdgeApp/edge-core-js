@@ -63,22 +63,25 @@ function different(a: any, b: any): boolean {
 }
 
 /**
- * Waits until the account's storage wallet exists. A cache-seeded
- * login emits the account API object before `addStorageWallet` runs,
- * so methods that touch the synced repo pend briefly instead of
- * throwing during that window. Rejects if the account logs out.
+ * Waits until the account's storage wallet exists, or, given a
+ * `walletId`, another of the account's own repos the boot mounts.
+ * A cache-seeded login emits the account API object before
+ * `addStorageWallet` runs, so methods that touch the synced repo pend
+ * briefly instead of throwing during that window. Rejects if the
+ * account logs out.
  */
 export function waitForAccountRepo(
   ai: ApiInput,
-  accountId: string
+  accountId: string,
+  walletId?: string
 ): Promise<unknown> {
   return ai.waitFor(props => {
     const accountState = props.state.accounts[accountId]
     if (accountState == null) {
       throw new Error('The account was logged out')
     }
-    const { accountWalletInfo } = accountState
-    if (props.state.storageWallets[accountWalletInfo.id] != null) return true
+    const id = walletId ?? accountState.accountWalletInfo.id
+    if (props.state.storageWallets[id] != null) return true
 
     // The repo is still missing. If the boot loads failed terminally,
     // it is never coming, so reject instead of pending forever:

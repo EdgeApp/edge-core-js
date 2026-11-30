@@ -687,13 +687,33 @@ const messagesRoute: Serverlet<ApiRequest> = request => {
 
 // sync: -------------------------------------------------------------------
 
+/**
+ * Test hooks for the fake sync server, following the same
+ * mutable-config pattern as `fakeWorldTestConfig`. The sync server
+ * fails every request for a repo whose sync key (lowercase hex) is in
+ * `failingSyncKeys`, while the login server and other repos stay up.
+ * When `holdSync` returns a promise for a request's sync key, the
+ * server answers that request only once the promise resolves.
+ */
+export const fakeServerTestConfig: {
+  failingSyncKeys?: string[]
+  holdSync?: (syncKey: string) => Promise<void> | undefined
+} = {}
+
 const withRepo =
   (server: Serverlet<RepoRequest>): Serverlet<DbRequest> =>
-  request => {
+  async request => {
     const { db, path } = request
     const elements = path.split('/')
     const syncKey = elements[4]
     // const hash = elements[5]
+
+    const hold = fakeServerTestConfig.holdSync?.(syncKey)
+    if (hold != null) await hold
+
+    if (fakeServerTestConfig.failingSyncKeys?.includes(syncKey) === true) {
+      return jsonResponse({ msg: 'Fake sync failure' }, { status: 503 })
+    }
 
     const repo = db.repos.get(syncKey)
     if (repo == null) {
@@ -701,7 +721,7 @@ const withRepo =
       return jsonResponse({ msg: 'Hash not found' }, { status: 404 })
     }
 
-    return server({ ...request, repo })
+    return await server({ ...request, repo })
   }
 
 const storeReadRoute = withRepo(request => {
