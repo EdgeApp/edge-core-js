@@ -44,6 +44,7 @@ import {
 import { AccountCacheFile, AccountCacheWallet } from './account-cleaners'
 import { loadAllWalletStates, reloadPluginSettings } from './account-files'
 import { AccountState, initialCustomTokens } from './account-reducer'
+import { syncAppRepos } from './app-repo'
 import {
   loadBuiltinTokens,
   loadCustomTokens,
@@ -272,6 +273,9 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
             loadAllWalletStates(ai, accountId)
           ])
         }
+
+        // Other apps' repos reload nothing in core:
+        await syncAppRepos(ai, accountId)
       }
 
       async function doLoginSync(): Promise<void> {
