@@ -20,7 +20,7 @@ export function validateServer(server: string): void {
   }
 
   throw new Error(
-    `Only *.edge.app, *.edgetest.co, localhost, or private LAN addresses (http/ws) are valid login domain names, not ${url.hostname}`
+    `Only *.edge.app, *.edgetest.app, *.edgetest.co, localhost, or private LAN addresses (http/ws) are valid login domain names, not ${url.hostname}`
   )
 }
 

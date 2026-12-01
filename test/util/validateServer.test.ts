@@ -4,7 +4,7 @@ import { describe, it } from 'mocha'
 import { validateServer } from '../../src/util/validateServer'
 
 const rejectMessage =
-  'Only *.edge.app, *.edgetest.co, localhost, or private LAN addresses (http/ws) are valid login domain names'
+  'Only *.edge.app, *.edgetest.app, *.edgetest.co, localhost, or private LAN addresses (http/ws) are valid login domain names'
 
 describe('validateServer', function () {
   it('accepts valid login server overrides', function () {
