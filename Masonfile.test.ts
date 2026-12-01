@@ -257,6 +257,12 @@ describe('this repository', () => {
     const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
     if (pkg.name === 'react-native-monero') {
       assert.equal(PACK.tools.xcode, '>=26 <27')
+      // Host compiles use that Xcode's macOS SDK, not a newer one's.
+      assert.ok(
+        (PACK.prelude ?? []).includes(
+          'export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"'
+        )
+      )
     } else if (PACK.native) {
       assert.equal(PACK.tools.xcode, '>=26')
     } else {
@@ -475,10 +481,14 @@ describe('the build stage', () => {
 
 describe('build commands', () => {
   it('puts the config directories first on PATH', () => {
-    assert.equal(withPath('make', []), 'make')
+    assert.equal(withPath('make', [], []), 'make')
     assert.equal(
-      withPath('make', ['$ANDROID_HOME/cmake/3.22.1/bin', '/x']),
+      withPath('make', ['$ANDROID_HOME/cmake/3.22.1/bin', '/x'], []),
       'export PATH="$ANDROID_HOME/cmake/3.22.1/bin:/x:$PATH"; make'
+    )
+    assert.equal(
+      withPath('make', ['/x'], ['export A="$(b)"']),
+      'export A="$(b)"; export PATH="/x:$PATH"; make'
     )
   })
 
