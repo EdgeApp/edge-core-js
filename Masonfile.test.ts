@@ -229,6 +229,24 @@ describe('this repository', () => {
     assert.equal(PACK.native, natives.includes(pkg.name))
   })
 
+  it('checks every download against a pinned SHA-256', () => {
+    for (const cmd of PACK.build) {
+      for (const m of cmd.matchAll(/curl [^&|]*?(\S+)\.(zip|tar\.\w+)\b/g)) {
+        const file = `${m[1].split('/').pop() ?? ''}.${m[2]}`
+        assert.match(
+          cmd,
+          new RegExp(
+            `echo "[0-9a-f]{64}  [^"]*${file.replace(
+              /[.]/g,
+              '\\.'
+            )}" \\| shasum -a 256 -c -`
+          ),
+          `${file} is checked before use`
+        )
+      }
+    }
+  })
+
   it('names only scripts the repository has', () => {
     const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
     for (const cmd of PACK.build) {
