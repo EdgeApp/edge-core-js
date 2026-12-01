@@ -16,9 +16,9 @@ import { join } from 'node:path'
 // The work is two stages, so the Space key never reaches npm, the module's
 // own scripts or a native toolchain: `build` declares no secret, and
 // `upload` takes only the stashed tarball (no checkout) and alone declares
-// DEV_SPACE, a value secret holding JSON { accessKeyId, secretAccessKey }
-// (and optionally bucket and region). It signs its requests itself, so the
-// key is never on a command line, and prints neither field.
+// DEV_SPACE, a value secret holding JSON { accessKeyId, secretAccessKey,
+// bucket, region } for the Space. It signs its requests itself, so the key
+// is never on a command line, and prints neither key field.
 //
 // A run without `pack` runs the repository's tests. Nothing is published to
 // npm, and nothing builds on push: every run is requested.
@@ -56,8 +56,7 @@ export const PACK: PackConfig = {
 export const MAC = { type: 'macos-arm64', os: 'macos', arch: 'arm64' } as const
 export const LINUX = { type: 'linux-x86', os: 'linux', arch: 'x64' } as const
 
-/** The Edge dev Space: objects go to its origin and are served from balls.edge.app. */
-export const SPACE = { bucket: 'balls-edge-app', region: 'sfo3' }
+/** The Edge dev Space's public address; objects go to the origin DEV_SPACE names. */
 export const PUBLIC_BASE = 'https://balls.edge.app'
 /** Where the build stage leaves the tarball and its record. */
 const OUT = '.mason-pack'
@@ -437,7 +436,7 @@ export interface SpaceKey {
   region: string
 }
 
-/** DEV_SPACE's JSON, checked, with the Space's bucket and region as defaults. */
+/** DEV_SPACE's JSON, checked: the key, and the Space's bucket and region. */
 export function spaceKey(text: string): SpaceKey {
   let value: any
   try {
@@ -449,8 +448,10 @@ export function spaceKey(text: string): SpaceKey {
   if (typeof accessKeyId !== 'string' || typeof secretAccessKey !== 'string') {
     throw new Error('DEV_SPACE needs accessKeyId and secretAccessKey')
   }
-  const bucket = typeof value.bucket === 'string' ? value.bucket : SPACE.bucket
-  const region = typeof value.region === 'string' ? value.region : SPACE.region
+  const { bucket, region } = value
+  if (typeof bucket !== 'string' || typeof region !== 'string') {
+    throw new Error('DEV_SPACE needs bucket and region')
+  }
   if (!/^[a-z0-9.-]+$/.test(bucket) || !/^[a-z0-9-]+$/.test(region)) {
     throw new Error('DEV_SPACE has a bad bucket or region')
   }

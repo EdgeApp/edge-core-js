@@ -40,8 +40,8 @@ const KEY = {
 }
 const DEV_SPACE = JSON.stringify({
   ...KEY,
-  bucket: 'balls-edge-app',
-  region: 'sfo3'
+  bucket: 'fixture-bucket',
+  region: 'fixture-1'
 })
 
 type Call = [string, ...any[]]
@@ -515,8 +515,8 @@ describe('the upload stage', () => {
     assert.deepEqual(
       requests.map(r => `${r.method} ${r.url}`),
       [
-        `HEAD https://balls-edge-app.sfo3.digitaloceanspaces.com/${name}`,
-        `PUT https://balls-edge-app.sfo3.digitaloceanspaces.com/${name}`
+        `HEAD https://fixture-bucket.fixture-1.digitaloceanspaces.com/${name}`,
+        `PUT https://fixture-bucket.fixture-1.digitaloceanspaces.com/${name}`
       ]
     )
     const put = requests[1].headers
@@ -524,7 +524,7 @@ describe('the upload stage', () => {
     assert.equal(put['content-type'], 'application/octet-stream')
     assert.match(
       put.authorization,
-      /^AWS4-HMAC-SHA256 Credential=DO00FIXTUREACCESSKEY\/\d{8}\/sfo3\/s3\/aws4_request, SignedHeaders=content-type;host;x-amz-acl;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/
+      /^AWS4-HMAC-SHA256 Credential=DO00FIXTUREACCESSKEY\/\d{8}\/fixture-1\/s3\/aws4_request, SignedHeaders=content-type;host;x-amz-acl;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/
     )
     assert.equal(put.host, undefined)
     assert.match(
@@ -607,14 +607,18 @@ describe('the upload stage', () => {
 })
 
 describe('the Space key', () => {
-  it('reads DEV_SPACE with the Space as the default', () => {
-    assert.deepEqual(spaceKey(JSON.stringify(KEY)), {
-      ...KEY,
-      bucket: 'balls-edge-app',
-      region: 'sfo3'
-    })
-    assert.equal(spaceKey(DEV_SPACE).bucket, 'balls-edge-app')
-    for (const bad of ['nope', '{}', 'null', '{"accessKeyId":1}']) {
+  it('reads the key, bucket and region from DEV_SPACE alone', () => {
+    const space = { bucket: 'fixture-bucket', region: 'fixture-1' }
+    assert.deepEqual(spaceKey(DEV_SPACE), { ...KEY, ...space })
+    for (const bad of [
+      'nope',
+      '{}',
+      'null',
+      '{"accessKeyId":1}',
+      JSON.stringify(KEY),
+      JSON.stringify({ ...KEY, bucket: 'fixture-bucket' }),
+      JSON.stringify({ ...KEY, region: 'fixture-1' })
+    ]) {
       let message = ''
       try {
         spaceKey(bad)
@@ -624,7 +628,8 @@ describe('the Space key', () => {
       assert.match(message, /DEV_SPACE/)
     }
     assert.throws(
-      () => spaceKey(JSON.stringify({ ...KEY, bucket: 'Bad Bucket' })),
+      () =>
+        spaceKey(JSON.stringify({ ...KEY, ...space, bucket: 'Bad Bucket' })),
       /bad bucket/
     )
   })
@@ -675,7 +680,7 @@ describe('the Space key', () => {
 
   it('dates its requests in the x-amz-date form', () => {
     const headers = signedRequest(
-      { ...KEY, bucket: 'balls-edge-app', region: 'sfo3' },
+      { ...KEY, bucket: 'fixture-bucket', region: 'fixture-1' },
       'HEAD',
       'x.tgz',
       new Uint8Array(),
@@ -688,7 +693,7 @@ describe('the Space key', () => {
     )
     assert.match(
       headers.authorization,
-      /Credential=DO00FIXTUREACCESSKEY\/20261130\/sfo3\/s3\/aws4_request/
+      /Credential=DO00FIXTUREACCESSKEY\/20261130\/fixture-1\/s3\/aws4_request/
     )
     assert.equal(headers['x-amz-acl'], undefined)
   })
