@@ -253,6 +253,17 @@ describe('this repository', () => {
     }
   })
 
+  it('builds react-native-monero with Xcode 26, which its iOS target needs', () => {
+    const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
+    if (pkg.name === 'react-native-monero') {
+      assert.equal(PACK.tools.xcode, '>=26 <27')
+    } else if (PACK.native) {
+      assert.equal(PACK.tools.xcode, '>=26')
+    } else {
+      assert.equal(PACK.tools.xcode, undefined)
+    }
+  })
+
   it('names only scripts the repository has', () => {
     const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
     for (const cmd of PACK.build) {
