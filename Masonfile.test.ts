@@ -24,6 +24,7 @@ import {
   packUpload,
   parsePins,
   pinsHash,
+  printFailureLogs,
   runTests,
   setup,
   sigV4Authorization,
@@ -419,6 +420,31 @@ describe('the build stage', () => {
     const result = await packBuild(ctx)
     assert.equal(readFileSync(join(root, 'package.json'), 'utf8'), before)
     assert.equal(result.name, 'edge-fixture-1.2.3-3fa9c2d1.tgz')
+  })
+
+  it("prints the module's build logs when the pack fails", async () => {
+    const { ctx, calls } = recordStage({})
+    const sh = ctx.sh
+    ctx.sh = async (cmd: string, options: any) => {
+      if (cmd.includes('npm pack')) throw new Error('pack failed')
+      return await sh(cmd, options)
+    }
+    await assert.rejects(packBuild(ctx), /pack failed/)
+    const tails = calls.filter(
+      c => c[0] === 'sh' && String(c[1]).includes('tail -n 80')
+    )
+    assert.equal(tails.length, (PACK.failureLogs ?? []).length)
+    for (const [, , options] of tails) assert.equal(options.allowFailure, true)
+
+    const seen: Call[] = []
+    const fake: any = {
+      sh: async (...args: unknown[]) => {
+        seen.push(['sh', ...args])
+        return { code: 0, stdout: '', stderr: '' }
+      }
+    }
+    await printFailureLogs(fake, ['tmp/logs/*.log'])
+    assert.match(String(seen[0][1]), /^for f in tmp\/logs\/\*\.log; do .*tail -n 80/)
   })
 
   it('fails when npm pack leaves no single tarball', async () => {

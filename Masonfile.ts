@@ -39,6 +39,8 @@ interface PackConfig {
   commands?: string[]
   /** Environment for the install, build, pack and test commands (a larger Node heap). */
   env?: Record<string, string>
+  /** Logs the module's own build writes (globs); their tails are printed when the pack fails. */
+  failureLogs?: string[]
   /** The build stage's limit. */
   timeout: string
 }
@@ -285,6 +287,22 @@ export async function ensureCommands(
   }
 }
 
+/**
+ * Prints the last lines of each log the module's build wrote, since a native
+ * build leaves the real error in its own files on the node.
+ */
+export async function printFailureLogs(
+  ctx: Stage,
+  globs: string[] = PACK.failureLogs ?? []
+): Promise<void> {
+  for (const glob of globs) {
+    await ctx.sh(
+      `for f in ${glob}; do [ -f "$f" ] && { echo "== $f"; tail -n 80 "$f"; }; done; true`,
+      { allowFailure: true }
+    )
+  }
+}
+
 export async function packBuild(ctx: Stage): Promise<PackBuild> {
   const pins = parsePins(ctx.run.params.pins)
   const pkgPath = join(ctx.workspace, 'package.json')
@@ -310,7 +328,12 @@ export async function packBuild(ctx: Stage): Promise<PackBuild> {
   const out = join(ctx.workspace, OUT)
   await mkdir(out, { recursive: true })
   await ctx.log.section('pack', async () => {
-    await ctx.sh(withPath(`npm pack --pack-destination ${OUT}`), { env })
+    try {
+      await ctx.sh(withPath(`npm pack --pack-destination ${OUT}`), { env })
+    } catch (error) {
+      await printFailureLogs(ctx)
+      throw error
+    }
   })
   const packed = (await readdir(out)).filter(f => f.endsWith('.tgz'))
   if (packed.length !== 1) {
