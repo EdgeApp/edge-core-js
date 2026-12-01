@@ -54,7 +54,11 @@ export const PACK: PackConfig = {
   timeout: '1h'
 }
 
-/** The machines the pools make: Macs for Xcode, Linux for the rest. */
+/**
+ * The machines the pools make: Macs for Xcode, Linux for the rest. Only the
+ * Linux cloud pool is linux-x86, so a Linux stage never lands on a local
+ * Mac or the signing node.
+ */
 export const MAC = { type: 'macos-arm64', os: 'macos', arch: 'arm64' } as const
 export const LINUX = { type: 'linux-x86', os: 'linux', arch: 'x64' } as const
 
@@ -97,7 +101,7 @@ export function setup(m: Setup): void {
           run: packBuild
         })
         w.stage('upload', {
-          on: [LINUX, MAC],
+          on: LINUX,
           checkout: false,
           secrets: ['DEV_SPACE'],
           timeout: '30m',

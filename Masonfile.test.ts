@@ -197,13 +197,18 @@ describe('Masonfile setup', () => {
     )
     const build = stages[0][2]
     assert.deepEqual(build.on, PACK.native ? MAC : LINUX)
+    // A library's every stage is on the Linux pool alone.
+    if (!PACK.native) {
+      for (const [, , options] of stages) assert.deepEqual(options.on, LINUX)
+    }
     assert.deepEqual(build.tools, PACK.tools)
     assert.equal(build.secrets, undefined)
     assert.equal(build.run.name, 'packBuild')
     const upload = stages[1][2]
     assert.deepEqual(upload.secrets, ['DEV_SPACE'])
     assert.equal(upload.checkout, false)
-    assert.deepEqual(upload.on, [LINUX, MAC])
+    // Only the Linux cloud pool is linux-x86: the upload never lands on a Mac.
+    assert.deepEqual(upload.on, LINUX)
     assert.equal(upload.run.name, 'packUpload')
   })
 })
@@ -444,7 +449,10 @@ describe('the build stage', () => {
       }
     }
     await printFailureLogs(fake, ['tmp/logs/*.log'])
-    assert.match(String(seen[0][1]), /^for f in tmp\/logs\/\*\.log; do .*tail -n 80/)
+    assert.match(
+      String(seen[0][1]),
+      /^for f in tmp\/logs\/\*\.log; do .*tail -n 80/
+    )
   })
 
   it('fails when npm pack leaves no single tarball', async () => {
