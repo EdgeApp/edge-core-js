@@ -70,7 +70,7 @@
     "prepare.dev": "EDGE_MODE=development npm-run-all clean -p build.*",
     "prepare": "husky install && npm-run-all clean -p build.*",
     "start": "webpack serve",
-    "test": "mocha",
+    "test": "mocha && node -r sucrase/register --test Masonfile.test.ts",
     "types": "tsc",
     "verify": "npm-run-all lint types prepare test"
   },
