@@ -2,3 +2,5 @@
 /lib/
 /types.js
 /types.mjs
+# Typed by @mason/types, which is not on npm:
+/Masonfile.*
