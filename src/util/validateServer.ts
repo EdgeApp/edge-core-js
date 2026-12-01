@@ -1,8 +1,9 @@
 /**
- * We only accept *.edge.app, *.edgetest.app, *.edgetest.co, localhost,
- * or (for http/ws only) private LAN IPv4.
- * https/wss still require localhost, *.edge.app, *.edgetest.app or
- * *.edgetest.co; private IPs are not accepted on secure schemes.
+ * Accepts https/wss servers on localhost, *.edge.app, *.edgetest.app or
+ * *.edgetest.co (the Edge test stack domain), and http/ws servers on
+ * localhost or a private LAN IPv4 address. Private IPs are only for
+ * local development servers, which run plain http/ws, so https/wss
+ * refuse them.
  */
 export function validateServer(server: string): void {
   const url = new URL(server)
