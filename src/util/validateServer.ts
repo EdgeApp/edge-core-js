@@ -1,7 +1,8 @@
 /**
- * We only accept *.edge.app, localhost, or (for http/ws only) private LAN IPv4.
- * https/wss still require localhost or *.edge(test)?.app; private IPs are not
- * accepted on secure schemes.
+ * We only accept *.edge.app, *.edgetest.app, *.edgetest.co, localhost,
+ * or (for http/ws only) private LAN IPv4.
+ * https/wss still require localhost, *.edge.app, *.edgetest.app or
+ * *.edgetest.co; private IPs are not accepted on secure schemes.
  */
 export function validateServer(server: string): void {
   const url = new URL(server)
@@ -11,11 +12,15 @@ export function validateServer(server: string): void {
   }
   if (url.protocol === 'https:' || url.protocol === 'wss:') {
     if (url.hostname === 'localhost') return
-    if (/^([A-Za-z0-9_-]+\.)*edge(test)?\.app$/.test(url.hostname)) return
+    if (
+      /^([A-Za-z0-9_-]+\.)*(edge(test)?\.app|edgetest\.co)$/.test(url.hostname)
+    ) {
+      return
+    }
   }
 
   throw new Error(
-    `Only *.edge.app, localhost, or private LAN addresses (http/ws) are valid login domain names, not ${url.hostname}`
+    `Only *.edge.app, *.edgetest.co, localhost, or private LAN addresses (http/ws) are valid login domain names, not ${url.hostname}`
   )
 }
 
