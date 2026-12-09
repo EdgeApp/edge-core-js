@@ -7,7 +7,10 @@ import { join } from 'node:path'
 // `pack: true` checks out the requested commit, pins the deeper modules the
 // composition names (`pins`, a JSON map of package to tarball URL) in every
 // dependency section of package.json except peerDependencies, installs with
-// lifecycle scripts off, builds, and packs. The tarball is named
+// lifecycle scripts off, builds, and packs. A pin is only ever another pack
+// on balls.edge.app of the package it pins, and `pinsIntegrity` carries each
+// one's sha512, which the lockfile the install used must match before any
+// build command runs. The tarball is named
 // <package>-<version>-<commit8>[-p<pinsHash6>].tgz and uploaded to the Edge
 // dev Space, served at https://balls.edge.app/<name>; a name already there is
 // never uploaded again. The run's pack.json artifact (and the upload stage's
@@ -90,6 +93,12 @@ export function setup(m: Setup): void {
           default: '{}',
           description:
             'JSON map of package name to tarball URL, pinned before packing'
+        },
+        pinsIntegrity: {
+          type: 'text',
+          default: '{}',
+          description:
+            "JSON map of each pinned package to its tarball's sha512 integrity"
         }
       }
     },
@@ -149,12 +158,147 @@ export function parsePins(text: unknown): Record<string, string> {
     if (!/^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/.test(name)) {
       throw new Error(`pins: ${name} is not a package name`)
     }
-    if (typeof url !== 'string' || !/^https:\/\/[^\s]+\.tgz$/.test(url)) {
-      throw new Error(`pins: ${name} must map to an https .tgz URL`)
+    if (typeof url !== 'string' || !pinUrl(name).test(url)) {
+      throw new Error(
+        `pins: ${name} must map to a pack of ${name}, ${PUBLIC_BASE}/${tarballBase(
+          name
+        )}-<version>-<commit8>[-p<pinsHash6>].tgz`
+      )
     }
     pins[name] = url
   }
   return pins
+}
+
+/**
+ * The URLs a pin of a package may name: a tarball this workflow packed from
+ * that same package, served from balls.edge.app.
+ */
+export function pinUrl(name: string): RegExp {
+  const escape = (text: string): string =>
+    text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+  return new RegExp(
+    `^${escape(PUBLIC_BASE)}/${escape(
+      tarballBase(name)
+    )}-\\d+\\.\\d+\\.\\d+[0-9A-Za-z.+-]*-[0-9a-f]{8}(-p[0-9a-f]{6})?\\.tgz$`
+  )
+}
+
+/**
+ * The `pinsIntegrity` param, checked: npm's sha512 integrity for each pin,
+ * and nothing else.
+ */
+export function parsePinsIntegrity(
+  text: unknown,
+  pins: Record<string, string>
+): Record<string, string> {
+  const raw = typeof text === 'string' && text.trim() !== '' ? text : '{}'
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    throw new Error('pinsIntegrity is not JSON')
+  }
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(
+      'pinsIntegrity must be a JSON object of package name to sha512'
+    )
+  }
+  const sums: Record<string, string> = {}
+  for (const [name, sum] of Object.entries(value)) {
+    if (pins[name] == null) {
+      throw new Error(`pinsIntegrity: ${name} is not pinned`)
+    }
+    if (typeof sum !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(sum)) {
+      throw new Error(`pinsIntegrity: ${name} must map to a sha512- integrity`)
+    }
+    sums[name] = sum
+  }
+  for (const name of Object.keys(pins)) {
+    if (sums[name] == null) {
+      throw new Error(`pinsIntegrity has no sha512 for ${name}`)
+    }
+  }
+  return sums
+}
+
+/**
+ * Each tarball URL the lockfile resolves to, with the integrities it records
+ * for it: package-lock.json's packages (and a v1 lockfile's nested
+ * dependencies), or yarn.lock's entries.
+ */
+export function lockedIntegrities(
+  lockfile: string,
+  installer: 'npm' | 'yarn' = PACK.installer
+): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  const add = (resolved: unknown, sum: unknown): void => {
+    if (typeof resolved !== 'string') return
+    const url = resolved.replace(/#.*$/, '')
+    const list = out.get(url) ?? []
+    list.push(typeof sum === 'string' ? sum : '')
+    out.set(url, list)
+  }
+  if (installer === 'yarn') {
+    for (const entry of lockfile.split(/\n\s*\n/)) {
+      const resolved = /^\s+resolved "([^"]+)"/m.exec(entry)
+      if (resolved == null) continue
+      const sum = /^\s+integrity "?([^"\n]+?)"?\s*$/m.exec(entry)
+      add(resolved[1], sum?.[1])
+    }
+    return out
+  }
+  const lock = JSON.parse(lockfile)
+  for (const entry of Object.values<any>(lock.packages ?? {})) {
+    add(entry?.resolved, entry?.integrity)
+  }
+  const walk = (deps: Record<string, any> | undefined): void => {
+    for (const entry of Object.values<any>(deps ?? {})) {
+      add(entry?.version, entry?.integrity)
+      walk(entry?.dependencies)
+    }
+  }
+  walk(lock.dependencies)
+  return out
+}
+
+/**
+ * Fails unless the lockfile resolves every pin to its URL, and every copy it
+ * locks carries the pinned sha512, so the install used the bytes the
+ * composition named.
+ */
+export function checkPinIntegrity(
+  locked: Map<string, string[]>,
+  pins: Record<string, string>,
+  sums: Record<string, string>
+): void {
+  for (const [name, url] of Object.entries(sortedPins(pins))) {
+    const found = locked.get(url)
+    if (found == null || found.length === 0) {
+      throw new Error(`pins: the lockfile does not resolve ${name} to ${url}`)
+    }
+    for (const sum of found) {
+      const sha512 = sum.split(/\s+/).find(part => part.startsWith('sha512-'))
+      if (sha512 !== sums[name]) {
+        throw new Error(
+          `pins: the lockfile locks ${url} as ${
+            sha512 ?? 'no sha512'
+          }, not the ${sums[name]} pinsIntegrity names`
+        )
+      }
+    }
+  }
+}
+
+/** The lockfile the installer wrote. */
+export async function readLockfile(workspace: string): Promise<string> {
+  return await readFile(
+    join(
+      workspace,
+      PACK.installer === 'yarn' ? 'yarn.lock' : 'package-lock.json'
+    ),
+    'utf8'
+  )
 }
 
 /** The pins in a stable order, as the hash and pack.json carry them. */
@@ -209,9 +353,14 @@ export function applyPins(
 
 // ---- names ----------------------------------------------------------------
 
+/** A package's name as its tarballs start: a scoped name's @ dropped, its / turned to -. */
+export function tarballBase(name: string): string {
+  return name.replace(/^@/, '').replace(/\//g, '-')
+}
+
 /**
- * <package>-<version>-<commit8>[-p<pinsHash6>].tgz, with a scoped name's @
- * dropped and its / turned to -.
+ * <package>-<version>-<commit8>[-p<pinsHash6>].tgz, the package named as
+ * tarballBase names it.
  */
 export function tarballName(
   name: string,
@@ -220,7 +369,7 @@ export function tarballName(
   pins: Record<string, string>
 ): string {
   if (!/^[0-9a-f]{8,40}$/.test(commit)) throw new Error(`bad commit ${commit}`)
-  const base = name.replace(/^@/, '').replace(/\//g, '-')
+  const base = tarballBase(name)
   const suffix = Object.keys(pins).length > 0 ? `-p${pinsHash(pins)}` : ''
   const out = `${base}-${version}-${commit.slice(0, 8)}${suffix}.tgz`
   if (!/^[A-Za-z0-9][A-Za-z0-9._+-]*\.tgz$/.test(out)) {
@@ -316,6 +465,7 @@ export async function printFailureLogs(
 
 export async function packBuild(ctx: Stage): Promise<PackBuild> {
   const pins = parsePins(ctx.run.params.pins)
+  const sums = parsePinsIntegrity(ctx.run.params.pinsIntegrity, pins)
   const pkgPath = join(ctx.workspace, 'package.json')
   const pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
   const pinned = Object.keys(pins).length > 0
@@ -330,6 +480,15 @@ export async function packBuild(ctx: Stage): Promise<PackBuild> {
   await ctx.log.section('install', async () => {
     for (const cmd of installCommands(pinned)) await ctx.sh(cmd, { env })
   })
+  // The install ran no scripts; nothing the pins brought in has run yet.
+  if (pinned) {
+    checkPinIntegrity(
+      lockedIntegrities(await readLockfile(ctx.workspace)),
+      pins,
+      sums
+    )
+    ctx.log.info('every pin matches its pinsIntegrity in the lockfile')
+  }
   // The build commands come first, so one can provide a command (a link to
   // the NDK's llvm-objcopy) before the check looks for it.
   await ctx.log.section('build', async () => {

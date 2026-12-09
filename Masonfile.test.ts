@@ -17,12 +17,16 @@ import {
   MAC,
   PACK,
   applyPins,
+  checkPinIntegrity,
   ensureCommands,
   installCommands,
   integrity,
+  lockedIntegrities,
   packBuild,
   packUpload,
   parsePins,
+  parsePinsIntegrity,
+  pinUrl,
   pinsHash,
   printFailureLogs,
   runTests,
@@ -47,8 +51,31 @@ const DEV_SPACE = JSON.stringify({
 
 type Call = [string, ...any[]]
 
+/** A pin, and its tarball's integrity. */
+const PIN_URL = 'https://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz'
+const PIN_SUM = integrity(Buffer.from('pinned tarball'))
+
+/** The lockfile this repository's installer writes, locking each URL to its integrity. */
+function lockfileOf(locked: Record<string, string>): string {
+  if (PACK.installer === 'yarn') {
+    return Object.entries(locked)
+      .map(
+        ([url, sum]) =>
+          `"zcash-native@${url}":\n  version "0.1.2"\n  resolved "${url}#0123"\n  integrity ${sum}\n`
+      )
+      .join('\n')
+  }
+  const packages: Record<string, unknown> = { '': { name: 'edge-fixture' } }
+  Object.entries(locked).forEach(([url, sum], i) => {
+    packages[`node_modules/dep${i}`] = { resolved: url, integrity: sum }
+  })
+  return JSON.stringify({ lockfileVersion: 3, packages })
+}
+
 /** A recording `Setup` for one set of params. */
-function recordSetup(params: Record<string, unknown>): {
+function recordSetup(
+  params: Record<string, unknown>
+): {
   calls: Call[]
   m: any
 } {
@@ -77,6 +104,8 @@ afterEach(() => {
 function recordStage(opts: {
   pkg?: Record<string, any>
   pins?: string
+  pinsIntegrity?: string
+  lockfile?: string
   secrets?: Record<string, string>
 }): { ctx: any; calls: Call[]; logs: string[]; root: string } {
   const root = mkdtempSync(join(tmpdir(), 'masonfile-'))
@@ -90,12 +119,25 @@ function recordStage(opts: {
     optionalDependencies: { 'zcash-native': '0.1.1' }
   }
   writeFileSync(join(root, 'package.json'), JSON.stringify(pkg, null, 2))
+  if (opts.lockfile != null) {
+    writeFileSync(
+      join(root, PACK.installer === 'yarn' ? 'yarn.lock' : 'package-lock.json'),
+      opts.lockfile
+    )
+  }
   const calls: Call[] = []
   const logs: string[] = []
   const secrets = opts.secrets ?? {}
   const ctx = {
     workspace: root,
-    run: { commit: COMMIT, params: { pack: true, pins: opts.pins ?? '{}' } },
+    run: {
+      commit: COMMIT,
+      params: {
+        pack: true,
+        pins: opts.pins ?? '{}',
+        pinsIntegrity: opts.pinsIntegrity ?? '{}'
+      }
+    },
     log: {
       info: (s: string) => logs.push(s),
       warn: (s: string) => logs.push(s),
@@ -178,6 +220,8 @@ describe('Masonfile setup', () => {
     })
     assert.equal(options.params.pins.type, 'text')
     assert.equal(options.params.pins.default, '{}')
+    assert.equal(options.params.pinsIntegrity.type, 'text')
+    assert.equal(options.params.pinsIntegrity.default, '{}')
     const stages = calls.filter(c => c[0] === 'stage')
     assert.deepEqual(
       stages.map(c => c[1]),
@@ -284,10 +328,10 @@ describe('pins', () => {
   it('parses a map of names to https tarballs', () => {
     assert.deepEqual(parsePins(''), {})
     assert.deepEqual(parsePins(undefined), {})
-    assert.deepEqual(
-      parsePins('{"@scope/a-b":"https://balls.edge.app/x.tgz"}'),
-      { '@scope/a-b': 'https://balls.edge.app/x.tgz' }
-    )
+    const scoped = 'https://balls.edge.app/scope-a-b-1.0.0-rc.1-0123abcd.tgz'
+    assert.deepEqual(parsePins(JSON.stringify({ '@scope/a-b': scoped })), {
+      '@scope/a-b': scoped
+    })
     assert.throws(() => parsePins('{'), /not JSON/)
     assert.throws(() => parsePins('[]'), /JSON object/)
     assert.throws(() => parsePins('null'), /JSON object/)
@@ -295,8 +339,92 @@ describe('pins', () => {
       () => parsePins('{"Bad Name":"https://x/y.tgz"}'),
       /package name/
     )
-    assert.throws(() => parsePins('{"a":"http://x/y.tgz"}'), /https \.tgz/)
-    assert.throws(() => parsePins('{"a":3}'), /https \.tgz/)
+    assert.throws(() => parsePins('{"a":3}'), /must map to a pack of a/)
+  })
+
+  it('takes only a pack of the same package on balls.edge.app', () => {
+    const ok = [
+      'https://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz',
+      'https://balls.edge.app/zcash-native-0.1.2-0123abcd-pa1b2c3.tgz',
+      'https://balls.edge.app/zcash-native-1.0.0-rc.1-0123abcd.tgz'
+    ]
+    for (const url of ok) assert.ok(pinUrl('zcash-native').test(url), url)
+    const refused = [
+      'http://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz',
+      'https://evil.example/zcash-native-0.1.2-0123abcd.tgz',
+      'https://balls.edge.app.evil.example/zcash-native-0.1.2-0123abcd.tgz',
+      'https://ballsxedge.app/zcash-native-0.1.2-0123abcd.tgz',
+      'https://balls.edge.app/rollup-4.0.0-0123abcd.tgz',
+      'https://balls.edge.app/zcash-native-js-0.1.2-0123abcd.tgz',
+      'https://balls.edge.app/sub/zcash-native-0.1.2-0123abcd.tgz',
+      'https://balls.edge.app/zcash-native-0.1.2-0123abc.tgz',
+      'https://balls.edge.app/zcash-native-0.1.2-0123abcd-pXYZ.tgz',
+      'https://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz?x=1'
+    ]
+    for (const url of refused) {
+      assert.throws(
+        () => parsePins(JSON.stringify({ 'zcash-native': url })),
+        /must map to a pack of zcash-native/,
+        url
+      )
+    }
+  })
+
+  it("takes a sha512 for each pin, and only the pins'", () => {
+    const pins = { 'zcash-native': PIN_URL }
+    assert.deepEqual(parsePinsIntegrity('', {}), {})
+    assert.deepEqual(
+      parsePinsIntegrity(JSON.stringify({ 'zcash-native': PIN_SUM }), pins),
+      { 'zcash-native': PIN_SUM }
+    )
+    assert.throws(
+      () => parsePinsIntegrity('{}', pins),
+      /no sha512 for zcash-native/
+    )
+    assert.throws(
+      () => parsePinsIntegrity(JSON.stringify({ other: PIN_SUM }), pins),
+      /other is not pinned/
+    )
+    assert.throws(
+      () =>
+        parsePinsIntegrity(
+          JSON.stringify({ 'zcash-native': 'sha1-abc' }),
+          pins
+        ),
+      /sha512- integrity/
+    )
+    assert.throws(() => parsePinsIntegrity('{', pins), /not JSON/)
+  })
+
+  it('checks every locked copy of a pin against its sha512', () => {
+    const pins = { 'zcash-native': PIN_URL }
+    const sums = { 'zcash-native': PIN_SUM }
+    const check = (locked: Record<string, string>): void =>
+      checkPinIntegrity(lockedIntegrities(lockfileOf(locked)), pins, sums)
+    check({ [PIN_URL]: PIN_SUM })
+    assert.throws(() => check({}), /does not resolve zcash-native/)
+    assert.throws(
+      () => check({ [PIN_URL]: integrity(Buffer.from('other bytes')) }),
+      /not the sha512-/
+    )
+    // A copy locked under npm's v1 form counts too.
+    const v1 = JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        a: {
+          version: '1.0.0',
+          dependencies: {
+            'zcash-native': { version: PIN_URL, integrity: 'sha1-x' }
+          }
+        }
+      }
+    })
+    if (PACK.installer === 'npm') {
+      assert.throws(
+        () => checkPinIntegrity(lockedIntegrities(v1), pins, sums),
+        /no sha512/
+      )
+    }
   })
 
   it('rewrites every section but peerDependencies', () => {
@@ -387,11 +515,17 @@ describe('installs', () => {
 
 describe('the build stage', () => {
   it('pins, installs, builds, packs and stashes the named tarball', async () => {
-    const url = 'https://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz'
-    const { ctx, calls, root } = recordStage({
-      pins: JSON.stringify({ 'zcash-native': url })
+    const url = PIN_URL
+    const { ctx, calls, logs, root } = recordStage({
+      pins: JSON.stringify({ 'zcash-native': url }),
+      pinsIntegrity: JSON.stringify({ 'zcash-native': PIN_SUM }),
+      lockfile: lockfileOf({ [url]: PIN_SUM })
     })
     const result = await packBuild(ctx)
+    assert.ok(
+      logs.indexOf('every pin matches its pinsIntegrity in the lockfile') <
+        logs.indexOf('## build')
+    )
     const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
     assert.equal(pkg.dependencies.other, '1.0.0')
     assert.equal(pkg.devDependencies['zcash-native'], url)
@@ -434,6 +568,25 @@ describe('the build stage', () => {
       JSON.parse(readFileSync(join(root, '.mason-pack/build.json'), 'utf8')),
       result
     )
+  })
+
+  it('builds nothing when a pin does not match its sha512', async () => {
+    const { ctx, calls } = recordStage({
+      pins: JSON.stringify({ 'zcash-native': PIN_URL }),
+      pinsIntegrity: JSON.stringify({ 'zcash-native': PIN_SUM }),
+      lockfile: lockfileOf({ [PIN_URL]: integrity(Buffer.from('swapped')) })
+    })
+    await assert.rejects(packBuild(ctx), /not the sha512-/)
+    const commands = calls.filter(c => c[0] === 'sh').map(c => c[1])
+    assert.deepEqual(commands, installCommands(true))
+  })
+
+  it('installs nothing for a pin without its sha512', async () => {
+    const { ctx, calls } = recordStage({
+      pins: JSON.stringify({ 'zcash-native': PIN_URL })
+    })
+    await assert.rejects(packBuild(ctx), /no sha512 for zcash-native/)
+    assert.equal(calls.filter(c => c[0] === 'sh').length, 0)
   })
 
   it('leaves package.json alone without pins', async () => {
