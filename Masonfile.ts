@@ -8,7 +8,8 @@ import { join } from 'node:path'
 // composition names (`pins`, a JSON map of package to tarball URL) in every
 // dependency section of package.json except peerDependencies, installs with
 // lifecycle scripts off, builds, and packs. A pin is only ever another pack
-// on balls.edge.app of the package it pins, and `pinsIntegrity` carries each
+// on balls.edge.app of the package it pins, or that package's own tarball on
+// the npm registry, and `pinsIntegrity` carries each
 // one's sha512, which the lockfile the install used must match before any
 // build command runs. The tarball is named
 // <package>-<version>-<commit8>[-p<pinsHash6>].tgz and uploaded to the Edge
@@ -162,7 +163,7 @@ export function parsePins(text: unknown): Record<string, string> {
       throw new Error(
         `pins: ${name} must map to a pack of ${name}, ${PUBLIC_BASE}/${tarballBase(
           name
-        )}-<version>-<commit8>[-p<pinsHash6>].tgz`
+        )}-<version>-<commit8>[-p<pinsHash6>].tgz, or its npm registry tarball`
       )
     }
     pins[name] = url
@@ -170,18 +171,25 @@ export function parsePins(text: unknown): Record<string, string> {
   return pins
 }
 
+/** Where npm serves a published version's tarball. */
+export const NPM_REGISTRY = 'https://registry.npmjs.org'
+
 /**
  * The URLs a pin of a package may name: a tarball this workflow packed from
- * that same package, served from balls.edge.app.
+ * that same package, served from balls.edge.app, or a published version of
+ * it on the npm registry.
  */
 export function pinUrl(name: string): RegExp {
   const escape = (text: string): string =>
     text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
-  return new RegExp(
-    `^${escape(PUBLIC_BASE)}/${escape(
-      tarballBase(name)
-    )}-\\d+\\.\\d+\\.\\d+[0-9A-Za-z.+-]*-[0-9a-f]{8}(-p[0-9a-f]{6})?\\.tgz$`
-  )
+  const version = '\\d+\\.\\d+\\.\\d+[0-9A-Za-z.+-]*'
+  const pack = `${escape(PUBLIC_BASE)}/${escape(
+    tarballBase(name)
+  )}-${version}-[0-9a-f]{8}(-p[0-9a-f]{6})?\\.tgz`
+  const published = `${escape(NPM_REGISTRY)}/${escape(name)}/-/${escape(
+    name.replace(/^@[^/]+\//, '')
+  )}-${version}\\.tgz`
+  return new RegExp(`^(${pack}|${published})$`)
 }
 
 /**

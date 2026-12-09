@@ -346,9 +346,15 @@ describe('pins', () => {
     const ok = [
       'https://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz',
       'https://balls.edge.app/zcash-native-0.1.2-0123abcd-pa1b2c3.tgz',
-      'https://balls.edge.app/zcash-native-1.0.0-rc.1-0123abcd.tgz'
+      'https://balls.edge.app/zcash-native-1.0.0-rc.1-0123abcd.tgz',
+      'https://registry.npmjs.org/zcash-native/-/zcash-native-0.1.1.tgz'
     ]
     for (const url of ok) assert.ok(pinUrl('zcash-native').test(url), url)
+    assert.ok(
+      pinUrl('@scope/a-b').test(
+        'https://registry.npmjs.org/@scope/a-b/-/a-b-1.0.0.tgz'
+      )
+    )
     const refused = [
       'http://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz',
       'https://evil.example/zcash-native-0.1.2-0123abcd.tgz',
@@ -359,7 +365,10 @@ describe('pins', () => {
       'https://balls.edge.app/sub/zcash-native-0.1.2-0123abcd.tgz',
       'https://balls.edge.app/zcash-native-0.1.2-0123abc.tgz',
       'https://balls.edge.app/zcash-native-0.1.2-0123abcd-pXYZ.tgz',
-      'https://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz?x=1'
+      'https://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz?x=1',
+      'https://registry.npmjs.org/rollup/-/rollup-4.0.0.tgz',
+      'https://registry.npmjs.org/zcash-native/-/rollup-4.0.0.tgz',
+      'https://registry.npmjs.org.evil.example/zcash-native/-/zcash-native-0.1.1.tgz'
     ]
     for (const url of refused) {
       assert.throws(
