@@ -5,6 +5,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -159,8 +160,9 @@ class EdgeNative {
       connection.connect();
 
       // Read the response status:
+      int status = connection.getResponseCode();
       JSONObject response = new JSONObject();
-      response.put("status", connection.getResponseCode());
+      response.put("status", status);
 
       // Read the response headers:
       JSONObject responseHeaders = new JSONObject();
@@ -173,9 +175,16 @@ class EdgeNative {
       }
       response.put("headers", responseHeaders);
 
-      // Read the response body:
+      // Read the response body. For a status of 400 or above,
+      // `getInputStream` throws, and the body is on `getErrorStream` instead,
+      // which is null when the server sent no body:
       StreamStringReader responseBody = new StreamStringReader();
-      responseBody.read(connection.getInputStream(), responseHeaders.optInt("Content-Length"));
+      @Nullable
+      InputStream bodyStream =
+          status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+      if (bodyStream != null) {
+        responseBody.read(bodyStream, responseHeaders.optInt("Content-Length"));
+      }
       try {
         response.put("body", responseBody.getUtf8());
         response.put("bodyIsBase64", false);
