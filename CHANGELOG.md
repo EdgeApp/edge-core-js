@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- fixed: Android native fetch returns HTTP error replies with their status and body instead of failing with the request URL.
+- fixed: Android native fetch times out after 60 seconds without data, as on iOS.
+
 ## 2.56.0 (2026-12-26)
 
 - changed: Fake-world `allowNetworkAccess` also fakes the login/info/sync hosts under `*.edgetest.co`.

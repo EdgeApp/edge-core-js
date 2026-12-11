@@ -1,7 +1,6 @@
 import hashjs from 'hash.js'
 import HmacDRBG from 'hmac-drbg'
 import { base64 } from 'rfc4648'
-import { makeFetchResponse } from 'serverlet'
 import { Bridge, bridgifyObject } from 'yaob'
 
 import {
@@ -19,20 +18,13 @@ import {
 } from '../../types/types'
 import { initMixFetch, mixFetchOptions } from '../../util/nym'
 import { hideProperties } from '../hidden-properties'
+import { makeEndpointCorsStates } from './endpoint-cors-state'
 import { makeNativeBridge } from './native-bridge'
+import { makeNativeFetchResponse } from './native-fetch-response'
 import { WorkerApi, YAOB_THROTTLE_MS } from './react-native-types'
 
 // Tracks the status of different URI endpoints for the CORS bouncer:
-const endpointCorsState = new Map<
-  string,
-  {
-    // The window.fetch worked:
-    windowSuccess: boolean
-
-    // The nativeFetch worked:
-    nativeSuccess: boolean
-  }
->()
+const getEndpointCorsState = makeEndpointCorsStates()
 
 // Set up the bridges:
 const [nativeBridge, reactBridge] =
@@ -116,11 +108,7 @@ async function makeIo(logBackend: LogBackend): Promise<EdgeIo> {
       body instanceof ArrayBuffer
     )
 
-    return makeFetchResponse({
-      status: response.status,
-      headers: response.headers,
-      body: response.bodyIsBase64 ? base64.parse(response.body) : response.body
-    })
+    return makeNativeFetchResponse(response)
   }
 
   const io: EdgeIo = {
@@ -194,15 +182,7 @@ async function makeIo(logBackend: LogBackend): Promise<EdgeIo> {
         return await window.fetch(uri, opts)
       }
 
-      const { protocol, host, pathname } = new URL(uri)
-      const endpoint = `${protocol}//${host}${pathname}`
-      const state = endpointCorsState.get(endpoint) ?? {
-        windowSuccess: false,
-        nativeSuccess: false
-      }
-      if (!endpointCorsState.has(endpoint)) {
-        endpointCorsState.set(endpoint, state)
-      }
+      const state = getEndpointCorsState(uri)
 
       // If the native fetch worked,
       // then we can guess that the server has a CORS problem,
@@ -220,6 +200,8 @@ async function makeIo(logBackend: LogBackend): Promise<EdgeIo> {
         }
       }
 
+      // An error reply counts as well. Otherwise an endpoint without CORS
+      // headers would get each failing request twice:
       const response = await nativeFetch(uri, opts)
       state.nativeSuccess = true
       return response
