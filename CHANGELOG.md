@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: Android native fetch returns HTTP error replies with their status and body instead of failing with the request URL.
+
 ## 2.55.1 (2026-11-14)
 
 - fixed: Android keyboard no longer stays open with no input focused after a text input closes.
