@@ -1,4 +1,10 @@
-import type { NodeSelector, Setup, Stage, Tools } from '@mason/types'
+import type {
+  Duration,
+  NodeSelector,
+  Setup,
+  Stage,
+  Tools
+} from '@edge.app/mason-types'
 import { createHash, createHmac } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -55,12 +61,12 @@ interface PackConfig {
   /** Logs the module's own build writes (globs); their tails are printed when the pack fails. */
   failureLogs?: string[]
   /** The build stage's limit. */
-  timeout: string
+  timeout: Duration
   /**
    * How long the build stage may print nothing before Mason stops it. A
    * native build is quiet while it compiles. Default 30m.
    */
-  activityTimeout?: string
+  activityTimeout?: Duration
 }
 
 /** A JavaScript library: packed on a Linux node, where `npm pack` builds it. */
@@ -400,8 +406,12 @@ export function integrity(data: Uint8Array): string {
 
 // ---- the stages -----------------------------------------------------------
 
-/** What the build stage hands the upload stage. */
-export interface PackBuild {
+/**
+ * What the build stage hands the upload stage. A type rather than an
+ * interface, so it is the Json a stage may return.
+ */
+// eslint-disable-next-line @typescript-eslint/consistent-type-definitions
+export type PackBuild = {
   name: string
   version: string
   commit: string
@@ -597,8 +607,9 @@ export async function packBuild(ctx: Stage): Promise<PackBuild> {
   return result
 }
 
-/** The pack record: what consumers pin. */
-export interface PackJson {
+/** The pack record: what consumers pin. A type, so it is Json too. */
+// eslint-disable-next-line @typescript-eslint/consistent-type-definitions
+export type PackJson = {
   url: string
   sha512: string
   version: string
