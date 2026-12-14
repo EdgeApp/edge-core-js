@@ -12,5 +12,5 @@
 
     "strict": true
   },
-  "exclude": ["Masonfile.ts", "Masonfile.test.ts", "lib"]
+  "exclude": ["Masonfile.test.ts", "lib"]
 }
