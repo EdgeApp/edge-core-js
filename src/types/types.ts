@@ -587,6 +587,12 @@ export interface EdgeCurrencyInfo {
   usesChangeServer?: boolean
   hasWalletSettings?: boolean
 
+  /**
+   * The engine reports balances of known tokens the user has not enabled,
+   * so receiving one makes it appear in the wallet without user action.
+   */
+  hasTokenDetection?: boolean
+
   /** Show the total sync percentage with this many decimal digits */
   syncDisplayPrecision?: number
 

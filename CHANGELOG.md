@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: `EdgeCurrencyInfo.hasTokenDetection`, for engines that detect known tokens the user has not enabled.
+
 ## 2.55.1 (2026-11-14)
 
 - fixed: Android keyboard no longer stays open with no input focused after a text input closes.
