@@ -587,6 +587,14 @@ export interface EdgeCurrencyInfo {
   usesChangeServer?: boolean
   hasWalletSettings?: boolean
 
+  /**
+   * The engine calls `onNewTokens` for known tokens it finds in the wallet.
+   * The core enables each one the first time it is detected. A token the user
+   * disables after that stays hidden when received again, until the wallet is
+   * resynced.
+   */
+  hasTokenDetection?: boolean
+
   /** Show the total sync percentage with this many decimal digits */
   syncDisplayPrecision?: number
 

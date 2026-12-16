@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- added: `EdgeCurrencyInfo.hasTokenDetection`, for engines that detect known tokens the user has not enabled.
+- fixed: Changes to a wallet's enabled tokens are saved after a resync.
+- fixed: Changes to a wallet's enabled tokens made during a save are no longer lost.
+
 ## 2.55.1 (2026-11-14)
 
 - fixed: Android keyboard no longer stays open with no input focused after a text input closes.
