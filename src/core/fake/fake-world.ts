@@ -34,7 +34,10 @@ import { makeFakeServer } from './fake-server'
 /**
  * Account infrastructure hosts that stay on the in-memory fake server when
  * `allowNetworkAccess` is enabled. Change servers and everything else use
- * real `io.fetch`.
+ * real `io.fetch`. *.edgetest.co login, info and sync hosts are not
+ * matched yet, so with `allowNetworkAccess` they reach the real network
+ * even though validateServer accepts them. A change to either host
+ * pattern should revisit the other.
  */
 function isFakeAccountInfrastructure(uri: string): boolean {
   try {
