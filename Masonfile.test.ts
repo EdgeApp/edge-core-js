@@ -241,7 +241,7 @@ describe('Masonfile setup', () => {
     )
     const build = stages[0][2]
     assert.deepEqual(build.on, PACK.native ? MAC : LINUX)
-    // A library's every stage is on the Linux pool alone.
+    // A library's every stage is on a Linux builder alone.
     if (!PACK.native) {
       for (const [, , options] of stages) assert.deepEqual(options.on, LINUX)
     }
@@ -251,9 +251,26 @@ describe('Masonfile setup', () => {
     const upload = stages[1][2]
     assert.deepEqual(upload.secrets, ['DEV_SPACE'])
     assert.equal(upload.checkout, false)
-    // Only the Linux cloud pool is linux-x86: the upload never lands on a Mac.
+    // The upload takes a Linux builder, never a Mac or the signing node.
     assert.deepEqual(upload.on, LINUX)
     assert.equal(upload.run.name, 'packUpload')
+  })
+
+  it('asks for builders, on-prem before cloud, Linux on x64 alone', () => {
+    const builder = (type: string, os: string, arch: string): object => ({
+      type,
+      os,
+      arch,
+      labels: ['builder']
+    })
+    assert.deepEqual(MAC, [
+      builder('on-prem', 'macos', 'arm64'),
+      builder('cloud', 'macos', 'arm64')
+    ])
+    assert.deepEqual(LINUX, [
+      builder('on-prem', 'linux', 'x64'),
+      builder('cloud', 'linux', 'x64')
+    ])
   })
 })
 

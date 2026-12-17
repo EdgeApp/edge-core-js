@@ -1,4 +1,10 @@
-import type { Duration, Setup, Stage, Tools } from '@edge.app/mason-types'
+import type {
+  Duration,
+  NodeSelector,
+  Setup,
+  Stage,
+  Tools
+} from '@edge.app/mason-types'
 import { createHash, createHmac } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -61,12 +67,19 @@ export const PACK: PackConfig = {
 }
 
 /**
- * The machines the pools make: Macs for Xcode, Linux for the rest. Only the
- * Linux cloud pool is linux-x86, so a Linux stage never lands on a local
- * Mac or the signing node.
+ * Where the stages run: Macs for Xcode, Linux x64 for the rest. A node's
+ * type says where it runs (on-prem or cloud), and the builder label marks a
+ * machine that builds, which the Linux signing node is not. Mason tries a
+ * list in order: a stage takes an on-prem machine before a cloud one.
  */
-export const MAC = { type: 'macos-arm64', os: 'macos', arch: 'arm64' } as const
-export const LINUX = { type: 'linux-x86', os: 'linux', arch: 'x64' } as const
+export const MAC: NodeSelector[] = [
+  { type: 'on-prem', os: 'macos', arch: 'arm64', labels: ['builder'] },
+  { type: 'cloud', os: 'macos', arch: 'arm64', labels: ['builder'] }
+]
+export const LINUX: NodeSelector[] = [
+  { type: 'on-prem', os: 'linux', arch: 'x64', labels: ['builder'] },
+  { type: 'cloud', os: 'linux', arch: 'x64', labels: ['builder'] }
+]
 
 /** The Edge dev Space's public address; objects go to the origin DEV_SPACE names. */
 export const PUBLIC_BASE = 'https://balls.edge.app'
