@@ -114,6 +114,9 @@ describe('swap', function () {
     // promo code, the core ranks firm quotes ahead of estimates on purpose,
     // so a DEX estimate beating a fixed quote in that case is the app's
     // `pickBestQuote`, not this test.
+    //
+    // `sortQuotes` sorts in place, so the tests above reorder `quotes`.
+    // Look fixtures up by id, not index, and sort fresh arrays.
     const findQuote = (pluginId: string): EdgeSwapQuote => {
       const quote = quotes.find(quote => quote.pluginId === pluginId)
       if (quote == null) throw new Error(`No ${pluginId} quote`)
