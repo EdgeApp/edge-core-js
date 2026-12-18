@@ -907,6 +907,70 @@ describe('recovery2', function () {
     await account.deleteRecovery()
     expect(account.recoveryKey).equals(undefined)
   })
+
+  it('deleting recovery invalidates the old token (#780701)', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+    const remote = await world.makeEdgeContext({
+      ...contextOptions,
+      cleanDevice: true
+    })
+    const { recovery2Answers, recovery2Key, username } = fakeUser
+
+    // The token works on another device before deletion:
+    await remote.fetchRecovery2Questions(recovery2Key, username)
+
+    const account = await context.loginWithPIN(username, fakeUser.pin)
+    await account.deleteRecovery()
+    expect(context.localUsers[0].recovery2Key).equals(undefined)
+
+    const expectOldTokenRejected = async (): Promise<void> => {
+      await expectRejection(
+        remote.fetchRecovery2Questions(recovery2Key, username),
+        'UsernameError: Account does not exist on server'
+      )
+      await expectRejection(
+        remote.loginWithRecovery2(recovery2Key, username, recovery2Answers),
+        'UsernameError: Account does not exist on server'
+      )
+    }
+    await expectOldTokenRejected()
+
+    // Setting up recovery again on the device that deleted it makes a new
+    // token, and the old one stays refused:
+    const newKey = await account.changeRecovery(
+      fakeUser.recovery2Questions,
+      recovery2Answers
+    )
+    expect(newKey).not.equals(recovery2Key)
+    await remote.loginWithRecovery2(newKey, username, recovery2Answers, {
+      otpKey: 'HELLO'
+    })
+    await expectOldTokenRejected()
+  })
+
+  // The app refuses an empty token before calling the core,
+  // so this is the second line of defense:
+  it('rejects an empty token (#780710)', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+
+    // The core must not fall back on the real token stored on this device:
+    expect(context.localUsers[0].recovery2Key).equals(fakeUser.recovery2Key)
+
+    await expectRejection(
+      context.fetchRecovery2Questions('', fakeUser.username),
+      'UsernameError: Account does not exist on server'
+    )
+    await expectRejection(
+      context.loginWithRecovery2(
+        '',
+        fakeUser.username,
+        fakeUser.recovery2Answers
+      ),
+      'UsernameError: Account does not exist on server'
+    )
+  })
 })
 
 describe('duress', function () {
@@ -1327,5 +1391,64 @@ describe('duress', function () {
     )
 
     expect(recovery2Key).equals('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa')
+  })
+
+  it('alternates between normal and duress PINs (#780732)', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    await account.logout()
+
+    for (const isDuress of [true, false, true, true, false, false, true]) {
+      const topicAccount = await context.loginWithPIN(
+        fakeUser.username,
+        isDuress ? '0000' : fakeUser.pin
+      )
+      expect(topicAccount.isDuressAccount).equals(isDuress)
+      expect(topicAccount.appId).equals(isDuress ? '.duress' : '')
+      await topicAccount.logout()
+    }
+  })
+
+  it('carries duress mode to other duress accounts until a normal login (#780742)', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const loginKey = await account.getLoginKey()
+    await account.changePin({ pin: '0001', forDuressAccount: true })
+    await account.logout()
+    const otherAccount = await context.createAccount({
+      username: 'other-account',
+      pin: '1111'
+    })
+    const otherLoginKey = await otherAccount.getLoginKey()
+    await otherAccount.changePin({ pin: '0002', forDuressAccount: true })
+    await otherAccount.logout()
+
+    // A PIN selects its own mode, so use key logins,
+    // which follow the mode the device is in:
+    const expectKeyLogins = async (isDuress: boolean): Promise<void> => {
+      for (const [username, key] of [
+        [fakeUser.username, loginKey],
+        ['other-account', otherLoginKey]
+      ]) {
+        const topicAccount = await context.loginWithKey(username, key)
+        expect(topicAccount.isDuressAccount).equals(isDuress)
+        await topicAccount.logout()
+      }
+    }
+    await expectKeyLogins(false)
+
+    const duressAccount = await context.loginWithPIN(fakeUser.username, '0001')
+    expect(duressAccount.isDuressAccount).equals(true)
+    await duressAccount.logout()
+    await expectKeyLogins(true)
+
+    const normalAccount = await context.loginWithPIN('other-account', '1111')
+    expect(normalAccount.isDuressAccount).equals(false)
+    await normalAccount.logout()
+    await expectKeyLogins(false)
   })
 })
