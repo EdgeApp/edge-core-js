@@ -108,6 +108,39 @@ describe('swap', function () {
     })
     expect(getIds(sorted)).equals('switchain, changenow, godex, thorchain')
   })
+
+  it('ranks a better-rate DEX quote before a fixed CEX quote (#780423)', function () {
+    // Both quotes are firm. With no preferred provider, preferred type, or
+    // promo code, the core ranks firm quotes ahead of estimates on purpose,
+    // so a DEX estimate beating a fixed quote in that case is the app's
+    // `pickBestQuote`, not this test.
+    const findQuote = (pluginId: string): EdgeSwapQuote => {
+      const quote = quotes.find(quote => quote.pluginId === pluginId)
+      if (quote == null) throw new Error(`No ${pluginId} quote`)
+      return quote
+    }
+    const cexQuote: EdgeSwapQuote = {
+      ...findQuote('changenow'),
+      fromNativeAmount: '51734472727286000',
+      toNativeAmount: '347987',
+      isEstimate: false
+    }
+    const dexQuote: EdgeSwapQuote = {
+      ...findQuote('thorchain'),
+      fromNativeAmount: '51734472727286000',
+      toNativeAmount: '357987',
+      isEstimate: false
+    }
+    expect(cexQuote.swapInfo.isDex).not.equals(true)
+    expect(dexQuote.swapInfo.isDex).equals(true)
+
+    expect(getIds(sortQuotes([cexQuote, dexQuote], {}))).equals(
+      'thorchain, changenow'
+    )
+    expect(getIds(sortQuotes([dexQuote, cexQuote], {}))).equals(
+      'thorchain, changenow'
+    )
+  })
 })
 
 describe('swap plugin selection', function () {

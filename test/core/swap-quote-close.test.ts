@@ -4,6 +4,7 @@ import { describe, it } from 'mocha'
 import { wrapQuote } from '../../src/core/swap/swap-api'
 import {
   EdgePluginMap,
+  EdgeSwapApproveOptions,
   EdgeSwapPlugin,
   EdgeSwapQuote,
   EdgeSwapRequest
@@ -79,5 +80,34 @@ describe('wrapQuote close', function () {
     )
     expect(error).instanceOf(Error)
     expect(released).equals(1)
+  })
+})
+
+describe('wrapQuote approve', function () {
+  it('passes an expired-quote error through without resubmitting (#781120)', async function () {
+    // The core has no expiry check of its own. Checking `expirationDate` and
+    // fetching a new quote are the app's job, so the core must approve only
+    // once and hand back the plugin's error untouched.
+    const expirationDate = new Date('2022-01-21T04:35:22.033Z')
+    const expiredError = new Error('Quote expired')
+    const approveCalls: Array<EdgeSwapApproveOptions | undefined> = []
+    const quote: EdgeSwapQuote = {
+      ...makeQuote(),
+      expirationDate,
+      async approve(opts) {
+        approveCalls.push(opts)
+        throw expiredError
+      }
+    }
+    const wrapped = wrapQuote(swapPlugins, request, quote)
+    expect(wrapped.expirationDate).equals(expirationDate)
+
+    const opts: EdgeSwapApproveOptions = { metadata: { name: 'Fake swap' } }
+    const error = await wrapped.approve(opts).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+    expect(error).equals(expiredError)
+    expect(approveCalls).deep.equals([opts])
   })
 })
