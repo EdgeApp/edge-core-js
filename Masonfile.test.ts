@@ -17,6 +17,7 @@ import {
   MAC,
   PACK,
   applyPins,
+  checkPackedMain,
   checkPinIntegrity,
   ensureCommands,
   installCommands,
@@ -33,6 +34,7 @@ import {
   setup,
   sigV4Authorization,
   signedRequest,
+  spaceErrorCode,
   spaceKey,
   tarballName,
   withPath
@@ -150,7 +152,7 @@ function recordStage(opts: {
     sh: async (cmd: string, options: any) => {
       calls.push(['sh', cmd, options])
       logs.push(`$ ${cmd}`)
-      const m = /npm pack --pack-destination (\S+)$/.exec(cmd)
+      const m = /npm pack .*--pack-destination (\S+)$/.exec(cmd)
       if (m != null) {
         writeFileSync(
           join(root, m[1], 'edge-fixture-1.2.3.tgz'),
@@ -197,6 +199,7 @@ function recordFetch(
     const body = Buffer.from(answer.body ?? '')
     return {
       status: answer.status,
+      text: async () => answer.body ?? '',
       arrayBuffer: async () =>
         body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
     }
@@ -212,7 +215,7 @@ describe('Masonfile setup', () => {
     const [, name, options] = calls[1]
     assert.equal(name, 'build')
     assert.deepEqual(options.triggers, [{ request: true }])
-    assert.equal(options.timeout, '5h')
+    assert.equal(options.timeout, '12h')
     assert.deepEqual(options.params.pack, {
       type: 'boolean',
       default: false,
@@ -253,6 +256,8 @@ describe('Masonfile setup', () => {
     assert.equal(upload.checkout, false)
     // The upload takes a Linux builder, never a Mac or the signing node.
     assert.deepEqual(upload.on, LINUX)
+    assert.deepEqual(upload.retry, { attempts: 3, on: ['failed'] })
+    assert.equal(build.activityTimeout, PACK.activityTimeout ?? '30m')
     assert.equal(upload.run.name, 'packUpload')
   })
 
@@ -564,7 +569,7 @@ describe('the build stage', () => {
     assert.deepEqual(commands, [
       ...installCommands(true),
       ...PACK.build.map(cmd => withPath(cmd)),
-      withPath('npm pack --pack-destination .mason-pack')
+      withPath('npm pack --ignore-scripts=false --pack-destination .mason-pack')
     ])
     for (const [, , options] of calls.filter(c => c[0] === 'sh')) {
       assert.equal(options.env.HUSKY, '0')
@@ -693,7 +698,37 @@ describe('build commands', () => {
       ensureCommands(missing.ctx, {}, ['cmake', 'autoreconf', 'automake']),
       /the build needs autoreconf, which is not on PATH/
     )
-    assert.equal(missing.seen.length, 2)
+    assert.equal(missing.seen.length, 3)
+
+    const several = run(['autoreconf', 'automake'])
+    await assert.rejects(
+      ensureCommands(several.ctx, {}, ['cmake', 'autoreconf', 'automake']),
+      /the build needs autoreconf, automake, which are not on PATH/
+    )
+  })
+
+  it("fails a pack whose tarball lacks package.json's main", async () => {
+    const answer = (code: number) => {
+      const seen: string[] = []
+      const ctx: any = {
+        sh: async (cmd: string) => {
+          seen.push(cmd)
+          return { code, stdout: '', stderr: '' }
+        }
+      }
+      return { ctx, seen }
+    }
+    const held = answer(0)
+    await checkPackedMain(held.ctx, { main: './lib/index.js' }, 'out/a.tgz')
+    assert.deepEqual(held.seen, ["tar -tzf out/a.tgz 'package/lib/index.js'"])
+    const lacking = answer(1)
+    await assert.rejects(
+      checkPackedMain(lacking.ctx, { main: 'lib/index.js' }, 'out/a.tgz'),
+      /the tarball has no lib\/index.js, package.json's main/
+    )
+    const none = answer(1)
+    await checkPackedMain(none.ctx, {}, 'out/a.tgz')
+    assert.deepEqual(none.seen, [])
   })
 })
 
@@ -827,6 +862,27 @@ describe('the upload stage', () => {
       integrity(Buffer.from('the bytes already served'))
     )
     assert.ok(logs.some(l => l.includes('not uploading')))
+  })
+
+  it("names the Space's error code, and never the key it echoes", async () => {
+    const body = `<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>${KEY.accessKeyId}</AWSAccessKeyId></Error>`
+    const { ctx, root } = recordStage({ secrets: { DEV_SPACE } })
+    stashed(root)
+    const { http } = recordFetch({
+      HEAD: { status: 404 },
+      PUT: { status: 403, body }
+    })
+    const error: Error = await packUpload(ctx, http).then(
+      () => assert.fail('resolved'),
+      (e: Error) => e
+    )
+    assert.match(error.message, /answered 403 \(SignatureDoesNotMatch\)$/)
+    assert.equal(error.message.includes(KEY.accessKeyId), false)
+    assert.equal(await spaceErrorCode({}), '')
+    assert.equal(
+      await spaceErrorCode({ text: async () => '<Code>bad code!</Code>' }),
+      ''
+    )
   })
 
   it('fails without leaking the key when the Space refuses', async () => {
