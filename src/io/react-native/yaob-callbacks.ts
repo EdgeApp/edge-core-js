@@ -32,6 +32,17 @@ interface PageSession {
   loading: boolean
 }
 
+/**
+ * Describes an inner HTML page that went away.
+ */
+export interface PageReloadInfo {
+  /** True if the page was still loading. */
+  loading: boolean
+
+  /** How many calls the page never answered, by method name. */
+  pendingCalls: { [methodName: string]: number }
+}
+
 export interface YaobCallbackOptions<Root> {
   /** A message prefix. Enables debugging if present. */
   debug?: string
@@ -42,6 +53,9 @@ export interface YaobCallbackOptions<Root> {
    * since the next page gets a fresh `onRoot` call.
    */
   onError: (error: unknown) => void
+
+  /** Called when a new page replaces an old one, for logging. */
+  onReload: (info: PageReloadInfo) => void
 
   /**
    * Called when the inner HTML sends a root object.
@@ -59,7 +73,7 @@ export interface YaobCallbackOptions<Root> {
 export function makeYaobCallbacks<Root>(
   opts: YaobCallbackOptions<Root>
 ): YaobCallbacks {
-  const { debug, onError, onRoot } = opts
+  const { debug, onError, onReload, onRoot } = opts
   let session: PageSession | undefined
   let interruptedLoads = 0
   let gatedRoot: Root | undefined
@@ -93,15 +107,21 @@ export function makeYaobCallbacks<Root>(
 
     // This is a terrible hack. We are using our inside knowledge
     // of YAOB's message format to determine when the client has restarted.
-    let restartError: Error | undefined
+    let restart: { error: Error; info: PageReloadInfo } | undefined
     if (
       session != null &&
       message.events != null &&
       message.events.find((event: any) => event.localId === 0) != null
     ) {
-      restartError = new Error('edge-core: The WebView has been unmounted.')
+      restart = {
+        error: new Error('edge-core: The WebView has been unmounted.'),
+        info: {
+          loading: session.loading,
+          pendingCalls: countPendingCalls(session.bridge)
+        }
+      }
       if (session.loading) ++interruptedLoads
-      session.bridge.close(restartError)
+      session.bridge.close(restart.error)
       session = undefined
     }
 
@@ -147,13 +167,11 @@ export function makeYaobCallbacks<Root>(
     session.bridge.handleMessage(message)
 
     // Only call the host once the new page is running:
-    if (restartError != null && interruptedLoads >= MAX_INTERRUPTED_LOADS) {
+    if (restart == null) return
+    callHost(onReload, restart.info)
+    if (interruptedLoads >= MAX_INTERRUPTED_LOADS) {
       interruptedLoads = 0
-      try {
-        onError(restartError)
-      } catch (error: unknown) {
-        console.error(error)
-      }
+      callHost(onError, restart.error)
     }
   }
 
@@ -164,4 +182,30 @@ export function makeYaobCallbacks<Root>(
   }
 
   return { handleMessage, setRef }
+}
+
+/**
+ * Calls a host function, so that a failure there cannot stop the bridge.
+ */
+function callHost<T>(callback: (arg: T) => void, arg: T): void {
+  try {
+    callback(arg)
+  } catch (error: unknown) {
+    console.error(error)
+  }
+}
+
+/**
+ * Uses our inside knowledge of YAOB to find the calls awaiting a reply.
+ */
+function countPendingCalls(bridge: Bridge): PageReloadInfo['pendingCalls'] {
+  const calls: { [callId: string]: { name: string } } =
+    // @ts-expect-error
+    bridge._state.pendingCalls
+
+  const out: PageReloadInfo['pendingCalls'] = {}
+  for (const { name } of Object.values(calls)) {
+    out[name] = (out[name] ?? 0) + 1
+  }
+  return out
 }

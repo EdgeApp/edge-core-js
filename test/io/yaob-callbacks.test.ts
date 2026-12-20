@@ -8,13 +8,19 @@ import {
   EdgeCoreWebViewRef,
   YAOB_THROTTLE_MS
 } from '../../src/io/react-native/react-native-types'
-import type { makeYaobCallbacks as MakeYaobCallbacks } from '../../src/io/react-native/yaob-callbacks'
+import type {
+  makeYaobCallbacks as MakeYaobCallbacks,
+  PageReloadInfo
+} from '../../src/io/react-native/yaob-callbacks'
 
 /**
  * The API a page sends over as its root object.
  */
 interface FakeApi {
   load: () => Promise<string>
+
+  /** Never returns. */
+  hang: () => Promise<void>
 }
 
 /**
@@ -91,15 +97,21 @@ async function waitFor(check: () => boolean): Promise<void> {
 describe('makeYaobCallbacks', function () {
   let errors: string[]
   let loaded: string[]
+  let reloads: PageReloadInfo[]
 
   beforeEach(function () {
     currentPage = undefined
     errors = []
     loaded = []
+    reloads = []
   })
 
   function onError(error: unknown): void {
     errors.push(String(error))
+  }
+
+  function onReload(info: PageReloadInfo): void {
+    reloads.push(info)
   }
 
   async function onRoot(root: FakeApi): Promise<void> {
@@ -140,6 +152,9 @@ describe('makeYaobCallbacks', function () {
       load: async () => {
         startLoad()
         return await result
+      },
+      hang: async () => {
+        await new Promise(() => {})
       }
     }
     bridge.sendRoot(bridgifyObject(api))
@@ -147,7 +162,11 @@ describe('makeYaobCallbacks', function () {
   }
 
   it('loads once the page and the WebView are both ready', async function () {
-    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError,
+      onReload,
+      onRoot
+    })
     let started = false
     const page = startPage(callbacks, 'first')
     page.loadStarted.then(() => {
@@ -165,7 +184,11 @@ describe('makeYaobCallbacks', function () {
   })
 
   it('reports a load failure', async function () {
-    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError,
+      onReload,
+      onRoot
+    })
     callbacks.setRef(fakeWebView)
     const page = startPage(callbacks, 'first')
     await page.loadStarted
@@ -176,7 +199,11 @@ describe('makeYaobCallbacks', function () {
   })
 
   it('loads the new page if the old one dies while loading', async function () {
-    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError,
+      onReload,
+      onRoot
+    })
     callbacks.setRef(fakeWebView)
     await startPage(callbacks, 'first').loadStarted
 
@@ -189,10 +216,57 @@ describe('makeYaobCallbacks', function () {
     await waitFor(() => loaded.length > 0)
     expect(loaded).deep.equals(['second'])
     expect(errors).deep.equals([])
+    expect(reloads).deep.equals([{ loading: true, pendingCalls: { load: 1 } }])
+  })
+
+  it('describes a page that dies after loading', async function () {
+    let api: FakeApi | undefined
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError,
+      onReload,
+      async onRoot(root) {
+        loaded.push(await root.load())
+        api = root
+      }
+    })
+    callbacks.setRef(fakeWebView)
+    const page = startPage(callbacks, 'first')
+    await page.loadStarted
+    page.finishLoad()
+    await waitFor(() => api != null)
+
+    // Leave two calls hanging:
+    const calls = [api?.hang(), api?.hang()]
+    const settled = Promise.allSettled(calls)
+    await startPage(callbacks, 'second').loadStarted
+    expect(reloads).deep.equals([{ loading: false, pendingCalls: { hang: 2 } }])
+    expect((await settled).map(result => result.status)).deep.equals([
+      'rejected',
+      'rejected'
+    ])
+    expect(errors).deep.equals([])
+  })
+
+  it('describes the last reload before reporting an error', async function () {
+    const order: string[] = []
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError: () => order.push('error'),
+      onReload: () => order.push('reload'),
+      onRoot
+    })
+    callbacks.setRef(fakeWebView)
+    for (const name of ['first', 'second', 'third', 'fourth']) {
+      await startPage(callbacks, name).loadStarted
+    }
+    expect(order).deep.equals(['reload', 'reload', 'reload', 'error'])
   })
 
   it('reports an error once if three pages in a row die', async function () {
-    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError,
+      onReload,
+      onRoot
+    })
     callbacks.setRef(fakeWebView)
     await startPage(callbacks, 'first').loadStarted
     await startPage(callbacks, 'second').loadStarted
@@ -213,6 +287,7 @@ describe('makeYaobCallbacks', function () {
   it('reports dying pages even if onRoot never settles', async function () {
     const callbacks = makeYaobCallbacks<FakeApi>({
       onError,
+      onReload,
       async onRoot(root) {
         root.load().catch(() => {}) // Rejects when the page dies
         await new Promise(() => {})
@@ -227,7 +302,11 @@ describe('makeYaobCallbacks', function () {
   })
 
   it('forgets dead pages once a load finishes', async function () {
-    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError,
+      onReload,
+      onRoot
+    })
     callbacks.setRef(fakeWebView)
     for (const name of ['a', 'b']) {
       await startPage(callbacks, name).loadStarted
@@ -242,7 +321,11 @@ describe('makeYaobCallbacks', function () {
   })
 
   it('does not count a page that dies after its load failed', async function () {
-    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError,
+      onReload,
+      onRoot
+    })
     callbacks.setRef(fakeWebView)
     const failure = 'Error: No disk space'
     for (let i = 1; i <= 4; ++i) {
@@ -254,7 +337,7 @@ describe('makeYaobCallbacks', function () {
     expect(errors).deep.equals([failure, failure, failure, failure])
   })
 
-  it('keeps the new page running if onError throws', async function () {
+  it('keeps the new page running if the host throws', async function () {
     const originalError = console.error
     const logged: string[] = []
     console.error = (error: unknown) => {
@@ -264,6 +347,9 @@ describe('makeYaobCallbacks', function () {
       const callbacks = makeYaobCallbacks<FakeApi>({
         onError() {
           throw new Error('Bad host')
+        },
+        onReload() {
+          throw new Error('Bad logger')
         },
         onRoot
       })
@@ -279,6 +365,11 @@ describe('makeYaobCallbacks', function () {
       console.error = originalError
     }
     expect(loaded).deep.equals(['fourth'])
-    expect(logged).deep.equals(['Error: Bad host'])
+    expect(logged).deep.equals([
+      'Error: Bad logger',
+      'Error: Bad logger',
+      'Error: Bad logger',
+      'Error: Bad host'
+    ])
   })
 })
