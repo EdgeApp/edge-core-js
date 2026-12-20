@@ -52,6 +52,8 @@ const fakeReactNative = {
 
 const fakeWebView = {} as unknown as EdgeCoreWebViewRef
 
+const unmountedError = 'Error: edge-core: The WebView has been unmounted.'
+
 function loadMakeYaobCallbacks(): typeof MakeYaobCallbacks {
   const loader = Module as unknown as {
     _load: (request: string, ...rest: unknown[]) => unknown
@@ -171,5 +173,112 @@ describe('makeYaobCallbacks', function () {
     await waitFor(() => errors.length > 0)
     expect(errors).deep.equals(['Error: No disk space'])
     expect(loaded).deep.equals([])
+  })
+
+  it('loads the new page if the old one dies while loading', async function () {
+    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    callbacks.setRef(fakeWebView)
+    await startPage(callbacks, 'first').loadStarted
+
+    const page = startPage(callbacks, 'second')
+    await page.loadStarted
+    await flushPromises()
+    expect(errors).deep.equals([])
+
+    page.finishLoad()
+    await waitFor(() => loaded.length > 0)
+    expect(loaded).deep.equals(['second'])
+    expect(errors).deep.equals([])
+  })
+
+  it('reports an error once if three pages in a row die', async function () {
+    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    callbacks.setRef(fakeWebView)
+    await startPage(callbacks, 'first').loadStarted
+    await startPage(callbacks, 'second').loadStarted
+    await startPage(callbacks, 'third').loadStarted
+    await flushPromises()
+    expect(errors).deep.equals([])
+
+    await startPage(callbacks, 'fourth').loadStarted
+    await flushPromises()
+    expect(errors).deep.equals([unmountedError])
+
+    // The count starts over:
+    await startPage(callbacks, 'fifth').loadStarted
+    await flushPromises()
+    expect(errors).deep.equals([unmountedError])
+  })
+
+  it('reports dying pages even if onRoot never settles', async function () {
+    const callbacks = makeYaobCallbacks<FakeApi>({
+      onError,
+      async onRoot(root) {
+        root.load().catch(() => {}) // Rejects when the page dies
+        await new Promise(() => {})
+      }
+    })
+    callbacks.setRef(fakeWebView)
+    for (const name of ['first', 'second', 'third', 'fourth']) {
+      expect(errors).deep.equals([])
+      await startPage(callbacks, name).loadStarted
+    }
+    expect(errors).deep.equals([unmountedError])
+  })
+
+  it('forgets dead pages once a load finishes', async function () {
+    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    callbacks.setRef(fakeWebView)
+    for (const name of ['a', 'b']) {
+      await startPage(callbacks, name).loadStarted
+      await startPage(callbacks, name).loadStarted
+      const page = startPage(callbacks, name)
+      await page.loadStarted
+      page.finishLoad()
+      await waitFor(() => loaded.includes(name))
+    }
+    expect(loaded).deep.equals(['a', 'b'])
+    expect(errors).deep.equals([])
+  })
+
+  it('does not count a page that dies after its load failed', async function () {
+    const callbacks = makeYaobCallbacks<FakeApi>({ onError, onRoot })
+    callbacks.setRef(fakeWebView)
+    const failure = 'Error: No disk space'
+    for (let i = 1; i <= 4; ++i) {
+      const page = startPage(callbacks, 'page')
+      await page.loadStarted
+      page.failLoad(new Error('No disk space'))
+      await waitFor(() => errors.length === i)
+    }
+    expect(errors).deep.equals([failure, failure, failure, failure])
+  })
+
+  it('keeps the new page running if onError throws', async function () {
+    const originalError = console.error
+    const logged: string[] = []
+    console.error = (error: unknown) => {
+      logged.push(String(error))
+    }
+    try {
+      const callbacks = makeYaobCallbacks<FakeApi>({
+        onError() {
+          throw new Error('Bad host')
+        },
+        onRoot
+      })
+      callbacks.setRef(fakeWebView)
+      await startPage(callbacks, 'first').loadStarted
+      await startPage(callbacks, 'second').loadStarted
+      await startPage(callbacks, 'third').loadStarted
+      const page = startPage(callbacks, 'fourth')
+      await page.loadStarted
+      page.finishLoad()
+      await waitFor(() => loaded.length > 0)
+    } finally {
+      console.error = originalError
+    }
+    expect(loaded).deep.equals(['fourth'])
+    expect(logged).deep.equals(['Error: Bad host'])
   })
 })

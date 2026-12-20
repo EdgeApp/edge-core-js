@@ -15,11 +15,32 @@ export interface YaobCallbacks {
   setRef: (element: EdgeCoreWebViewRef | null) => void
 }
 
+/**
+ * How many pages in a row can die while loading before we report an error.
+ * The WebView reloads a dead page on its own, so one that always dies
+ * would otherwise keep the app on its splash screen forever.
+ */
+const MAX_INTERRUPTED_LOADS = 3
+
+/**
+ * One run of the inner HTML, from its first message until it restarts.
+ */
+interface PageSession {
+  bridge: Bridge
+
+  /** True until the `onRoot` promise settles. */
+  loading: boolean
+}
+
 export interface YaobCallbackOptions<Root> {
   /** A message prefix. Enables debugging if present. */
   debug?: string
 
-  /** Called if `onRoot` rejects. */
+  /**
+   * Called if `onRoot` rejects, or if several pages in a row die while loading.
+   * If a page dies while loading, its own `onRoot` rejection is not an error,
+   * since the next page gets a fresh `onRoot` call.
+   */
   onError: (error: unknown) => void
 
   /**
@@ -39,16 +60,30 @@ export function makeYaobCallbacks<Root>(
   opts: YaobCallbackOptions<Root>
 ): YaobCallbacks {
   const { debug, onError, onRoot } = opts
-  let bridge: Bridge | undefined
+  let session: PageSession | undefined
+  let interruptedLoads = 0
   let gatedRoot: Root | undefined
   let webview: EdgeCoreWebViewRef | null = null
 
   // Gate the root object on the WebView being ready:
   function tryReleasingRoot(): void {
-    if (gatedRoot != null && webview != null) {
-      onRoot(gatedRoot).catch(onError)
-      gatedRoot = undefined
-    }
+    if (gatedRoot == null || webview == null || session == null) return
+    const root = gatedRoot
+    const rootSession = session
+    gatedRoot = undefined
+
+    onRoot(root).then(
+      () => {
+        if (session !== rootSession) return
+        rootSession.loading = false
+        interruptedLoads = 0
+      },
+      (error: unknown) => {
+        if (session !== rootSession) return
+        rootSession.loading = false
+        onError(error)
+      }
+    )
   }
 
   // Feed incoming messages into the YAOB bridge (if any):
@@ -58,19 +93,22 @@ export function makeYaobCallbacks<Root>(
 
     // This is a terrible hack. We are using our inside knowledge
     // of YAOB's message format to determine when the client has restarted.
+    let restartError: Error | undefined
     if (
-      bridge != null &&
+      session != null &&
       message.events != null &&
       message.events.find((event: any) => event.localId === 0) != null
     ) {
-      bridge.close(new Error('edge-core: The WebView has been unmounted.'))
-      bridge = undefined
+      restartError = new Error('edge-core: The WebView has been unmounted.')
+      if (session.loading) ++interruptedLoads
+      session.bridge.close(restartError)
+      session = undefined
     }
 
     // If we have no bridge, start one:
-    if (bridge == null) {
+    if (session == null) {
       let firstMessage = true
-      bridge = new Bridge({
+      const bridge = new Bridge({
         hideProperties,
         sendMessage: message => {
           if (debug != null) console.info(`${debug} ←`, message)
@@ -94,6 +132,7 @@ export function makeYaobCallbacks<Root>(
         },
         throttleMs: YAOB_THROTTLE_MS
       })
+      session = { bridge, loading: true }
 
       // Use our inside knowledge of YAOB to directly
       // subscribe to the root object appearing:
@@ -105,7 +144,17 @@ export function makeYaobCallbacks<Root>(
     }
 
     // Finally, pass the message to the bridge:
-    bridge.handleMessage(message)
+    session.bridge.handleMessage(message)
+
+    // Only call the host once the new page is running:
+    if (restartError != null && interruptedLoads >= MAX_INTERRUPTED_LOADS) {
+      interruptedLoads = 0
+      try {
+        onError(restartError)
+      } catch (error: unknown) {
+        console.error(error)
+      }
+    }
   }
 
   // Listen for the WebView component to mount:
