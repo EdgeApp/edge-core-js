@@ -24,9 +24,7 @@ export class EdgeCoreBridge extends React.Component<Props> {
     const { onError, onLoad } = props
 
     // Set up the YAOB bridge:
-    this.callbacks = makeYaobCallbacks((root: WorkerApi) => {
-      onLoad(root).catch(onError)
-    })
+    this.callbacks = makeYaobCallbacks<WorkerApi>({ onError, onRoot: onLoad })
   }
 
   render(): JSX.Element {

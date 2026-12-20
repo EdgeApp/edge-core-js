@@ -15,19 +15,30 @@ export interface YaobCallbacks {
   setRef: (element: EdgeCoreWebViewRef | null) => void
 }
 
+export interface YaobCallbackOptions<Root> {
+  /** A message prefix. Enables debugging if present. */
+  debug?: string
+
+  /** Called if `onRoot` rejects. */
+  onError: (error: unknown) => void
+
+  /**
+   * Called when the inner HTML sends a root object.
+   * May be called multiple times if the inner HTML reloads.
+   */
+  onRoot: (root: Root) => Promise<void>
+}
+
 /**
  * Sets up a YAOB bridge for use with a React Native WebView.
  * The returned callbacks should be passed to the `onMessage` and `ref`
  * properties of the WebView. Handles WebView reloads and related
  * race conditions.
- * @param {*} onRoot Called when the inner HTML sends a root object.
- * May be called multiple times if the inner HTML reloads.
- * @param {*} debug Provide a message prefix to enable debugging.
  */
 export function makeYaobCallbacks<Root>(
-  onRoot: (root: Root) => void,
-  debug?: string
+  opts: YaobCallbackOptions<Root>
 ): YaobCallbacks {
+  const { debug, onError, onRoot } = opts
   let bridge: Bridge | undefined
   let gatedRoot: Root | undefined
   let webview: EdgeCoreWebViewRef | null = null
@@ -35,7 +46,7 @@ export function makeYaobCallbacks<Root>(
   // Gate the root object on the WebView being ready:
   function tryReleasingRoot(): void {
     if (gatedRoot != null && webview != null) {
-      onRoot(gatedRoot)
+      onRoot(gatedRoot).catch(onError)
       gatedRoot = undefined
     }
   }
