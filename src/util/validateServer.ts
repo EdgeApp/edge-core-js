@@ -4,8 +4,8 @@
  * localhost or a private LAN IPv4 address. Private IPs are only for
  * local development servers, which run plain http/ws, so https/wss
  * refuse them. isFakeAccountInfrastructure in src/core/fake/fake-world.ts
- * does not yet match *.edgetest.co; revisit it when this host pattern
- * changes.
+ * keeps the login, info and sync hosts of these domains on the fake server;
+ * revisit it when this host pattern changes.
  */
 export function validateServer(server: string): void {
   const url = new URL(server)
