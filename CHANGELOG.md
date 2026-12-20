@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- added: Log a breadcrumb with the unanswered calls when the React Native WebView reloads.
+- fixed: Keep loading when the React Native WebView restarts during startup, instead of reporting a fatal error.
+
 ## 2.55.1 (2026-11-14)
 
 - fixed: Android keyboard no longer stays open with no input focused after a text input closes.

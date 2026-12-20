@@ -4,13 +4,18 @@ import * as React from 'react'
 import { requireNativeComponent } from 'react-native'
 
 import { EdgeCoreWebView, WorkerApi } from './react-native-types'
-import { makeYaobCallbacks, YaobCallbacks } from './yaob-callbacks'
+import {
+  makeYaobCallbacks,
+  PageReloadInfo,
+  YaobCallbacks
+} from './yaob-callbacks'
 
 interface Props {
   allowDebugging?: boolean
   debug?: boolean
   onError: (error: unknown) => void
   onLoad: (root: WorkerApi) => Promise<void>
+  onReload: (info: PageReloadInfo) => void
 }
 
 /**
@@ -21,11 +26,13 @@ export class EdgeCoreBridge extends React.Component<Props> {
 
   constructor(props: Props) {
     super(props)
-    const { onError, onLoad } = props
+    const { onError, onLoad, onReload } = props
 
     // Set up the YAOB bridge:
-    this.callbacks = makeYaobCallbacks((root: WorkerApi) => {
-      onLoad(root).catch(onError)
+    this.callbacks = makeYaobCallbacks<WorkerApi>({
+      onError,
+      onReload,
+      onRoot: onLoad
     })
   }
 

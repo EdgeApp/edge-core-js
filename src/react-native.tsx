@@ -5,13 +5,14 @@ import { NativeModules } from 'react-native'
 import { base64 } from 'rfc4648'
 import { bridgifyObject } from 'yaob'
 
-import { defaultOnLog, LogBackend } from './core/log/log'
+import { defaultOnLog, LogBackend, makeLog } from './core/log/log'
 import {
   makeLoginAuthorization,
   makeLoginRequestText,
   parseReply
 } from './core/login/login-fetch'
 import { EdgeCoreBridge } from './io/react-native/react-native-webview'
+import { PageReloadInfo } from './io/react-native/yaob-callbacks'
 import { EdgeContextProps, EdgeFakeWorldProps } from './types/exports'
 import { asMessagesPayload } from './types/server-cleaners'
 import {
@@ -107,6 +108,7 @@ export function MakeEdgeContext(props: EdgeContextProps): JSX.Element {
         )
         await onLoad(context)
       }}
+      onReload={makeReloadLogger({ crashReporter, onLog })}
     />
   )
 }
@@ -141,6 +143,7 @@ export function MakeFakeEdgeWorld(props: EdgeFakeWorldProps): JSX.Element {
         )
         await onLoad(fakeWorld)
       }}
+      onReload={makeReloadLogger({ crashReporter, onLog })}
     />
   )
 }
@@ -156,6 +159,15 @@ function bridgifyNativeIo(nativeIo: EdgeNativeIo = {}): EdgeNativeIo {
 function bridgifyLogBackend(backend: LogBackend): LogBackend {
   if (backend.crashReporter != null) bridgifyObject(backend.crashReporter)
   return bridgifyObject(backend)
+}
+
+/**
+ * Leaves a trace when the WebView page dies and starts over,
+ * since the calls that were in progress fail at that point.
+ */
+function makeReloadLogger(backend: LogBackend): (info: PageReloadInfo) => void {
+  const log = makeLog(backend, 'edge-core')
+  return info => log.breadcrumb('The core WebView reloaded', info)
 }
 
 /** Just the parts of LoginStash that `fetchLoginMessages` needs. */
