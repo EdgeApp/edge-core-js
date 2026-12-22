@@ -30,6 +30,7 @@ import {
   pinUrl,
   pinsHash,
   printFailureLogs,
+  refuseYarnPins,
   runTests,
   setup,
   sigV4Authorization,
@@ -57,16 +58,8 @@ type Call = [string, ...any[]]
 const PIN_URL = 'https://balls.edge.app/zcash-native-0.1.2-0123abcd.tgz'
 const PIN_SUM = integrity(Buffer.from('pinned tarball'))
 
-/** The lockfile this repository's installer writes, locking each URL to its integrity. */
+/** The package-lock.json npm writes, locking each URL to its integrity. */
 function lockfileOf(locked: Record<string, string>): string {
-  if (PACK.installer === 'yarn') {
-    return Object.entries(locked)
-      .map(
-        ([url, sum]) =>
-          `"zcash-native@${url}":\n  version "0.1.2"\n  resolved "${url}#0123"\n  integrity ${sum}\n`
-      )
-      .join('\n')
-  }
   const packages: Record<string, unknown> = { '': { name: 'edge-fixture' } }
   Object.entries(locked).forEach(([url, sum], i) => {
     packages[`node_modules/dep${i}`] = { resolved: url, integrity: sum }
@@ -257,7 +250,7 @@ describe('Masonfile setup', () => {
     // The upload takes a Linux builder, never a Mac or the signing node.
     assert.deepEqual(upload.on, LINUX)
     assert.deepEqual(upload.retry, { attempts: 3, on: ['failed'] })
-    assert.equal(build.activityTimeout, PACK.activityTimeout ?? '30m')
+    assert.equal(build.activityTimeout, PACK.native ? '2h' : '30m')
     assert.equal(upload.run.name, 'packUpload')
   })
 
@@ -319,7 +312,21 @@ describe('this repository', () => {
     }
   })
 
-  it('builds react-native-monero with Xcode 26, which its iOS target needs', () => {
+  it("sets git-lfs's filters when the build needs git-lfs", () => {
+    const env = PACK.env ?? {}
+    const count = Number(env.GIT_CONFIG_COUNT ?? '0')
+    const config: Record<string, string> = {}
+    for (let i = 0; i < count; ++i) {
+      config[env[`GIT_CONFIG_KEY_${i}`]] = env[`GIT_CONFIG_VALUE_${i}`]
+    }
+    assert.equal(env[`GIT_CONFIG_KEY_${count}`], undefined)
+    if (!(PACK.commands ?? []).includes('git-lfs')) return
+    assert.equal(config['filter.lfs.clean'], 'git-lfs clean -- %f')
+    assert.equal(config['filter.lfs.smudge'], 'git-lfs smudge -- %f')
+    assert.equal(config['filter.lfs.required'], 'true')
+  })
+
+  it('builds react-native-monero and zcash-native with Xcode 26, which their iOS targets need', () => {
     const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
     if (pkg.name === 'react-native-monero') {
       assert.equal(PACK.tools.xcode, '>=26 <27')
@@ -329,6 +336,9 @@ describe('this repository', () => {
           'export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"'
         )
       )
+    } else if (pkg.name === 'zcash-native') {
+      // A libzcash.a built with Xcode 27 fails the app's iOS link.
+      assert.equal(PACK.tools.xcode, '>=26 <27')
     } else if (PACK.native) {
       assert.equal(PACK.tools.xcode, '>=26')
     } else {
@@ -450,12 +460,10 @@ describe('pins', () => {
         }
       }
     })
-    if (PACK.installer === 'npm') {
-      assert.throws(
-        () => checkPinIntegrity(lockedIntegrities(v1), pins, sums),
-        /no sha512/
-      )
-    }
+    assert.throws(
+      () => checkPinIntegrity(lockedIntegrities(v1), pins, sums),
+      /no sha512/
+    )
   })
 
   it('rewrites every section but peerDependencies', () => {
@@ -527,12 +535,12 @@ describe('installs', () => {
     const plain = installCommands(false)
     const pinned = installCommands(true)
     if (PACK.installer === 'yarn') {
+      // A yarn repository takes no pins, so it always keeps the lockfile.
+      assert.deepEqual(pinned, plain)
       assert.match(
         plain[0],
         /yarn@1\.\d+\.\d+ install --frozen-lockfile --ignore-scripts/
       )
-      assert.doesNotMatch(pinned[0], /frozen-lockfile/)
-      assert.match(pinned[0], /--ignore-scripts/)
     } else {
       assert.deepEqual(plain, ['npm ci --ignore-scripts --no-audit --no-fund'])
       assert.match(
@@ -545,29 +553,49 @@ describe('installs', () => {
 })
 
 describe('the build stage', () => {
+  it('refuses pins in a yarn repository before it installs', async () => {
+    const pins = { 'zcash-native': PIN_URL }
+    assert.throws(() => refuseYarnPins(pins, 'yarn'), /installs with yarn 1/)
+    refuseYarnPins(pins, 'npm')
+    refuseYarnPins({}, 'yarn')
+    if (PACK.installer !== 'yarn') return
+    const { ctx, calls } = recordStage({
+      pins: JSON.stringify(pins),
+      pinsIntegrity: JSON.stringify({ 'zcash-native': PIN_SUM })
+    })
+    await assert.rejects(packBuild(ctx), /installs with yarn 1/)
+    assert.equal(calls.filter(c => c[0] === 'sh').length, 0)
+  })
+
   it('pins, installs, builds, packs and stashes the named tarball', async () => {
-    const url = PIN_URL
+    // A yarn repository takes no pins; the rest of the stage is the same.
+    const pinned = PACK.installer === 'npm'
+    const pins: Record<string, string> = pinned
+      ? { 'zcash-native': PIN_URL }
+      : {}
     const { ctx, calls, logs, root } = recordStage({
-      pins: JSON.stringify({ 'zcash-native': url }),
-      pinsIntegrity: JSON.stringify({ 'zcash-native': PIN_SUM }),
-      lockfile: lockfileOf({ [url]: PIN_SUM })
+      pins: JSON.stringify(pins),
+      pinsIntegrity: JSON.stringify(pinned ? { 'zcash-native': PIN_SUM } : {}),
+      lockfile: lockfileOf({ [PIN_URL]: PIN_SUM })
     })
     const result = await packBuild(ctx)
-    assert.ok(
-      logs.indexOf('every pin matches its pinsIntegrity in the lockfile') <
-        logs.indexOf('## build')
-    )
-    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-    assert.equal(pkg.dependencies.other, '1.0.0')
-    assert.equal(pkg.devDependencies['zcash-native'], url)
-    assert.equal(pkg.optionalDependencies['zcash-native'], url)
-    assert.equal(pkg.peerDependencies['zcash-native'], '^0.1.1')
+    if (pinned) {
+      assert.ok(
+        logs.indexOf('every pin matches its pinsIntegrity in the lockfile') <
+          logs.indexOf('## build')
+      )
+      const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+      assert.equal(pkg.dependencies.other, '1.0.0')
+      assert.equal(pkg.devDependencies['zcash-native'], PIN_URL)
+      assert.equal(pkg.optionalDependencies['zcash-native'], PIN_URL)
+      assert.equal(pkg.peerDependencies['zcash-native'], '^0.1.1')
+    }
 
     const commands = calls
       .filter(c => c[0] === 'sh' && !c[1].includes('command -v'))
       .map(c => c[1])
     assert.deepEqual(commands, [
-      ...installCommands(true),
+      ...installCommands(pinned),
       ...PACK.build.map(cmd => withPath(cmd)),
       withPath('npm pack --ignore-scripts=false --pack-destination .mason-pack')
     ])
@@ -580,13 +608,13 @@ describe('the build stage', () => {
       false
     )
 
-    const name = `edge-fixture-1.2.3-3fa9c2d1-p${pinsHash({
-      'zcash-native': url
-    })}.tgz`
+    const name = pinned
+      ? `edge-fixture-1.2.3-3fa9c2d1-p${pinsHash(pins)}.tgz`
+      : 'edge-fixture-1.2.3-3fa9c2d1.tgz'
     assert.equal(result.name, name)
     assert.equal(result.version, '1.2.3')
     assert.equal(result.commit, COMMIT)
-    assert.deepEqual(result.pins, { 'zcash-native': url })
+    assert.deepEqual(result.pins, pins)
     assert.equal(result.sha512, integrity(Buffer.from('tarball bytes')))
     assert.ok(existsSync(join(root, '.mason-pack', name)))
     const stash = calls.find(c => c[0] === 'stash')
@@ -601,7 +629,37 @@ describe('the build stage', () => {
     )
   })
 
-  it('builds nothing when a pin does not match its sha512', async () => {
+  it("stashes nothing when the tarball lacks package.json's main", async () => {
+    const { ctx, calls } = recordStage({
+      pkg: { name: 'edge-fixture', version: '1.2.3', main: 'lib/index.js' }
+    })
+    const sh = ctx.sh
+    ctx.sh = async (cmd: string, options: any) => {
+      const result = await sh(cmd, options)
+      return cmd.startsWith('tar -tzf ')
+        ? { code: 1, stdout: '', stderr: 'tar: not found in archive\n' }
+        : result
+    }
+    await assert.rejects(
+      packBuild(ctx),
+      /no readable lib\/index.js, package.json's main: tar: not found in archive$/
+    )
+    assert.ok(
+      calls.some(
+        c =>
+          c[1] ===
+          "tar -tzf .mason-pack/edge-fixture-1.2.3.tgz 'package/lib/index.js'"
+      )
+    )
+    assert.equal(
+      calls.some(c => c[0] === 'stash'),
+      false
+    )
+  })
+
+  it('builds nothing when a pin does not match its sha512', async t => {
+    if (PACK.installer === 'yarn')
+      return t.skip('a yarn repository takes no pins')
     const { ctx, calls } = recordStage({
       pins: JSON.stringify({ 'zcash-native': PIN_URL }),
       pinsIntegrity: JSON.stringify({ 'zcash-native': PIN_SUM }),
@@ -612,7 +670,9 @@ describe('the build stage', () => {
     assert.deepEqual(commands, installCommands(true))
   })
 
-  it('installs nothing for a pin without its sha512', async () => {
+  it('installs nothing for a pin without its sha512', async t => {
+    if (PACK.installer === 'yarn')
+      return t.skip('a yarn repository takes no pins')
     const { ctx, calls } = recordStage({
       pins: JSON.stringify({ 'zcash-native': PIN_URL })
     })
@@ -724,7 +784,7 @@ describe('build commands', () => {
     const lacking = answer(1)
     await assert.rejects(
       checkPackedMain(lacking.ctx, { main: 'lib/index.js' }, 'out/a.tgz'),
-      /the tarball has no lib\/index.js, package.json's main/
+      /the tarball has no readable lib\/index.js, package.json's main$/
     )
     const none = answer(1)
     await checkPackedMain(none.ctx, {}, 'out/a.tgz')
@@ -866,21 +926,53 @@ describe('the upload stage', () => {
 
   it("names the Space's error code, and never the key it echoes", async () => {
     const body = `<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>${KEY.accessKeyId}</AWSAccessKeyId></Error>`
+    const refused = { status: 403, body }
+    const cases: Array<
+      [Record<string, { status: number; body?: string }>, RegExp]
+    > = [
+      // A HEAD's answer has no body, so a signed GET asks for the code:
+      [{ HEAD: { status: 403 }, GET: refused }, /^HEAD /],
+      [{ HEAD: { status: 404 }, PUT: refused }, /^upload of /],
+      [{ HEAD: { status: 200 }, GET: refused }, /^GET /]
+    ]
+    for (const [answers, start] of cases) {
+      const { ctx, root } = recordStage({ secrets: { DEV_SPACE } })
+      stashed(root)
+      const { http } = recordFetch(answers)
+      const error: Error = await packUpload(ctx, http).then(
+        () => assert.fail('resolved'),
+        (error: Error) => error
+      )
+      assert.match(error.message, start)
+      assert.match(error.message, /answered 403 \(SignatureDoesNotMatch\)$/)
+      assert.equal(error.message.includes(KEY.accessKeyId), false)
+    }
+  })
+
+  it('asks for the code of a refused HEAD at the same object, signed', async () => {
     const { ctx, root } = recordStage({ secrets: { DEV_SPACE } })
     stashed(root)
-    const { http } = recordFetch({
-      HEAD: { status: 404 },
-      PUT: { status: 403, body }
-    })
-    const error: Error = await packUpload(ctx, http).then(
-      () => assert.fail('resolved'),
-      (e: Error) => e
+    const { http, requests } = recordFetch({ HEAD: { status: 403 } })
+    await assert.rejects(packUpload(ctx, http), /answered 403$/)
+    assert.deepEqual(
+      requests.map(r => r.method),
+      ['HEAD', 'GET']
     )
-    assert.match(error.message, /answered 403 \(SignatureDoesNotMatch\)$/)
-    assert.equal(error.message.includes(KEY.accessKeyId), false)
-    assert.equal(await spaceErrorCode({}), '')
+    assert.equal(requests[1].url, requests[0].url)
+    assert.match(requests[1].headers.authorization, /^AWS4-HMAC-SHA256 /)
+  })
+
+  it('keeps the status when the body gives no code or cannot be read', async () => {
     assert.equal(
       await spaceErrorCode({ text: async () => '<Code>bad code!</Code>' }),
+      ''
+    )
+    assert.equal(
+      await spaceErrorCode({
+        text: async () => {
+          throw new Error('connection reset')
+        }
+      }),
       ''
     )
   })
