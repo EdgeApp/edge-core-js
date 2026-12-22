@@ -962,6 +962,16 @@ describe('the upload stage', () => {
     assert.match(requests[1].headers.authorization, /^AWS4-HMAC-SHA256 /)
   })
 
+  it('leaves out the code when the GET answers another status than the HEAD', async () => {
+    const { ctx, root } = recordStage({ secrets: { DEV_SPACE } })
+    stashed(root)
+    const { http } = recordFetch({
+      HEAD: { status: 503 },
+      GET: { status: 404, body: '<Error><Code>NoSuchKey</Code></Error>' }
+    })
+    await assert.rejects(packUpload(ctx, http), /^Error: HEAD .* answered 503$/)
+  })
+
   it('keeps the status when the body gives no code or cannot be read', async () => {
     assert.equal(
       await spaceErrorCode({ text: async () => '<Code>bad code!</Code>' }),

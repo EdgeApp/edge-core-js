@@ -675,7 +675,7 @@ export async function packUpload(
     uploaded = true
     ctx.log.info(`uploaded ${url}`)
   } else {
-    const code = await refusalCode(http, key, origin, build.name)
+    const code = await refusalCode(http, key, origin, build.name, head.status)
     throw new Error(`HEAD ${build.name} answered ${head.status}${code}`)
   }
 
@@ -733,18 +733,21 @@ export async function spaceErrorCode(
 
 /**
  * Why the Space refused a HEAD, whose answer has no body to say: the error
- * code of the same request made as a GET, or nothing when that tells no more.
+ * code of the same request made as a GET, or nothing when the GET answers
+ * another status, whose code is about something else (a 503 that has passed,
+ * then NoSuchKey for a name not uploaded yet).
  */
 async function refusalCode(
   http: typeof fetch,
   key: SpaceKey,
   origin: string,
-  name: string
+  name: string,
+  status: number
 ): Promise<string> {
   const headers = signedRequest(key, 'GET', name, new Uint8Array(), new Date())
   try {
     const got = await http(`${origin}/${name}`, { headers })
-    return got.status === 200 ? '' : await spaceErrorCode(got)
+    return got.status === status ? await spaceErrorCode(got) : ''
   } catch {
     // The HEAD's status is the error; this only adds to it.
     return ''
