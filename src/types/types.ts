@@ -1127,6 +1127,13 @@ export interface EdgeCurrencyEngine {
   readonly resyncBlockchain: () => Promise<void>
   readonly dumpData: () => Promise<EdgeDataDump>
 
+  /**
+   * Rechecks balances (and similar light state) with the server right now.
+   * Must not clear data or refetch history. Once the wallet is synced,
+   * must not change the sync status.
+   */
+  readonly refresh?: () => Promise<void>
+
   // Chain state:
   readonly getBlockHeight: () => number
   readonly getBalance: (opts: EdgeTokenIdOptions) => string
@@ -1484,6 +1491,16 @@ export interface EdgeCurrencyWallet {
 
   // Wallet management:
   readonly dumpData: () => Promise<EdgeDataDump>
+
+  /**
+   * Asks the server for the wallet's balances (and similar light state) again,
+   * without clearing data or refetching history. New balances arrive through
+   * `balanceMap`. The promise rejects if the engine does, but may also resolve
+   * without the server having answered.
+   *
+   * Does nothing if the plugin has no refresh, or the engine is not running.
+   */
+  readonly refresh: () => Promise<void>
   readonly resyncBlockchain: () => Promise<void>
   readonly split: (
     splitWallets: EdgeSplitCurrencyWallet[]
