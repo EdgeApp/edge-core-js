@@ -348,6 +348,98 @@ describe('account', function () {
     })
   })
 
+  describe('public key parts', function () {
+    const walletId = 'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54='
+
+    afterEach(function () {
+      fakePluginTestConfig.getDisplayPublicKeyParts = undefined
+      fakePluginTestConfig.omitDisplayKeyTools = undefined
+      fakePluginTestConfig.onDerivePublicKey = undefined
+    })
+
+    async function login(): Promise<EdgeAccount> {
+      const world = await makeFakeEdgeWorld([fakeUser], quiet)
+      const context = await world.makeEdgeContext(contextOptions)
+      return await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    }
+
+    it("returns the plugin's parts unchanged", async function () {
+      const parts: EdgeDisplayKeyPart[] = [
+        { name: 'publicSpendKey', value: 'spend', secret: false },
+        { name: 'someFutureName', value: 'future value', secret: true },
+        { name: 'address', value: '', secret: false },
+        { name: 'bip84Xpub', value: 'zpub', secret: true }
+      ]
+      const walletInfos: EdgeWalletInfo[] = []
+      fakePluginTestConfig.getDisplayPublicKeyParts = async walletInfo => {
+        walletInfos.push(walletInfo)
+        return parts
+      }
+      const account = await login()
+
+      expect(await account.getDisplayPublicKeyParts(walletId)).deep.equals(
+        parts
+      )
+      expect(walletInfos.map(info => info.id)).deep.equals([walletId])
+      expect(walletInfos[0].keys).deep.equals({
+        fakeAddress: 'FakePublicAddress'
+      })
+      expect(await account.getDisplayPublicKey(walletId)).equals('xpub')
+    })
+
+    it('re-uses the keys of a loaded wallet', async function () {
+      const derivedIds: string[] = []
+      fakePluginTestConfig.onDerivePublicKey = id => derivedIds.push(id)
+      fakePluginTestConfig.getDisplayPublicKeyParts = async () => []
+      const account = await login()
+      await account.waitForCurrencyWallet(walletId)
+      expect(derivedIds).includes(walletId)
+
+      derivedIds.length = 0
+      expect(await account.getDisplayPublicKeyParts(walletId)).deep.equals([])
+      expect(derivedIds).deep.equals([])
+    })
+
+    it("falls back to the tools' string", async function () {
+      const account = await login()
+
+      expect(await account.getDisplayPublicKeyParts(walletId)).deep.equals([
+        { name: 'unstructured', value: 'xpub', secret: true }
+      ])
+    })
+
+    it("falls back to the engine's string", async function () {
+      fakePluginTestConfig.omitDisplayKeyTools = true
+      const account = await login()
+
+      expect(await account.getDisplayPublicKeyParts(walletId)).deep.equals([
+        { name: 'unstructured', value: 'engine xpub', secret: true }
+      ])
+      expect(await account.getDisplayPublicKey(walletId)).equals('engine xpub')
+    })
+
+    it('does not hide a plugin error behind the fallback', async function () {
+      fakePluginTestConfig.getDisplayPublicKeyParts = async () => {
+        throw new Error('Cannot read the keys')
+      }
+      const account = await login()
+
+      await expectRejection(
+        account.getDisplayPublicKeyParts(walletId),
+        'Error: Cannot read the keys'
+      )
+    })
+
+    it('rejects an unknown wallet', async function () {
+      const account = await login()
+
+      await expectRejection(
+        account.getDisplayPublicKeyParts('missing'),
+        'Error: Invalid wallet: missing not found'
+      )
+    })
+  })
+
   it('parses a URI without a wallet', async function () {
     const world = await makeFakeEdgeWorld([fakeUser], quiet)
     const context = await world.makeEdgeContext(contextOptions)

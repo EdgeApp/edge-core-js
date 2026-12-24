@@ -100,6 +100,14 @@ export interface FakePluginTestConfig {
   ) => Promise<EdgeDisplayKeyPart[]>
 
   /**
+   * If set, the tools gain a `getDisplayPublicKeyParts` method that calls
+   * this, so tests can choose the parts, or throw to make the call fail.
+   */
+  getDisplayPublicKeyParts?: (
+    publicWalletInfo: EdgeWalletInfo
+  ) => Promise<EdgeDisplayKeyPart[]>
+
+  /**
    * If set, the tools lack `getDisplayPrivateKey` and `getDisplayPublicKey`,
    * so the core has to ask a running engine for those strings.
    */
@@ -154,6 +162,7 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   publicKeyCheckResult: undefined,
   onDerivePublicKey: undefined,
   getDisplayPrivateKeyParts: undefined,
+  getDisplayPublicKeyParts: undefined,
   omitDisplayKeyTools: undefined,
   onEngineCreate: undefined,
   failEngineFor: undefined,
@@ -576,6 +585,10 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
   get getDisplayPublicKey(): (() => Promise<string>) | undefined {
     if (fakePluginTestConfig.omitDisplayKeyTools === true) return
     return async () => 'xpub'
+  }
+
+  get getDisplayPublicKeyParts(): EdgeCurrencyTools['getDisplayPublicKeyParts'] {
+    return fakePluginTestConfig.getDisplayPublicKeyParts
   }
 
   getSplittableTypes(publicWalletInfo: EdgeWalletInfo): string[] {

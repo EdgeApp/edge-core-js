@@ -3,7 +3,9 @@
 ## Unreleased
 
 - added: `EdgeAccount.getDisplayPrivateKeyParts` and its optional `EdgeCurrencyTools` method, returning `EdgeDisplayKeyPart` objects.
+- added: `EdgeAccount.getDisplayPublicKeyParts` and its optional `EdgeCurrencyTools` method, returning `EdgeDisplayKeyPart` objects.
 - changed: Reuse a loaded wallet's public keys in `EdgeAccount.getDisplayPublicKey` and `EdgeAccount.getRawPublicKey`.
+- deprecated: `EdgeCurrencyTools.getDisplayPublicKeys`. Use `getDisplayPublicKeyParts` instead.
 
 ## 2.55.1 (2026-11-14)
 

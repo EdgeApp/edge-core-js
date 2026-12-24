@@ -1266,6 +1266,13 @@ export interface EdgeCurrencyTools {
   readonly getDisplayPublicKey?: (
     publicWalletInfo: EdgeWalletInfo
   ) => Promise<string>
+
+  /** Returns the parts in display order, primary part first. */
+  readonly getDisplayPublicKeyParts?: (
+    publicWalletInfo: EdgeWalletInfo
+  ) => Promise<EdgeDisplayKeyPart[]>
+
+  /** @deprecated Replaced by getDisplayPublicKeyParts */
   readonly getDisplayPublicKeys?: (publicWalletInfo: EdgeWalletInfo) => {
     [key: string]: string
   }
@@ -2054,6 +2061,17 @@ export interface EdgeAccount {
   ) => Promise<EdgeDisplayKeyPart[]>
 
   readonly getDisplayPublicKey: (walletId: string) => Promise<string>
+
+  /**
+   * Returns the plugin's parts unchanged, in display order.
+   * If the plugin does not provide parts, this returns the
+   * `getDisplayPublicKey` text as one part named 'unstructured'.
+   * That part is marked secret, since some plugins show a view key here.
+   */
+  readonly getDisplayPublicKeyParts: (
+    walletId: string
+  ) => Promise<EdgeDisplayKeyPart[]>
+
   readonly getRawPrivateKey: (walletId: string) => Promise<JsonObject>
   readonly getRawPublicKey: (walletId: string) => Promise<JsonObject>
 

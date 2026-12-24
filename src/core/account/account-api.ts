@@ -179,6 +179,24 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
     return out
   }
 
+  async function loadDisplayPublicKey(
+    info: EdgeWalletInfo,
+    tools: EdgeCurrencyTools
+  ): Promise<string> {
+    if (tools.getDisplayPublicKey != null) {
+      const publicInfo = await loadPublicWalletInfo(ai, info, tools)
+      return await tools.getDisplayPublicKey(publicInfo)
+    }
+
+    const engine = await waitForCurrencyEngine(ai, info.id)
+    if (engine.getDisplayPublicSeed == null) {
+      throw new Error(`getDisplayPublicKey unsupported by ${info.type}`)
+    }
+    const out = await engine.getDisplayPublicSeed()
+    if (out == null) throw new Error('The engine failed to return a key')
+    return out
+  }
+
   // This is used to fake duress mode settings while in duress mode:
   let fakeDuressModeSetup = false
 
@@ -638,18 +656,20 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
 
     async getDisplayPublicKey(walletId: string): Promise<string> {
       const { info, tools } = await getWalletTools(walletId)
-      if (tools.getDisplayPublicKey != null) {
+      return await loadDisplayPublicKey(info, tools)
+    },
+
+    async getDisplayPublicKeyParts(
+      walletId: string
+    ): Promise<EdgeDisplayKeyPart[]> {
+      const { info, tools } = await getWalletTools(walletId)
+      if (tools.getDisplayPublicKeyParts != null) {
         const publicInfo = await loadPublicWalletInfo(ai, info, tools)
-        return await tools.getDisplayPublicKey(publicInfo)
+        return await tools.getDisplayPublicKeyParts(publicInfo)
       }
 
-      const engine = await waitForCurrencyEngine(ai, walletId)
-      if (engine.getDisplayPublicSeed == null) {
-        throw new Error(`getDisplayPublicKey unsupported by ${info.type}`)
-      }
-      const out = await engine.getDisplayPublicSeed()
-      if (out == null) throw new Error('The engine failed to return a key')
-      return out
+      const value = await loadDisplayPublicKey(info, tools)
+      return [{ name: 'unstructured', value, secret: true }]
     },
 
     async getRawPrivateKey(walletId: string): Promise<object> {
