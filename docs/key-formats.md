@@ -28,6 +28,58 @@ Not all wallets can operate with just public keys. Monero, in particular, has tr
 
 Since Edge doesn't have this feature yet, the public key format is "work in progress". We _do_ cache some elements of these keys on disk for faster startup times, so the format needs to at least be semi-functional.
 
+## Display parts
+
+`EdgeAccount.getDisplayPrivateKeyParts` and `EdgeAccount.getDisplayPublicKeyParts` return a wallet's private and public keys as lists of parts, so an app can label, show, and copy each one separately:
+
+```typescript
+interface EdgeDisplayKeyPart {
+  name: string
+  value: string
+  secret: boolean
+}
+```
+
+- `name` is the part's role. Each name appears at most once in a list.
+- `value` is the bare value as a string, with no label in it.
+- `secret` is `true` for anything that can move funds or reveal a wallet's whole history, such as a private key, a private view key, or an xpub. Public key lists can hold secret parts too.
+
+Parts come in display order, with the primary part first. Fields that only Edge uses, such as `dataKey` and `syncKey`, are not parts.
+
+The currency plugin chooses the parts by implementing `getDisplayPrivateKeyParts` and `getDisplayPublicKeyParts` on its `EdgeCurrencyTools`. The core returns the plugin's lists unchanged, and does not check the names. If the plugin lacks one of these methods, the core returns the matching `getDisplayPrivateKey` or `getDisplayPublicKey` text as a single secret part named `unstructured`. The public text is marked secret as well, because the core cannot tell what it holds. For some wallets, it is a private view key.
+
+Plugins should use these names when they apply. Apps should be ready for names that are not in this list:
+
+| Name              | Secret | Value                                                    |
+| ----------------- | ------ | -------------------------------------------------------- |
+| `mnemonic`        | yes    | Seed phrase                                              |
+| `privateKey`      | yes    | Private key, in the encoding other wallets import        |
+| `ownerKey`        | yes    | EOS-style owner private key                              |
+| `activeKey`       | yes    | EOS-style active private key                             |
+| `legacySeed`      | yes    | Seed of a Bitcoin-like wallet that has no seed phrase    |
+| `passphrase`      | yes    | Extra passphrase that goes with the seed phrase          |
+| `birthdayHeight`  | no     | Block height to start scanning from                      |
+| `derivationPath`  | no     | Path from the seed phrase to the private key             |
+| `format`          | no     | `format` of a Bitcoin-like key, such as `bip49`          |
+| `coinType`        | no     | `coinType` of a Bitcoin-like key                         |
+| `keyScheme`       | no     | Signature scheme, such as `ed25519`                      |
+| `walletContract`  | no     | TON wallet contract version, such as `v5r1`              |
+| `address`         | no     | Receiving address                                        |
+| `publicKey`       | no     | Public key                                               |
+| `ownerPublicKey`  | no     | EOS-style owner public key                               |
+| `activePublicKey` | no     | EOS-style active public key                              |
+| `bip84Xpub`       | yes    | Extended public key for a Bitcoin-like `bip84` account   |
+| `bip49Xpub`       | yes    | Extended public key for a Bitcoin-like `bip49` account   |
+| `bip44Xpub`       | yes    | Extended public key for a Bitcoin-like `bip44` account   |
+| `bip32Xpub`       | yes    | Extended public key for a Bitcoin-like `bip32` wallet    |
+| `accountXpub`     | yes    | Filecoin account-level extended public key               |
+| `rootPublicKey`   | yes    | Cardano root extended public key                         |
+| `privateViewKey`  | yes    | Monero private view key                                  |
+| `publicViewKey`   | no     | Monero public view key                                   |
+| `publicSpendKey`  | no     | Monero public spend key                                  |
+| `viewingKey`      | yes    | Zcash-style viewing key                                  |
+| `unstructured`    | yes    | The whole display text. Only the core's fallback uses it |
+
 # Detailed key formats
 
 ## Storage keys
