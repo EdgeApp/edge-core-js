@@ -1,6 +1,6 @@
 import { makeAssertLog } from 'assert-log'
 import { expect } from 'chai'
-import { describe, it } from 'mocha'
+import { afterEach, beforeEach, describe, it } from 'mocha'
 
 import {
   EdgeAccount,
@@ -192,6 +192,78 @@ describe('account', function () {
     })
     expect(await account.getDisplayPrivateKey(walletId)).deep.equals('xpriv')
     expect(await account.getDisplayPublicKey(walletId)).deep.equals('xpub')
+  })
+
+  describe('public key display', function () {
+    const walletId = 'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54='
+    let derivedIds: string[] = []
+
+    beforeEach(function () {
+      derivedIds = []
+      fakePluginTestConfig.onDerivePublicKey = id => derivedIds.push(id)
+    })
+
+    afterEach(function () {
+      fakePluginTestConfig.onDerivePublicKey = undefined
+      fakePluginTestConfig.publicKeyCheckResult = undefined
+    })
+
+    async function loginAndLoadWallet(): Promise<EdgeAccount> {
+      const world = await makeFakeEdgeWorld([fakeUser], quiet)
+      const context = await world.makeEdgeContext(contextOptions)
+      const account = await context.loginWithPIN(
+        fakeUser.username,
+        fakeUser.pin
+      )
+      await account.waitForCurrencyWallet(walletId)
+      return account
+    }
+
+    async function expectPublicKeys(account: EdgeAccount): Promise<void> {
+      expect(await account.getDisplayPublicKey(walletId)).equals('xpub')
+      expect(await account.getRawPublicKey(walletId)).deep.equals({
+        fakeAddress: 'FakePublicAddress'
+      })
+    }
+
+    it('re-uses the keys of a loaded wallet', async function () {
+      const account = await loginAndLoadWallet()
+      expect(derivedIds).includes(walletId)
+
+      derivedIds = []
+      await expectPublicKeys(account)
+      expect(derivedIds).deep.equals([])
+    })
+
+    it('derives again if the loaded keys fail their check', async function () {
+      const account = await loginAndLoadWallet()
+
+      derivedIds = []
+      fakePluginTestConfig.publicKeyCheckResult = false
+      await expectPublicKeys(account)
+      expect(derivedIds).deep.equals([walletId, walletId])
+    })
+
+    it('derives again if the wallet failed to derive its keys', async function () {
+      fakePluginTestConfig.onDerivePublicKey = () => {
+        throw new Error('Cannot derive')
+      }
+      const account = await loginAndLoadWallet()
+
+      fakePluginTestConfig.onDerivePublicKey = id => derivedIds.push(id)
+      await expectPublicKeys(account)
+      expect(derivedIds).deep.equals([walletId, walletId])
+    })
+
+    it('derives the keys of a wallet that is not loaded', async function () {
+      const account = await loginAndLoadWallet()
+      await account.changeWalletStates({ [walletId]: { archived: true } })
+      expect(account.activeWalletIds).not.includes(walletId)
+
+      derivedIds = []
+      await expectPublicKeys(account)
+      expect(derivedIds).deep.equals([walletId, walletId])
+    })
   })
 
   it('parses a URI without a wallet', async function () {

@@ -79,6 +79,18 @@ export interface FakePluginTestConfig {
   publicKeyCheckGate?: Promise<void>
 
   /**
+   * If set, `checkPublicKey` returns this instead of true.
+   * Use `false` to make the core reject the keys it has cached.
+   */
+  publicKeyCheckResult?: boolean
+
+  /**
+   * If set, receives each wallet id as its `derivePublicKey` call begins,
+   * so tests can count derivations, or throw to make one fail.
+   */
+  onDerivePublicKey?: (walletId: string) => void
+
+  /**
    * If set, receives each wallet id as its `makeCurrencyEngine` call
    * begins (before any gate), so tests can observe creation order.
    */
@@ -124,6 +136,8 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   omitEngineOtherMethods: undefined,
   legacyTokenPlugin: undefined,
   publicKeyCheckGate: undefined,
+  publicKeyCheckResult: undefined,
+  onDerivePublicKey: undefined,
   onEngineCreate: undefined,
   failEngineFor: undefined,
   onEngineKill: undefined,
@@ -505,10 +519,13 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
     if (fakePluginTestConfig.publicKeyCheckGate != null) {
       await fakePluginTestConfig.publicKeyCheckGate
     }
-    return true
+    return fakePluginTestConfig.publicKeyCheckResult ?? true
   }
 
   async derivePublicKey(privateWalletInfo: EdgeWalletInfo): Promise<object> {
+    if (fakePluginTestConfig.onDerivePublicKey != null) {
+      fakePluginTestConfig.onDerivePublicKey(privateWalletInfo.id)
+    }
     return { fakeAddress: 'FakePublicAddress' }
   }
 

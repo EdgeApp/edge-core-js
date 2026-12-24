@@ -12,6 +12,7 @@ import {
   EdgeCreateCurrencyWallet,
   EdgeCreateCurrencyWalletOptions,
   EdgeCurrencyConfig,
+  EdgeCurrencyTools,
   EdgeCurrencyWallet,
   EdgeDataStore,
   EdgeGetActivationAssetsOptions,
@@ -616,8 +617,7 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
       )
       const tools = await getCurrencyTools(ai, pluginId)
       if (tools.getDisplayPublicKey != null) {
-        const disklet = makeLocalDisklet(ai.props.io, walletId)
-        const publicInfo = await getPublicWalletInfo(info, disklet, tools)
+        const publicInfo = await loadPublicWalletInfo(ai, info, tools)
         return await tools.getDisplayPublicKey(publicInfo)
       }
 
@@ -641,8 +641,7 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
         info.type
       )
       const tools = await getCurrencyTools(ai, pluginId)
-      const disklet = makeLocalDisklet(ai.props.io, walletId)
-      const publicInfo = await getPublicWalletInfo(info, disklet, tools)
+      const publicInfo = await loadPublicWalletInfo(ai, info, tools)
 
       return publicInfo.keys
     },
@@ -915,4 +914,23 @@ function getRawPrivateKey(
     throw new Error(`Invalid wallet: ${walletId} not found`)
   }
   return info
+}
+
+/**
+ * Finds a wallet's public keys, re-using the ones the wallet has already
+ * loaded, since deriving them again can be slow.
+ */
+async function loadPublicWalletInfo(
+  ai: ApiInput,
+  info: EdgeWalletInfo,
+  tools: EdgeCurrencyTools
+): Promise<EdgeWalletInfo> {
+  const loaded = ai.props.state.currency.wallets[info.id]?.publicWalletInfo
+
+  // The keys are empty if the wallet failed to derive them:
+  const cached =
+    loaded != null && Object.keys(loaded.keys).length > 0 ? loaded : undefined
+
+  const disklet = makeLocalDisklet(ai.props.io, info.id)
+  return await getPublicWalletInfo(info, disklet, tools, cached)
 }
