@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, it } from 'mocha'
 
 import {
   EdgeAccount,
+  EdgeDisplayKeyPart,
   EdgeSwapSendRequest,
   EdgeTransaction,
+  EdgeWalletInfo,
   EdgeWalletInfoFull,
   makeFakeEdgeWorld
 } from '../../../src/index'
@@ -263,6 +265,86 @@ describe('account', function () {
       derivedIds = []
       await expectPublicKeys(account)
       expect(derivedIds).deep.equals([walletId, walletId])
+    })
+  })
+
+  describe('private key parts', function () {
+    const walletId = 'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54='
+
+    afterEach(function () {
+      fakePluginTestConfig.getDisplayPrivateKeyParts = undefined
+      fakePluginTestConfig.omitDisplayKeyTools = undefined
+    })
+
+    async function login(): Promise<EdgeAccount> {
+      const world = await makeFakeEdgeWorld([fakeUser], quiet)
+      const context = await world.makeEdgeContext(contextOptions)
+      return await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    }
+
+    it("returns the plugin's parts unchanged", async function () {
+      const parts: EdgeDisplayKeyPart[] = [
+        { name: 'birthdayHeight', value: '0', secret: false },
+        { name: 'someFutureName', value: 'future value', secret: true },
+        { name: 'coinType', value: '', secret: false },
+        { name: 'mnemonic', value: 'some words', secret: true }
+      ]
+      const walletInfos: EdgeWalletInfo[] = []
+      fakePluginTestConfig.getDisplayPrivateKeyParts = async walletInfo => {
+        walletInfos.push(walletInfo)
+        return parts
+      }
+      const account = await login()
+
+      expect(await account.getDisplayPrivateKeyParts(walletId)).deep.equals(
+        parts
+      )
+      expect(walletInfos.map(info => info.id)).deep.equals([walletId])
+      expect(walletInfos[0].keys).deep.equals(
+        await account.getRawPrivateKey(walletId)
+      )
+      expect(await account.getDisplayPrivateKey(walletId)).equals('xpriv')
+    })
+
+    it("falls back to the tools' string", async function () {
+      const account = await login()
+
+      expect(await account.getDisplayPrivateKeyParts(walletId)).deep.equals([
+        { name: 'unstructured', value: 'xpriv', secret: true }
+      ])
+    })
+
+    it("falls back to the engine's string", async function () {
+      fakePluginTestConfig.omitDisplayKeyTools = true
+      const account = await login()
+
+      const value = 'engine xpriv for zARFBBkgUe6pYB6l'
+      expect(await account.getDisplayPrivateKeyParts(walletId)).deep.equals([
+        { name: 'unstructured', value, secret: true }
+      ])
+      expect(await account.getDisplayPrivateKey(walletId)).equals(value)
+      expect(await account.getDisplayPublicKey(walletId)).equals('engine xpub')
+    })
+
+    it('does not hide a plugin error behind the fallback', async function () {
+      fakePluginTestConfig.getDisplayPrivateKeyParts = async () => {
+        throw new Error('Cannot read the keys')
+      }
+      const account = await login()
+
+      await expectRejection(
+        account.getDisplayPrivateKeyParts(walletId),
+        'Error: Cannot read the keys'
+      )
+    })
+
+    it('rejects an unknown wallet', async function () {
+      const account = await login()
+
+      await expectRejection(
+        account.getDisplayPrivateKeyParts('missing'),
+        'Error: Invalid wallet: missing not found'
+      )
     })
   })
 

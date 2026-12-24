@@ -9,6 +9,7 @@ import {
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   EdgeDataDump,
+  EdgeDisplayKeyPart,
   EdgeFreshAddress,
   EdgeGetReceiveAddressOptions,
   EdgeGetTransactionsOptions,
@@ -91,6 +92,20 @@ export interface FakePluginTestConfig {
   onDerivePublicKey?: (walletId: string) => void
 
   /**
+   * If set, the tools gain a `getDisplayPrivateKeyParts` method that calls
+   * this, so tests can choose the parts, or throw to make the call fail.
+   */
+  getDisplayPrivateKeyParts?: (
+    privateWalletInfo: EdgeWalletInfo
+  ) => Promise<EdgeDisplayKeyPart[]>
+
+  /**
+   * If set, the tools lack `getDisplayPrivateKey` and `getDisplayPublicKey`,
+   * so the core has to ask a running engine for those strings.
+   */
+  omitDisplayKeyTools?: boolean
+
+  /**
    * If set, receives each wallet id as its `makeCurrencyEngine` call
    * begins (before any gate), so tests can observe creation order.
    */
@@ -138,6 +153,8 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   publicKeyCheckGate: undefined,
   publicKeyCheckResult: undefined,
   onDerivePublicKey: undefined,
+  getDisplayPrivateKeyParts: undefined,
+  omitDisplayKeyTools: undefined,
   onEngineCreate: undefined,
   failEngineFor: undefined,
   onEngineKill: undefined,
@@ -493,6 +510,15 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     return Promise.resolve()
   }
 
+  // Display keys, for when the tools lack them:
+  getDisplayPrivateSeed(privateKeys: JsonObject): string {
+    return `engine xpriv for ${String(privateKeys.fakecoinKey)}`
+  }
+
+  getDisplayPublicSeed(): string {
+    return 'engine xpub'
+  }
+
   // Accelerating:
   async accelerate(
     transaction: EdgeTransaction
@@ -538,16 +564,18 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
     }
   }
 
-  async getDisplayPrivateKey(
-    privateWalletInfo: EdgeWalletInfo
-  ): Promise<string> {
-    return 'xpriv'
+  get getDisplayPrivateKey(): (() => Promise<string>) | undefined {
+    if (fakePluginTestConfig.omitDisplayKeyTools === true) return
+    return async () => 'xpriv'
   }
 
-  async getDisplayPublicKey(
-    privateWalletInfo: EdgeWalletInfo
-  ): Promise<string> {
-    return 'xpub'
+  get getDisplayPrivateKeyParts(): EdgeCurrencyTools['getDisplayPrivateKeyParts'] {
+    return fakePluginTestConfig.getDisplayPrivateKeyParts
+  }
+
+  get getDisplayPublicKey(): (() => Promise<string>) | undefined {
+    if (fakePluginTestConfig.omitDisplayKeyTools === true) return
+    return async () => 'xpub'
   }
 
   getSplittableTypes(publicWalletInfo: EdgeWalletInfo): string[] {

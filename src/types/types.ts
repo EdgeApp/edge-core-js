@@ -1230,6 +1230,20 @@ export interface EdgeCurrencyEngine {
 
 // currency plugin -----------------------------------------------------
 
+/**
+ * One piece of a wallet's key material, for showing to the user.
+ */
+export interface EdgeDisplayKeyPart {
+  /** Plugin-defined role, unique in the list, such as 'mnemonic'. */
+  readonly name: string
+
+  /** The bare value, with no label in it. */
+  readonly value: string
+
+  /** True if this must be kept private: spending or viewing keys. */
+  readonly secret: boolean
+}
+
 export interface EdgeCurrencyTools {
   // Keys:
   readonly checkPublicKey?: (publicKey: JsonObject) => Promise<boolean>
@@ -1243,6 +1257,12 @@ export interface EdgeCurrencyTools {
   readonly getDisplayPrivateKey?: (
     privateWalletInfo: EdgeWalletInfo
   ) => Promise<string>
+
+  /** Returns the parts in display order, primary part first. */
+  readonly getDisplayPrivateKeyParts?: (
+    privateWalletInfo: EdgeWalletInfo
+  ) => Promise<EdgeDisplayKeyPart[]>
+
   readonly getDisplayPublicKey?: (
     publicWalletInfo: EdgeWalletInfo
   ) => Promise<string>
@@ -2023,6 +2043,16 @@ export interface EdgeAccount {
 
   // Key access:
   readonly getDisplayPrivateKey: (walletId: string) => Promise<string>
+
+  /**
+   * Returns the plugin's parts unchanged, in display order.
+   * If the plugin does not provide parts, this returns the
+   * `getDisplayPrivateKey` text as one secret part named 'unstructured'.
+   */
+  readonly getDisplayPrivateKeyParts: (
+    walletId: string
+  ) => Promise<EdgeDisplayKeyPart[]>
+
   readonly getDisplayPublicKey: (walletId: string) => Promise<string>
   readonly getRawPrivateKey: (walletId: string) => Promise<JsonObject>
   readonly getRawPublicKey: (walletId: string) => Promise<JsonObject>
