@@ -6,6 +6,7 @@ import {
   EdgeCreateCurrencyWalletOptions,
   EdgeCurrencyConfig,
   EdgeCurrencyEngineCallbacks,
+  EdgeMaxSpendInfo,
   EdgeMemoryWallet,
   EdgeSpendInfo,
   EdgeSyncStatus,
@@ -14,8 +15,11 @@ import {
   EdgeWalletInfo
 } from '../../types/types'
 import { makePeriodicTask, PeriodicTask } from '../../util/periodic-task'
-import { snooze } from '../../util/snooze'
-import { getMaxSpendableInner } from '../currency/wallet/max-spend'
+import { applyCustomFee } from '../currency/wallet/custom-fee'
+import {
+  getMaxSpendableInner,
+  makeMaxSpendInner
+} from '../currency/wallet/max-spend'
 import { makeLog } from '../log/log'
 import { getCurrencyTools } from '../plugins/plugins-selectors'
 import { ApiInput } from '../root-pixie'
@@ -54,10 +58,10 @@ export const makeMemoryWalletInner = async (
       needsUpdate = false
     }
   }
+  // The task owns the delay, so stopping it cancels a waiting update:
   const updater = makePeriodicTask(async () => {
-    await snooze(1000) // one second
     updateWallet()
-  }, 0)
+  }, 1000) // one second
 
   const plugin = ai.props.state.plugins.currency[config.currencyInfo.pluginId]
   const callbacks: EdgeCurrencyEngineCallbacks = {
@@ -165,6 +169,9 @@ export const makeMemoryWalletInner = async (
   }
   bridgifyObject(otherMethods)
 
+  let closed = false
+  let startupPromise: Promise<void> | undefined
+
   const out = bridgifyObject<EdgeMemoryWallet>({
     watch: watchMethod,
     get balanceMap() {
@@ -185,7 +192,12 @@ export const makeMemoryWalletInner = async (
       }
     },
     async startEngine() {
-      await engine.startEngine()
+      if (closed) return
+      startupPromise = engine.startEngine()
+      await startupPromise
+
+      // The wallet can close while the engine starts:
+      if (closed) return
       syncNetworkTask?.start({ wait: false })
     },
     async getMaxSpendable(spendInfo: EdgeSpendInfo) {
@@ -198,19 +210,25 @@ export const makeMemoryWalletInner = async (
       )
     },
     async makeSpend(spendInfo: EdgeSpendInfo) {
-      return await engine.makeSpend(
-        spendInfo,
-        unsafeMakeSpend ? privateKeys : undefined
-      )
+      return await engine.makeSpend(applyCustomFee(spendInfo), {
+        privateKeys: unsafeMakeSpend ? privateKeys : undefined
+      })
+    },
+    async makeMaxSpend(spendInfo: EdgeMaxSpendInfo) {
+      return await makeMaxSpendInner(spendInfo, {
+        allTokens: config.allTokens,
+        engine,
+        plugin,
+        walletInfo
+      })
     },
     async signTx(tx: EdgeTransaction) {
       return await engine.signTx(tx, privateKeys)
     },
     async broadcastTx(tx: EdgeTransaction) {
-      return await engine.broadcastTx(
-        tx,
-        unsafeBroadcastTx ? privateKeys : undefined
-      )
+      return await engine.broadcastTx(tx, {
+        privateKeys: unsafeBroadcastTx ? privateKeys : undefined
+      })
     },
     async saveTx() {},
 
@@ -218,12 +236,19 @@ export const makeMemoryWalletInner = async (
 
     async close() {
       log.warn('killing memory wallet')
+      closed = true
       syncNetworkTask?.stop()
+      updater.stop()
       close(out)
+
+      // Wait for `startEngine` to finish if that is still going, since it
+      // would leave an engine that was killed too early running.
+      // Its caller handles any error:
+      await startupPromise?.catch(() => {})
       await engine.killEngine()
     }
   })
 
-  updater.start({ wait: false })
+  updater.start({ wait: true })
   return out
 }

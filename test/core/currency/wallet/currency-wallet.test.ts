@@ -1,24 +1,40 @@
 import { makeAssertLog } from 'assert-log'
-import { add } from 'biggystring'
+import { add, gt } from 'biggystring'
 import { expect } from 'chai'
 import { justFiles } from 'disklet'
 import { describe, it } from 'mocha'
 
+import { applyCustomFee } from '../../../../src/core/currency/wallet/custom-fee'
 import {
+  asMaybeDestroyNotSupportedError,
+  asMaybeInsufficientFundsError,
   EdgeAccount,
   EdgeAssetAction,
   EdgeContext,
   EdgeCurrencyConfig,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyWallet,
+  EdgeEnginePrivateKeyOptions,
+  EdgeMaxSpendInfo,
   EdgeMetadata,
+  EdgeSpendInfo,
   EdgeToken,
+  EdgeTokenId,
   EdgeTransaction,
   EdgeTxAction,
   EdgeTxSwap,
-  makeFakeEdgeWorld
+  InsufficientFundsError,
+  JsonObject,
+  makeFakeEdgeWorld,
+  SpendToSelfError
 } from '../../../../src/index'
+import { snooze } from '../../../../src/util/snooze'
 import { expectRejection } from '../../../expect-rejection'
-import { moreTxs, walletTxs } from '../../../fake/fake-transactions'
+import {
+  createEngineGate,
+  fakePluginTestConfig
+} from '../../../fake/fake-currency-plugin'
+import { makeFakeTx, moreTxs, walletTxs } from '../../../fake/fake-transactions'
 import { fakeUser } from '../../../fake/fake-user'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
@@ -37,7 +53,7 @@ async function makeFakeCurrencyWallet(
   const world = await makeFakeEdgeWorld([fakeUser], quiet)
   const context = await world.makeEdgeContext({
     ...contextOptions,
-    plugins: { 'broken-engine': true, fakecoin: true }
+    plugins: { 'broken-engine': true, fakecoin: true, maxcoin: true }
   })
   const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin, {
     pauseWallets
@@ -49,6 +65,19 @@ async function makeFakeCurrencyWallet(
   const wallet = await account.waitForCurrencyWallet(walletInfo.id)
   const config = account.currencyConfig.fakecoin
   return { account, config, context, wallet }
+}
+
+/**
+ * Creates a wallet whose engine has a native `makeMaxSpend`.
+ */
+async function makeMaxcoinWallet(
+  account: EdgeAccount
+): Promise<{ config: EdgeCurrencyConfig; wallet: EdgeCurrencyWallet }> {
+  const wallet = await account.createCurrencyWallet('wallet:maxcoin', {
+    fiatCurrencyCode: 'iso:USD',
+    name: 'Max Wallet'
+  })
+  return { config: account.currencyConfig.maxcoin, wallet }
 }
 
 describe('currency wallets', function () {
@@ -458,6 +487,66 @@ describe('currency wallets', function () {
     )
   })
 
+  it('get max spendable prices the whole spend', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+
+    // The pending transaction is spent, and the second target is fixed:
+    const maxSpendable = await wallet.getMaxSpendable({
+      tokenId: null,
+      spendTargets: [
+        { publicAddress: 'somewhere' },
+        { nativeAmount: '5', publicAddress: 'elsewhere' }
+      ],
+      pendingTxs: [makeFakeTx('-20')]
+    })
+    expect(maxSpendable).equals('25')
+  })
+
+  it('get max spendable searches with the options of the spend', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+
+    // Collect the distinct options the engine receives.
+    // This plugin does not ask for private keys, so it should get none:
+    const seen = new Set<string>()
+    fakePluginTestConfig.onMakeSpend = (spendInfo, { privateKeys }) => {
+      const { enableRbf, metadata, noUnconfirmed, skipChecks } = spendInfo
+      const { nativeAmount } = spendInfo.spendTargets[1]
+      seen.add(
+        JSON.stringify({
+          enableRbf,
+          metadata,
+          nativeAmount,
+          noUnconfirmed,
+          privateKeys,
+          skipChecks
+        })
+      )
+    }
+    try {
+      const maxSpendable = await wallet.getMaxSpendable({
+        tokenId: null,
+        // A missing amount on the second target counts as zero:
+        spendTargets: [
+          { publicAddress: 'somewhere' },
+          { publicAddress: 'elsewhere' }
+        ],
+        enableRbf: true,
+        metadata: { name: 'me' },
+        noUnconfirmed: true,
+        // The search needs the engine to check each amount:
+        skipChecks: true
+      })
+      expect(maxSpendable).equals('50')
+      expect([...seen]).deep.equals([
+        '{"enableRbf":true,"metadata":{"name":"me"},"nativeAmount":"0","noUnconfirmed":true}'
+      ])
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+    }
+  })
+
   it('converts number formats', async function () {
     const { wallet } = await makeFakeCurrencyWallet()
     expect(await wallet.denominationToNative('0.1', 'SMALL')).equals('1')
@@ -482,7 +571,7 @@ describe('currency wallets', function () {
       ],
       networkFeeOption: 'high'
     })
-    expect(tx.nativeAmount).equals('50')
+    expect(tx.nativeAmount).equals('-73')
     expect(tx.metadata).deep.equals(undefined)
     expect(tx.networkFeeOption).equals('high')
     expect(tx.networkFee).equals('23')
@@ -498,6 +587,137 @@ describe('currency wallets', function () {
       }
     ])
     expect(tx.deviceDescription).equals('iphone12')
+  })
+
+  it('custom fee overrides the preset', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 100 })
+    const spendTargets = [{ nativeAmount: '50', publicAddress: 'somewhere' }]
+
+    // A custom fee with a value set wins over the preset:
+    const customTx = await wallet.makeSpend({
+      tokenId: null,
+      spendTargets,
+      networkFeeOption: 'low',
+      customNetworkFee: { fakePrice: '5' }
+    })
+    expect(customTx.networkFeeOption).equals('custom')
+    expect(customTx.requestedCustomFee).deep.equals({ fakePrice: '5' })
+    expect(customTx.feeRateUsed).deep.equals({ fakePrice: '5' })
+
+    // An empty custom fee template leaves the preset in charge:
+    const presetTx = await wallet.makeSpend({
+      tokenId: null,
+      spendTargets,
+      networkFeeOption: 'low',
+      customNetworkFee: { fakePrice: '' }
+    })
+    expect(presetTx.networkFeeOption).equals('low')
+    expect(presetTx.requestedCustomFee).equals(undefined)
+    expect(presetTx.feeRateUsed).deep.equals({ fakePrice: 0 })
+  })
+
+  it('custom fee overrides the preset in every spend method', async function () {
+    const { account, wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 100 })
+    const memoryWallet = await account.makeMemoryWallet('wallet:fakecoin', {
+      keys: { fakeKey: 'FakePrivateKey' }
+    })
+
+    // Collect the distinct fee choices the engine receives:
+    const seen = new Set<string>()
+    fakePluginTestConfig.onMakeSpend = spendInfo => {
+      const { customNetworkFee, networkFeeOption } = spendInfo
+      seen.add(JSON.stringify({ customNetworkFee, networkFeeOption }))
+    }
+    const getFees = async (
+      method: (spendInfo: EdgeSpendInfo) => Promise<unknown>,
+      fakePrice: string
+    ): Promise<string[]> => {
+      seen.clear()
+      await method({
+        tokenId: null,
+        spendTargets: [{ nativeAmount: '0', publicAddress: 'somewhere' }],
+        networkFeeOption: 'low',
+        customNetworkFee: { fakePrice }
+      })
+      return [...seen]
+    }
+
+    try {
+      const methods: Array<(spendInfo: EdgeSpendInfo) => Promise<unknown>> = [
+        async spendInfo => await memoryWallet.makeSpend(spendInfo),
+        async spendInfo => await wallet.getMaxSpendable(spendInfo),
+        async spendInfo => await wallet.sweepPrivateKeys(spendInfo)
+      ]
+      for (const method of methods) {
+        expect(await getFees(method, '5')).deep.equals([
+          '{"customNetworkFee":{"fakePrice":"5"},"networkFeeOption":"custom"}'
+        ])
+        expect(await getFees(method, '')).deep.equals([
+          '{"networkFeeOption":"low"}'
+        ])
+      }
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+      await memoryWallet.close()
+    }
+  })
+
+  it('tells a custom fee from an empty template', function () {
+    const base: EdgeSpendInfo = { tokenId: null, spendTargets: [] }
+
+    // Fees with a value set, including the shapes that callers pair
+    // with a preset or send without an option:
+    const customFees: EdgeSpendInfo[] = [
+      { ...base, customNetworkFee: { fakePrice: 0 } },
+      { ...base, customNetworkFee: { fakePrice: false } },
+      {
+        ...base,
+        networkFeeOption: 'high',
+        customNetworkFee: { gasLimit: '80000' }
+      },
+      {
+        ...base,
+        customNetworkFee: { currencyCode: 'FAKE', nativeAmount: '9' }
+      },
+      {
+        ...base,
+        networkFeeOption: 'high',
+        customNetworkFee: {
+          gasLimit: undefined,
+          gasPrice: undefined,
+          maxFeePerGas: '30'
+        }
+      }
+    ]
+    for (const spendInfo of customFees) {
+      const out = applyCustomFee(spendInfo)
+      expect(out.networkFeeOption).equals('custom')
+      expect(out.customNetworkFee).equals(spendInfo.customNetworkFee)
+      expect(applyCustomFee(out)).deep.equals(out)
+    }
+
+    // Fees with nothing set, which keep the caller's option, 'custom' too:
+    const emptyFees = [
+      undefined,
+      {},
+      { fakePrice: null },
+      { fakePrice: undefined },
+      { fakePrice: '' }
+    ]
+    for (const customNetworkFee of emptyFees) {
+      for (const networkFeeOption of ['high', 'custom'] as const) {
+        const out = applyCustomFee({
+          ...base,
+          networkFeeOption,
+          customNetworkFee
+        })
+        expect(out.networkFeeOption).equals(networkFeeOption)
+        expect(out.customNetworkFee).equals(undefined)
+        expect(applyCustomFee(out)).deep.equals(out)
+      }
+    }
   })
 
   it('can save metadata at spend time', async function () {
@@ -587,7 +807,7 @@ describe('currency wallets', function () {
     await log.waitFor(1).assert('new spend me')
     const txs = await wallet.getTransactions({ tokenId: null })
     expect(txs.length).equals(1)
-    expect(txs[0].nativeAmount).equals('50')
+    expect(txs[0].nativeAmount).equals('-73')
     expect(txs[0].metadata).deep.equals({
       bizId: undefined,
       category: undefined,
@@ -938,6 +1158,164 @@ describe('currency wallets', function () {
     })
   })
 
+  it('memory wallets report changes to watchers', async function () {
+    const { account } = await makeFakeCurrencyWallet(true)
+    let callbacks: EdgeCurrencyEngineCallbacks | undefined
+    fakePluginTestConfig.onEngineCallbacks = (walletId, engineCallbacks) => {
+      callbacks = engineCallbacks
+    }
+    try {
+      const wallet = await account.makeMemoryWallet('wallet:fakecoin', {
+        keys: { fakeKey: 'FakePrivateKey' }
+      })
+      const syncRatio = new Promise<number>(resolve => {
+        wallet.watch('syncRatio', resolve)
+      })
+      callbacks?.onSyncStatusChanged({ totalRatio: 1 })
+      expect(await syncRatio).equals(1)
+      await wallet.close()
+    } finally {
+      fakePluginTestConfig.onEngineCallbacks = undefined
+    }
+  })
+
+  it('memory wallets leave no timer behind when they close', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    // Our Node typings are older than this method:
+    const nodeProcess = process as unknown as {
+      getActiveResourcesInfo: () => string[]
+    }
+    const countTimers = (): number =>
+      nodeProcess.getActiveResourcesInfo().filter(name => name === 'Timeout')
+        .length
+
+    // The login has its own timers, which come and go,
+    // so use enough wallets to stand out:
+    const start = countTimers()
+    for (let i = 0; i < 10; ++i) {
+      const wallet = await account.makeMemoryWallet('wallet:fakecoin', {
+        keys: { fakeKey: 'FakePrivateKey' }
+      })
+      await wallet.close()
+    }
+    expect(countTimers()).below(start + 5)
+  })
+
+  it('memory wallets stay stopped if they close while starting', async function () {
+    // Pause the account's own wallets, since the hooks below see every engine:
+    const { account } = await makeFakeCurrencyWallet(true)
+    const { gate, release } = createEngineGate()
+    let kills = 0
+    let syncs = 0
+    fakePluginTestConfig.startEngineGate = gate
+    fakePluginTestConfig.onEngineKill = () => ++kills
+    fakePluginTestConfig.onSyncNetwork = () => {
+      ++syncs
+      return 1
+    }
+    try {
+      const wallet = await account.makeMemoryWallet('wallet:fakecoin', {
+        keys: { fakeKey: 'FakePrivateKey' }
+      })
+      const startPromise = wallet.startEngine()
+      const closePromise = wallet.close()
+
+      // An engine is only killed once it has finished starting:
+      await snooze(20)
+      expect(kills).equals(0)
+      release()
+      await startPromise
+      await closePromise
+      expect(kills).equals(1)
+
+      // The sync routine does not come back:
+      const oldSyncs = syncs
+      expect(oldSyncs).at.least(1)
+      await snooze(20)
+      expect(syncs).equals(oldSyncs)
+    } finally {
+      release()
+      fakePluginTestConfig.startEngineGate = undefined
+      fakePluginTestConfig.onEngineKill = undefined
+      fakePluginTestConfig.onSyncNetwork = undefined
+    }
+  })
+
+  it('memory wallets close after a failed start', async function () {
+    const { account } = await makeFakeCurrencyWallet(true)
+    const { gate, fail } = createEngineGate()
+    let kills = 0
+    fakePluginTestConfig.startEngineGate = gate
+    fakePluginTestConfig.onEngineKill = () => ++kills
+    try {
+      const wallet = await account.makeMemoryWallet('wallet:fakecoin', {
+        keys: { fakeKey: 'FakePrivateKey' }
+      })
+      const startPromise = wallet.startEngine()
+      const closePromise = wallet.close()
+      fail(new Error('No network'))
+
+      // Only the caller of `startEngine` gets the error:
+      await expectRejection(startPromise, 'Error: No network')
+      await closePromise
+      expect(kills).equals(1)
+    } finally {
+      fakePluginTestConfig.startEngineGate = undefined
+      fakePluginTestConfig.onEngineKill = undefined
+    }
+  })
+
+  it('memory wallets pass private keys to engines that need them', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true, keycoin: true, maxcoin: true }
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const keys = { fakeKey: 'FakePrivateKey' }
+
+    const log = makeAssertLog()
+    fakePluginTestConfig.onMakeSpend = (spendInfo, opts) =>
+      log('makeSpend', JSON.stringify(opts.privateKeys))
+    fakePluginTestConfig.onBroadcast = (tx, opts) =>
+      log('broadcastTx', JSON.stringify(opts.privateKeys))
+    const sendFrom = async (walletType: string): Promise<void> => {
+      const wallet = await account.makeMemoryWallet(walletType, { keys })
+      try {
+        const tx = await wallet.makeSpend({
+          tokenId: null,
+          spendTargets: [{ nativeAmount: '0', publicAddress: 'somewhere' }]
+        })
+        await wallet.broadcastTx(await wallet.signTx(tx))
+      } finally {
+        await wallet.close()
+      }
+    }
+
+    try {
+      // This plugin asks for the keys in both methods:
+      await sendFrom('wallet:keycoin')
+      log.assert(
+        'makeSpend {"fakeKey":"FakePrivateKey"}',
+        'broadcastTx {"fakeKey":"FakePrivateKey"}'
+      )
+
+      // This plugin asks for them in one, and the other gets none:
+      await sendFrom('wallet:maxcoin')
+      log.assert(
+        'makeSpend {"fakeKey":"FakePrivateKey"}',
+        'broadcastTx undefined'
+      )
+
+      // This plugin asks for them in neither:
+      await sendFrom('wallet:fakecoin')
+      log.assert('makeSpend undefined', 'broadcastTx undefined')
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+      fakePluginTestConfig.onBroadcast = undefined
+    }
+  })
+
   it('can be paused and un-paused', async function () {
     const { wallet, context } = await makeFakeCurrencyWallet(true)
     const isEngineRunning = async (): Promise<boolean> => {
@@ -994,6 +1372,1003 @@ describe('currency wallets', function () {
   })
 })
 
+describe('max spend', function () {
+  it('falls back to a search for engines without makeMaxSpend', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+
+    // The caller's amount on the first target is ignored,
+    // and its legacy memo is upgraded:
+    const tx = await wallet.makeMaxSpend({
+      tokenId: null,
+      spendTargets: [
+        {
+          nativeAmount: '999',
+          publicAddress: 'somewhere',
+          uniqueIdentifier: 'hello'
+        }
+      ],
+      networkFeeOption: 'high'
+    })
+    expect(tx.spendTargets).deep.equals([
+      {
+        currencyCode: 'FAKE',
+        memo: 'hello',
+        nativeAmount: '50',
+        publicAddress: 'somewhere',
+        uniqueIdentifier: 'hello'
+      }
+    ])
+    expect(tx.memos).deep.equals([{ type: 'text', value: 'hello' }])
+    expect(tx.networkFeeOption).equals('high')
+    expect(tx.feeRateUsed).deep.equals({ fakePrice: 0 })
+    expect(tx.maxSpend).equals(undefined)
+
+    // The fallback cannot spend a reserve:
+    const error: unknown = await wallet
+      .makeMaxSpend({
+        tokenId: null,
+        spendTargets: [{ publicAddress: 'somewhere' }],
+        destroy: true
+      })
+      .catch((error: unknown) => error)
+    expect(String(error)).equals(
+      'DestroyNotSupportedError: This wallet cannot spend its reserve'
+    )
+    expect(asMaybeDestroyNotSupportedError(error)).not.equals(undefined)
+  })
+
+  it('fallback prices the whole spend', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+
+    const options = {
+      enableRbf: true,
+      metadata: { name: 'me' },
+      noUnconfirmed: true,
+      otherParams: { hello: 'world' },
+      pendingTxs: [makeFakeTx('-20')],
+      rbfTxid: 'oldtxid',
+      skipChecks: true
+    }
+
+    const calls: EdgeSpendInfo[] = []
+    const keys = new Set<JsonObject | undefined>()
+    fakePluginTestConfig.onMakeSpend = (spendInfo, { privateKeys }) => {
+      calls.push(spendInfo)
+      keys.add(privateKeys)
+    }
+    try {
+      // The pending transaction is spent, and the second target is fixed:
+      const tx = await wallet.makeMaxSpend({
+        tokenId: null,
+        spendTargets: [
+          { publicAddress: 'somewhere' },
+          { nativeAmount: '5', publicAddress: 'elsewhere' }
+        ],
+        ...options
+      })
+      expect(targetAmounts(tx)).deep.equals(['25', '5'])
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+    }
+
+    // The search leaves out `skipChecks`, but the build has it:
+    const build = calls.pop()
+    expect(build).deep.include(options)
+    expect(build?.spendTargets.map(target => target.nativeAmount)).deep.equals([
+      '25',
+      '5'
+    ])
+    expect(calls.length).at.least(1)
+    for (const probe of calls) {
+      expect(probe).deep.include({ ...options, skipChecks: undefined })
+    }
+
+    // This plugin does not ask for private keys, so it gets none:
+    expect([...keys]).deep.equals([undefined])
+  })
+
+  it('fallback searches the balance of the token', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 10, tokenBalance: 40 })
+    const spendInfo: EdgeSpendInfo = {
+      tokenId: 'badf00d5',
+      spendTargets: [{ publicAddress: 'somewhere' }]
+    }
+    const tx = await wallet.makeMaxSpend(spendInfo)
+    expect(targetAmounts(tx)).deep.equals(['40'])
+    expect(await wallet.getMaxSpendable(spendInfo)).equals('40')
+
+    // An error names the token too:
+    await config.changeUserSettings({ balance: 50, tokenBalance: 0 })
+    const error: unknown = await wallet
+      .makeMaxSpend(spendInfo)
+      .catch((error: unknown) => error)
+    expect(asMaybeInsufficientFundsError(error)?.tokenId).equals('badf00d5')
+  })
+
+  it('fallback counts a missing amount as zero', async function () {
+    const { account, config, wallet } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+    const memoryWallet = await account.makeMemoryWallet('wallet:fakecoin', {
+      keys: { fakeKey: 'FakePrivateKey' }
+    })
+    const seen = new Set<string | undefined>()
+    fakePluginTestConfig.onMakeSpend = ({ spendTargets }) => {
+      seen.add(spendTargets[1].nativeAmount)
+    }
+    try {
+      for (const { makeMaxSpend } of [wallet, memoryWallet]) {
+        const tx = await makeMaxSpend({
+          tokenId: null,
+          spendTargets: [
+            { publicAddress: 'somewhere' },
+            { publicAddress: 'elsewhere' }
+          ]
+        })
+        expect(targetAmounts(tx)).deep.equals(['50', '0'])
+      }
+      expect([...seen]).deep.equals(['0'])
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+      await memoryWallet.close()
+    }
+  })
+
+  it('fallback reports why nothing can be sent', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    const spendInfo: EdgeSpendInfo = {
+      tokenId: null,
+      spendTargets: [{ publicAddress: 'somewhere' }],
+      skipChecks: true
+    }
+    const amounts: Array<string | undefined> = []
+    let refusal: Error | undefined
+    fakePluginTestConfig.onMakeSpend = ({ skipChecks, spendTargets }) => {
+      const { nativeAmount = '0' } = spendTargets[0]
+      amounts.push(nativeAmount)
+      // This engine accepts an amount of zero:
+      if (refusal != null && skipChecks !== true && gt(nativeAmount, '0')) {
+        throw refusal
+      }
+    }
+    try {
+      // An empty wallet has nothing to try:
+      await expectRejection(
+        wallet.makeMaxSpend(spendInfo),
+        'InsufficientFundsError: Insufficient funds'
+      )
+      expect(await wallet.getMaxSpendable(spendInfo)).equals('0')
+      expect(amounts).deep.equals([])
+
+      // Otherwise, the engine has its own reason:
+      await config.changeUserSettings({ balance: 50 })
+      for (const error of [
+        new Error('No fee rate'),
+        new InsufficientFundsError({ tokenId: null }),
+        new SpendToSelfError()
+      ]) {
+        refusal = error
+        await expectRejection(wallet.makeMaxSpend(spendInfo), String(error))
+        expect(await wallet.getMaxSpendable(spendInfo)).equals('0')
+      }
+      expect(amounts).not.includes('0')
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+    }
+  })
+
+  it('fallback recovers when the engine refuses an affordable amount', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 1000 })
+    let calls = 0
+    let failures: number[] = []
+    fakePluginTestConfig.onMakeSpend = () => {
+      if (failures.includes(++calls)) throw new Error('No fee rate')
+    }
+    const makeMaxSpend = async (
+      ...failedCalls: number[]
+    ): Promise<string[]> => {
+      calls = 0
+      failures = failedCalls
+      const tx = await wallet.makeMaxSpend({
+        tokenId: null,
+        spendTargets: [
+          { publicAddress: 'somewhere' },
+          { nativeAmount: '100', publicAddress: 'elsewhere' }
+        ]
+      })
+      return targetAmounts(tx)
+    }
+    try {
+      expect(await makeMaxSpend()).deep.equals(['900', '100'])
+      expect(await makeMaxSpend(1)).deep.equals(['900', '100'])
+      expect(await makeMaxSpend(3)).deep.equals(['900', '100'])
+
+      // The amounts are 2, 1, then 1 again, which works.
+      // After that, 2 fails and then works too:
+      await config.changeUserSettings({ balance: 3 })
+      calls = 0
+      failures = [1, 2, 4]
+      await expectRejection(
+        wallet.makeMaxSpend({
+          tokenId: null,
+          spendTargets: [{ publicAddress: 'somewhere' }]
+        }),
+        'Error: No fee rate'
+      )
+      expect(calls).equals(5)
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+    }
+  })
+
+  it('fallback records the amount the engine sends', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50, tokenBalance: 40 })
+    const spendTargets = [{ publicAddress: 'somewhere' }]
+    const twoTargets = [
+      { publicAddress: 'somewhere' },
+      { nativeAmount: '5', publicAddress: 'elsewhere' }
+    ]
+
+    // What the engine reports, and the amounts we expect.
+    // The fee is 23:
+    const cases: Array<[string, EdgeSpendInfo, string[]]> = [
+      // The engine lowers the amount:
+      ['-63', { tokenId: null, spendTargets }, ['40']],
+      ['-30', { tokenId: 'badf00d5', spendTargets }, ['30']],
+      // The total is higher than what we asked for:
+      ['-83', { tokenId: null, spendTargets }, ['50']],
+      // The total does not say which target is lower:
+      ['-63', { tokenId: null, spendTargets: twoTargets }, ['45', '5']]
+    ]
+    try {
+      for (const [nativeAmount, spendInfo, expected] of cases) {
+        fakePluginTestConfig.makeSpendPatch = { nativeAmount }
+        const tx = await wallet.makeMaxSpend(spendInfo)
+        expect(targetAmounts(tx)).deep.equals(expected)
+      }
+    } finally {
+      fakePluginTestConfig.makeSpendPatch = undefined
+    }
+  })
+
+  it('fallback refuses a transaction that sends nothing', async function () {
+    const { account, wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50, tokenBalance: 40 })
+    const memoryWallet = await account.makeMemoryWallet('wallet:fakecoin', {
+      keys: { fakeKey: 'FakePrivateKey' }
+    })
+    const spendTargets = [{ publicAddress: 'somewhere' }]
+    try {
+      for (const { makeMaxSpend } of [wallet, memoryWallet]) {
+        // The engine lowers the amount to zero. The fee is 23,
+        // and the change goes to the wallet's own address:
+        for (const [nativeAmount, tokenId] of [
+          ['-23', null],
+          ['0', 'badf00d5']
+        ] as Array<[string, EdgeTokenId]>) {
+          fakePluginTestConfig.makeSpendPatch = {
+            nativeAmount,
+            ourReceiveAddresses: ['fakeaddress']
+          }
+          const error: unknown = await makeMaxSpend({
+            tokenId,
+            spendTargets
+          }).catch((error: unknown) => error)
+          expect(asMaybeInsufficientFundsError(error)?.tokenId).equals(tokenId)
+        }
+
+        // A send to the wallet's own address can report just the fee:
+        fakePluginTestConfig.makeSpendPatch = {
+          nativeAmount: '-23',
+          ourReceiveAddresses: ['somewhere', 'fakeaddress']
+        }
+        const ownTx = await makeMaxSpend({ tokenId: null, spendTargets })
+        expect(targetAmounts(ownTx)).deep.equals(['50'])
+
+        // So can a special action, such as staking:
+        fakePluginTestConfig.makeSpendPatch = { nativeAmount: '-23' }
+        const actionTx = await makeMaxSpend({
+          tokenId: null,
+          spendTargets: [{ publicAddress: '' }],
+          otherParams: { action: 'stake' }
+        })
+        expect(targetAmounts(actionTx)).deep.equals(['50'])
+
+        // Empty parameters do not ask for anything special:
+        await expectRejection(
+          makeMaxSpend({ tokenId: null, spendTargets, otherParams: {} }),
+          'InsufficientFundsError: Insufficient funds'
+        )
+      }
+    } finally {
+      fakePluginTestConfig.makeSpendPatch = undefined
+      await memoryWallet.close()
+    }
+  })
+
+  it('fallback refuses an EVM transaction that sends nothing', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { evmcoin: true }
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.createCurrencyWallet('wallet:evmcoin')
+    await account.currencyConfig.evmcoin.changeUserSettings({ balance: 50 })
+
+    // Swaps set `otherParams` on plain transfers:
+    const spendInfo: EdgeSpendInfo = {
+      tokenId: null,
+      spendTargets: [{ publicAddress: 'somewhere' }],
+      otherParams: { outputSort: 'targets' }
+    }
+    const tx = await wallet.makeMaxSpend(spendInfo)
+    expect(targetAmounts(tx)).deep.equals(['27'])
+
+    // The engine lowers the amount to zero. The fee is 23:
+    fakePluginTestConfig.makeSpendPatch = { nativeAmount: '-23' }
+    try {
+      await expectRejection(
+        wallet.makeMaxSpend(spendInfo),
+        'InsufficientFundsError: Insufficient funds'
+      )
+    } finally {
+      fakePluginTestConfig.makeSpendPatch = undefined
+    }
+  })
+
+  it('falls back to the engine getMaxSpendable when available', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { keycoin: true }
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.createCurrencyWallet('wallet:keycoin')
+    await account.currencyConfig.keycoin.changeUserSettings({ balance: 50 })
+    const spendInfo: EdgeSpendInfo = {
+      tokenId: null,
+      spendTargets: [{ nativeAmount: '999', publicAddress: 'somewhere' }],
+      networkFeeOption: 'low',
+      customNetworkFee: { fakePrice: '5' }
+    }
+
+    // Both engine calls get the same fee choice and the private keys:
+    const log = makeAssertLog()
+    const logCall =
+      (name: string) =>
+      (
+        { customNetworkFee, networkFeeOption, spendTargets }: EdgeSpendInfo,
+        { privateKeys }: EdgeEnginePrivateKeyOptions
+      ): void =>
+        log(
+          name,
+          spendTargets.map(target => target.nativeAmount).join('+'),
+          networkFeeOption,
+          JSON.stringify(customNetworkFee),
+          privateKeys != null
+        )
+    fakePluginTestConfig.onGetMaxSpendable = logCall('getMaxSpendable')
+    fakePluginTestConfig.onMakeSpend = logCall('makeSpend')
+    try {
+      const tx = await wallet.makeMaxSpend(spendInfo)
+      log.assert(
+        'getMaxSpendable 0 custom {"fakePrice":"5"} true',
+        'makeSpend 27 custom {"fakePrice":"5"} true'
+      )
+      expect(targetAmounts(tx)).deep.equals(['27'])
+
+      // The engine method may not price a second target, so refuse one:
+      const twoTargets: EdgeSpendInfo = {
+        ...spendInfo,
+        spendTargets: [
+          ...spendInfo.spendTargets,
+          { nativeAmount: '5', publicAddress: 'elsewhere' }
+        ]
+      }
+      await expectRejection(
+        wallet.makeMaxSpend(twoTargets),
+        'Error: This wallet cannot max spend with more than one target'
+      )
+      log.assert()
+
+      // The deprecated method makes the first call alone,
+      // and leaves the targets up to the engine:
+      expect(await wallet.getMaxSpendable(twoTargets)).equals('22')
+      log.assert('getMaxSpendable 999+5 custom {"fakePrice":"5"} true')
+
+      // This route cannot spend a reserve either:
+      await expectRejection(
+        wallet.makeMaxSpend({ ...spendInfo, destroy: true }),
+        'DestroyNotSupportedError: This wallet cannot spend its reserve'
+      )
+      log.assert()
+    } finally {
+      fakePluginTestConfig.onGetMaxSpendable = undefined
+      fakePluginTestConfig.onMakeSpend = undefined
+    }
+  })
+
+  it('fallback refuses a balance below the fee', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { keycoin: true }
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const config = account.currencyConfig.keycoin
+    const wallet = await account.createCurrencyWallet('wallet:keycoin')
+    const spendInfo: EdgeSpendInfo = {
+      tokenId: null,
+      spendTargets: [{ publicAddress: 'somewhere' }]
+    }
+
+    const memoryWallet = await account.makeMemoryWallet('wallet:keycoin', {
+      keys: { fakeKey: 'FakePrivateKey' }
+    })
+    const log = makeAssertLog()
+    fakePluginTestConfig.onMakeSpend = ({ spendTargets }) =>
+      log('makeSpend', spendTargets[0].nativeAmount)
+    try {
+      // The fee is 23, so these leave less than zero and exactly zero:
+      for (const balance of [22, 23]) {
+        await config.changeUserSettings({ balance })
+        for (const { makeMaxSpend } of [wallet, memoryWallet]) {
+          await expectRejection(
+            makeMaxSpend(spendInfo),
+            'InsufficientFundsError: Insufficient funds'
+          )
+        }
+      }
+      log.assert()
+
+      // One more is enough:
+      await config.changeUserSettings({ balance: 24 })
+      const tx = await wallet.makeMaxSpend(spendInfo)
+      expect(targetAmounts(tx)).deep.equals(['1'])
+      log.assert('makeSpend 1')
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+      await memoryWallet.close()
+    }
+  })
+
+  it('uses the engine makeMaxSpend when available', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50 })
+
+    const metadata: EdgeMetadata = { name: 'me' }
+    const assetAction: EdgeAssetAction = { assetActionType: 'stake' }
+    const savedAction: EdgeTxAction = {
+      actionType: 'stake',
+      pluginId: 'maxcoin',
+      stakeAssets: [{ pluginId: 'maxcoin', tokenId: null, nativeAmount: '22' }]
+    }
+    const swapData: EdgeTxSwap = {
+      orderId: '1234',
+      orderUri: undefined,
+      isEstimate: true,
+      plugin: {
+        pluginId: 'fakeswap',
+        displayName: 'Fake Swap',
+        supportEmail: undefined
+      },
+      payoutAddress: 'get it here',
+      payoutCurrencyCode: 'TOKEN',
+      payoutTokenId: 'TOKEN',
+      payoutNativeAmount: '1',
+      payoutWalletId: wallet.id,
+      refundAddress: undefined
+    }
+
+    // The custom fee wins on this route too:
+    const tx = await wallet.makeMaxSpend({
+      tokenId: null,
+      spendTargets: [
+        { nativeAmount: '999', publicAddress: 'somewhere' },
+        { nativeAmount: '5', publicAddress: 'elsewhere' }
+      ],
+      networkFeeOption: 'low',
+      customNetworkFee: { fakePrice: '5' },
+      metadata,
+      assetAction,
+      savedAction,
+      swapData
+    })
+    expect(tx.nativeAmount).equals('-50')
+    expect(tx.networkFee).equals('23')
+    expect(tx.networkFees).deep.equals([{ tokenId: null, nativeAmount: '23' }])
+    expect(targetAmounts(tx)).deep.equals(['22', '5'])
+    expect(tx.maxSpend).deep.equals({ isFullAmount: true })
+    expect(tx.networkFeeOption).equals('custom')
+    expect(tx.requestedCustomFee).deep.equals({ fakePrice: '5' })
+    expect(tx.feeRateUsed).deep.equals({ fakePrice: '5' })
+    expect(tx.otherParams).deep.equals({
+      engineMaxSpend: true,
+      hasPrivateKeys: true
+    })
+
+    // The caller's data is on the transaction, as `makeSpend` does it:
+    expect(tx.tokenId).equals(null)
+    expect(tx.metadata).deep.equals(metadata)
+    expect(tx.assetAction).deep.equals(assetAction)
+    expect(tx.savedAction).deep.equals(savedAction)
+    expect(tx.swapData).deep.equals(swapData)
+    expect(tx.deviceDescription).equals('iphone12')
+  })
+
+  it('gives the engine makeMaxSpend the whole spend', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50, stakedBalance: 10 })
+    const memoryWallet = await account.makeMemoryWallet('wallet:maxcoin', {
+      keys: { fakeKey: 'FakePrivateKey' }
+    })
+    const options = {
+      destroy: true,
+      enableRbf: true,
+      metadata: { name: 'me' },
+      noUnconfirmed: true,
+      otherParams: { hello: 'world' },
+      pendingTxs: [makeFakeTx('-20')],
+      rbfTxid: 'oldtxid',
+      skipChecks: true
+    }
+
+    const calls: Array<[EdgeMaxSpendInfo, EdgeEnginePrivateKeyOptions]> = []
+    fakePluginTestConfig.onMakeMaxSpend = (...args) => calls.push(args)
+    try {
+      for (const { makeMaxSpend } of [wallet, memoryWallet]) {
+        await makeMaxSpend({
+          tokenId: null,
+          spendTargets: [
+            { nativeAmount: '999', publicAddress: 'somewhere' },
+            { publicAddress: 'elsewhere' }
+          ],
+          ...options
+        })
+      }
+    } finally {
+      fakePluginTestConfig.onMakeMaxSpend = undefined
+      await memoryWallet.close()
+    }
+
+    // The amount of the first target is up to the engine:
+    expect(calls.length).equals(2)
+    for (const [spendInfo, { privateKeys }] of calls) {
+      expect(spendInfo).deep.include(options)
+      expect(
+        spendInfo.spendTargets.map(target => target.nativeAmount)
+      ).deep.equals(['0', '0'])
+      expect(privateKeys).not.equals(undefined)
+    }
+  })
+
+  it('takes the amount from the engine spend targets', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50 })
+
+    // This engine leaves its own outputs out of the total,
+    // so a send to its own address reports just the fee:
+    fakePluginTestConfig.maxSpendPatch = {
+      nativeAmount: '-23',
+      spendTargets: [
+        {
+          currencyCode: 'FAKE',
+          memo: undefined,
+          nativeAmount: '27',
+          publicAddress: 'fakeaddress',
+          uniqueIdentifier: undefined
+        }
+      ]
+    }
+    try {
+      const tx = await wallet.makeMaxSpend({
+        tokenId: null,
+        spendTargets: [{ publicAddress: 'fakeaddress' }]
+      })
+      expect(tx.nativeAmount).equals('-23')
+      expect(targetAmounts(tx)).deep.equals(['27'])
+    } finally {
+      fakePluginTestConfig.maxSpendPatch = undefined
+    }
+  })
+
+  it('offers and performs a destroy through the engine', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50, stakedBalance: 10 })
+    const spendInfo = {
+      tokenId: null,
+      spendTargets: [{ publicAddress: 'somewhere' }]
+    }
+
+    // The plain build reports what a destroy would add:
+    const plainTx = await wallet.makeMaxSpend(spendInfo)
+    expect(plainTx.nativeAmount).equals('-50')
+    expect(targetAmounts(plainTx)).deep.equals(['27'])
+    expect(plainTx.maxSpend).deep.equals({
+      isFullAmount: false,
+      additionalNativeAmount: '10',
+      additionalCost: '0'
+    })
+
+    // The destroy build spends the reserve too:
+    const destroyTx = await wallet.makeMaxSpend({ ...spendInfo, destroy: true })
+    expect(destroyTx.nativeAmount).equals('-60')
+    expect(targetAmounts(destroyTx)).deep.equals(['37'])
+    expect(destroyTx.maxSpend).deep.equals({ isFullAmount: true })
+
+    // A destroy with nothing to destroy is rejected:
+    await config.changeUserSettings({ stakedBalance: 0 })
+    await expectRejection(
+      wallet.makeMaxSpend({ ...spendInfo, destroy: true }),
+      'DestroyNotSupportedError: This wallet cannot spend its reserve'
+    )
+  })
+
+  it('max spends tokens through the engine', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50, tokenBalance: 40 })
+    const spendInfo = {
+      tokenId: 'badf00d5',
+      spendTargets: [{ publicAddress: 'somewhere' }]
+    }
+
+    const tx = await wallet.makeMaxSpend(spendInfo)
+    expect(tx.nativeAmount).equals('-40')
+    expect(tx.networkFee).equals('0')
+    expect(tx.parentNetworkFee).equals('23')
+    expect(tx.networkFees).deep.equals([
+      { tokenId: 'badf00d5', nativeAmount: '0' },
+      { tokenId: null, nativeAmount: '23' }
+    ])
+    expect(tx.spendTargets).deep.equals([
+      {
+        currencyCode: 'TOKEN',
+        memo: undefined,
+        nativeAmount: '40',
+        publicAddress: 'somewhere',
+        uniqueIdentifier: undefined
+      }
+    ])
+    expect(tx.maxSpend).deep.equals({ isFullAmount: true })
+
+    // A token destroy comes with a follow-up transaction:
+    const destroyTx = await wallet.makeMaxSpend({ ...spendInfo, destroy: true })
+    expect(destroyTx.maxSpend).deep.equals({
+      isFullAmount: true,
+      followUp: {
+        spendInfo: {
+          tokenId: null,
+          spendTargets: [],
+          otherParams: { closeToken: 'badf00d5' }
+        },
+        releasesNativeAmount: '7'
+      }
+    })
+  })
+
+  it('works on memory wallets', async function () {
+    const { account, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+    const keys = { fakeKey: 'FakePrivateKey' }
+
+    // The fallback route:
+    const fakeWallet = await account.makeMemoryWallet('wallet:fakecoin', {
+      keys
+    })
+    try {
+      const fakeTx = await fakeWallet.makeMaxSpend({
+        tokenId: null,
+        spendTargets: [
+          { publicAddress: 'somewhere', uniqueIdentifier: 'hello' }
+        ]
+      })
+      expect(targetAmounts(fakeTx)).deep.equals(['50'])
+      expect(fakeTx.memos).deep.equals([{ type: 'text', value: 'hello' }])
+    } finally {
+      await fakeWallet.close()
+    }
+
+    // The engine route, which gets the private keys it asked for:
+    await account.currencyConfig.maxcoin.changeUserSettings({ balance: 50 })
+    const maxWallet = await account.makeMemoryWallet('wallet:maxcoin', {
+      keys
+    })
+    try {
+      const maxTx = await maxWallet.makeMaxSpend({
+        tokenId: null,
+        spendTargets: [{ publicAddress: 'somewhere' }]
+      })
+      expect(targetAmounts(maxTx)).deep.equals(['27'])
+      expect(maxTx.otherParams).deep.equals({
+        engineMaxSpend: true,
+        hasPrivateKeys: true
+      })
+    } finally {
+      await maxWallet.close()
+    }
+  })
+
+  it('uses the custom fee on memory wallets', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    const keys = { fakeKey: 'FakePrivateKey' }
+    const spendInfo: EdgeSpendInfo = {
+      tokenId: null,
+      spendTargets: [{ publicAddress: 'somewhere' }],
+      networkFeeOption: 'low',
+      customNetworkFee: { fakePrice: '5' }
+    }
+
+    // The fallback and engine routes:
+    for (const pluginId of ['fakecoin', 'maxcoin']) {
+      await account.currencyConfig[pluginId].changeUserSettings({ balance: 50 })
+      const wallet = await account.makeMemoryWallet(`wallet:${pluginId}`, {
+        keys
+      })
+      try {
+        const tx = await wallet.makeMaxSpend(spendInfo)
+        expect(tx.feeRateUsed).deep.equals({ fakePrice: '5' })
+      } finally {
+        await wallet.close()
+      }
+    }
+
+    // The deprecated search prices the same fee:
+    const wallet = await account.makeMemoryWallet('wallet:fakecoin', { keys })
+    const options = new Set<string | undefined>()
+    fakePluginTestConfig.onMakeSpend = spendInfo => {
+      options.add(spendInfo.networkFeeOption)
+    }
+    try {
+      expect(await wallet.getMaxSpendable(spendInfo)).equals('50')
+      expect([...options]).deep.equals(['custom'])
+    } finally {
+      fakePluginTestConfig.onMakeSpend = undefined
+      await wallet.close()
+    }
+  })
+
+  it('needs an address on the first spend target', async function () {
+    const { account, config, wallet } = await makeFakeCurrencyWallet()
+    const { config: maxConfig, wallet: maxWallet } =
+      await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50 })
+    await maxConfig.changeUserSettings({ balance: 50 })
+    const memoryWallet = await account.makeMemoryWallet('wallet:fakecoin', {
+      keys: { fakeKey: 'FakePrivateKey' }
+    })
+    try {
+      for (const { makeMaxSpend } of [wallet, maxWallet, memoryWallet]) {
+        for (const spendTargets of [
+          [],
+          [{ nativeAmount: '5' }],
+          // The maximum does not move to the next target:
+          [{ nativeAmount: '5' }, { publicAddress: 'a', nativeAmount: '3' }]
+        ]) {
+          await expectRejection(
+            makeMaxSpend({ tokenId: null, spendTargets }),
+            'Error: A max spend needs an address on its first spend target'
+          )
+        }
+      }
+    } finally {
+      await memoryWallet.close()
+    }
+  })
+
+  it('checks that the engine covers the fixed targets', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50 })
+
+    // The fee is 23 and the fixed target is 5, so this is 1 short:
+    fakePluginTestConfig.maxSpendPatch = { nativeAmount: '-27' }
+    try {
+      await expectRejection(
+        wallet.makeMaxSpend({
+          tokenId: null,
+          spendTargets: [
+            { publicAddress: 'somewhere' },
+            { nativeAmount: '5', publicAddress: 'elsewhere' }
+          ]
+        }),
+        'Error: The max-spend transaction does not cover its targets'
+      )
+    } finally {
+      fakePluginTestConfig.maxSpendPatch = undefined
+    }
+  })
+
+  it('refuses an engine max spend that sends nothing', async function () {
+    const { account } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    const memoryWallet = await account.makeMemoryWallet('wallet:maxcoin', {
+      keys: { fakeKey: 'FakePrivateKey' }
+    })
+    const checkRefusal = async (tokenId: EdgeTokenId): Promise<void> => {
+      for (const { makeMaxSpend } of [wallet, memoryWallet]) {
+        const error: unknown = await makeMaxSpend({
+          tokenId,
+          spendTargets: [{ publicAddress: 'somewhere' }]
+        }).catch((error: unknown) => error)
+        expect(asMaybeInsufficientFundsError(error)?.tokenId).equals(tokenId)
+      }
+    }
+    try {
+      // The engine refuses an empty token, and a balance equal to the fee:
+      await config.changeUserSettings({ balance: 23, tokenBalance: 0 })
+      await checkRefusal('badf00d5')
+      await checkRefusal(null)
+
+      // The core refuses when the engine builds the transaction anyway.
+      // The amount comes from the total, or from the engine's spend targets:
+      await config.changeUserSettings({ balance: 50, tokenBalance: 40 })
+      fakePluginTestConfig.maxSpendPatch = { nativeAmount: '0' }
+      await checkRefusal('badf00d5')
+      fakePluginTestConfig.maxSpendPatch = { nativeAmount: '-23' }
+      await checkRefusal(null)
+      fakePluginTestConfig.maxSpendPatch = {
+        spendTargets: [
+          {
+            currencyCode: 'FAKE',
+            memo: undefined,
+            nativeAmount: '0',
+            publicAddress: 'somewhere',
+            uniqueIdentifier: undefined
+          }
+        ]
+      }
+      await checkRefusal(null)
+    } finally {
+      fakePluginTestConfig.maxSpendPatch = undefined
+      await memoryWallet.close()
+    }
+  })
+
+  it('refuses private keys outside of a sweep', async function () {
+    const { wallet, config } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+    const spendInfo: EdgeSpendInfo = {
+      tokenId: null,
+      spendTargets: [{ nativeAmount: '5', publicAddress: 'somewhere' }],
+      privateKeys: ['FakePrivateKey']
+    }
+    const message = 'TypeError: Only sweepPrivateKeys takes private keys'
+    await expectRejection(wallet.makeSpend(spendInfo), message)
+    await expectRejection(wallet.makeMaxSpend(spendInfo), message)
+  })
+
+  it('saves the max-spend summary with the transaction', async function () {
+    const { account, context } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50, stakedBalance: 10 })
+
+    let tx = await wallet.makeMaxSpend({
+      tokenId: null,
+      spendTargets: [{ publicAddress: 'somewhere' }]
+    })
+    tx = await wallet.signTx(tx)
+    await wallet.broadcastTx(tx)
+    await wallet.saveTx(tx)
+
+    const txs = await wallet.getTransactions({ tokenId: null })
+    expect(txs.length).equals(1)
+    expect(targetAmounts(txs[0])).deep.equals(['27'])
+    const maxSpend = {
+      isFullAmount: false,
+      additionalNativeAmount: '10',
+      additionalCost: '0'
+    }
+    expect(txs[0].maxSpend).deep.equals(maxSpend)
+
+    // Log in again, so the core has to read the file:
+    await account.logout()
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet2 = await account2.waitForCurrencyWallet(wallet.id)
+    await account2.currencyConfig.maxcoin.changeUserSettings({
+      txs: { [tx.txid]: { nativeAmount: '-50' } }
+    })
+    const [savedTx] = await wallet2.getTransactions({ tokenId: null })
+    expect(targetAmounts(savedTx)).deep.equals(['27'])
+    expect(savedTx.maxSpend).deep.equals(maxSpend)
+  })
+
+  it('loads saved transactions without a max-spend summary', async function () {
+    const { account, config, context, wallet } = await makeFakeCurrencyWallet()
+    await config.changeUserSettings({ balance: 50 })
+
+    // A normal send has no summary, like the files older versions wrote:
+    let tx = await wallet.makeSpend({
+      tokenId: null,
+      spendTargets: [{ nativeAmount: '50', publicAddress: 'somewhere' }],
+      metadata: { name: 'me' }
+    })
+    tx = await wallet.signTx(tx)
+    await wallet.broadcastTx(tx)
+    await wallet.saveTx(tx)
+    const paths = justFiles(await wallet.disklet.list('transaction'))
+    expect(paths.length).equals(1)
+    const file = JSON.parse(await wallet.disklet.getText(paths[0]))
+    expect(file.tokens['']).not.has.property('maxSpend')
+
+    // Log in again, so the core has to read the file:
+    await account.logout()
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet2 = await account2.waitForCurrencyWallet(wallet.id)
+    await account2.currencyConfig.fakecoin.changeUserSettings({
+      txs: { [tx.txid]: { nativeAmount: '-50' } }
+    })
+    const txs = await wallet2.getTransactions({ tokenId: null })
+    expect(txs.length).equals(1)
+    expect(txs[0].metadata?.name).equals('me')
+    expect(targetAmounts(txs[0])).deep.equals(['50'])
+    expect(txs[0].maxSpend).equals(undefined)
+  })
+
+  it('saves a max-spend summary for the asset that was spent', async function () {
+    const { account, context } = await makeFakeCurrencyWallet()
+    const { config, wallet } = await makeMaxcoinWallet(account)
+    await config.changeUserSettings({ balance: 50, tokenBalance: 40 })
+    const tokenId = 'badf00d5'
+
+    let tx = await wallet.makeMaxSpend({
+      tokenId,
+      spendTargets: [{ publicAddress: 'somewhere' }],
+      destroy: true
+    })
+    expect(tx.maxSpend?.followUp).not.equals(undefined)
+    tx = await wallet.signTx(tx)
+    await wallet.broadcastTx(tx)
+    await wallet.saveTx(tx)
+
+    // The follow-up is a one-time instruction, so it is not saved:
+    const [oldTx] = await wallet.getTransactions({ tokenId })
+    expect(oldTx.maxSpend?.isFullAmount).equals(true)
+    expect(oldTx.maxSpend?.followUp).equals(undefined)
+    const paths = justFiles(await wallet.disklet.list('transaction'))
+    expect(paths.length).equals(1)
+    const file = JSON.parse(await wallet.disklet.getText(paths[0]))
+    expect(file.tokens[tokenId].maxSpend).deep.equals({ isFullAmount: true })
+
+    // Log in again, so the core has to read the file:
+    await account.logout()
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet2 = await account2.waitForCurrencyWallet(wallet.id)
+
+    // The transaction shows up as a token send and as its fee:
+    const { maxcoin } = account2.currencyConfig
+    await maxcoin.changeUserSettings({
+      txs: {
+        [tx.txid]: { currencyCode: 'TOKEN', nativeAmount: '-40', tokenId }
+      }
+    })
+    await maxcoin.changeUserSettings({
+      txs: { [tx.txid]: { nativeAmount: '-23', networkFee: '23' } }
+    })
+    const [tokenTx] = await wallet2.getTransactions({ tokenId })
+    expect(tokenTx.nativeAmount).equals('-40')
+    expect(tokenTx.maxSpend).deep.equals({
+      isFullAmount: true,
+      additionalNativeAmount: undefined,
+      additionalCost: undefined
+    })
+
+    // The parent currency is still in the wallet:
+    const [parentTx] = await wallet2.getTransactions({ tokenId: null })
+    expect(parentTx.nativeAmount).equals('-23')
+    expect(parentTx.maxSpend).equals(undefined)
+  })
+})
+
 /**
  * Adds demo transactions to the fake wallet.
  * These demo transactions use the currency code "BTC",
@@ -1037,4 +2412,8 @@ function checkIteratorResult(
 
 function justTxids(txs: EdgeTransaction[]): string[] {
   return txs.map(tx => tx.txid)
+}
+
+function targetAmounts(tx: EdgeTransaction): string[] {
+  return (tx.spendTargets ?? []).map(target => target.nativeAmount)
 }

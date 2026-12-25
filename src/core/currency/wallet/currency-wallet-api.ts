@@ -26,6 +26,7 @@ import {
   EdgeEncodeUri,
   EdgeGetReceiveAddressOptions,
   EdgeGetTransactionsOptions,
+  EdgeMaxSpendInfo,
   EdgeOtherMethods,
   EdgeParsedUri,
   EdgePaymentProtocolInfo,
@@ -81,8 +82,13 @@ import {
 } from './currency-wallet-files'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
 import { MergedTransaction } from './currency-wallet-reducer'
+import { applyCustomFee } from './custom-fee'
 import { uniqueStrings } from './enabled-tokens'
-import { getMaxSpendableInner } from './max-spend'
+import {
+  checkMaxSpendTarget,
+  getMaxSpendableInner,
+  makeMaxSpendInner
+} from './max-spend'
 import { mergeMetadata } from './metadata'
 import { upgradeMemos } from './upgrade-memos'
 
@@ -288,6 +294,126 @@ export function makeCurrencyWalletApi(
       otherMethodStubs = next
     }
     return otherMethodStubs
+  }
+
+  /**
+   * Shared implementation of `makeSpend` and `makeMaxSpend`.
+   * Prepares the spend info for the engine, builds the transaction,
+   * and decorates the result with the metadata the caller passed in.
+   * For a max spend, `makeMaxSpendInner` picks the first target's amount
+   * and records the spend targets.
+   */
+  const makeSpendInner = async (
+    spendInfo: EdgeMaxSpendInfo,
+    opts: { max: boolean }
+  ): Promise<EdgeTransaction> => {
+    const engine = await getEngine()
+    const { max } = opts
+    const { destroy = false } = spendInfo
+    spendInfo = applyCustomFee(upgradeMemos(spendInfo, plugin.currencyInfo))
+    const {
+      assetAction,
+      customNetworkFee,
+      enableRbf,
+      memos,
+      metadata,
+      networkFeeOption = 'standard',
+      noUnconfirmed = false,
+      otherParams,
+      pendingTxs,
+      rbfTxid,
+      savedAction,
+      skipChecks,
+      spendTargets = [],
+      swapData
+    } = spendInfo
+
+    // Figure out which asset this is:
+    const allTokens = input.props.state.accounts[accountId].allTokens[pluginId]
+    const upgradedCurrency = upgradeCurrencyCode({
+      allTokens,
+      currencyInfo: plugin.currencyInfo,
+      tokenId: spendInfo.tokenId
+    })
+
+    // The loop below drops targets without an address, which would make
+    // some other target the first one:
+    if (max) checkMaxSpendTarget(spendTargets)
+
+    // Check the spend targets:
+    const cleanTargets: EdgeSpendTarget[] = []
+    const savedTargets: SavedSpendTargets = []
+    for (const target of spendTargets) {
+      const {
+        memo,
+        publicAddress,
+        nativeAmount = '0',
+        otherParams = {}
+      } = target
+      if (publicAddress == null) continue
+
+      cleanTargets.push({
+        memo,
+        nativeAmount,
+        otherParams,
+        publicAddress,
+        uniqueIdentifier: memo
+      })
+      savedTargets.push({
+        currencyCode: upgradedCurrency.currencyCode,
+        memo,
+        nativeAmount,
+        publicAddress,
+        uniqueIdentifier: memo
+      })
+    }
+
+    if (spendInfo.privateKeys != null) {
+      throw new TypeError('Only sweepPrivateKeys takes private keys')
+    }
+
+    const engineSpendInfo: EdgeSpendInfo = {
+      ...upgradedCurrency,
+      customNetworkFee,
+      enableRbf,
+      memos,
+      metadata,
+      networkFeeOption,
+      noUnconfirmed,
+      otherParams,
+      pendingTxs,
+      rbfTxid,
+      skipChecks,
+      spendTargets: cleanTargets
+    }
+
+    let tx: EdgeTransaction
+    if (max) {
+      tx = await makeMaxSpendInner(
+        { ...engineSpendInfo, destroy },
+        { allTokens, engine, plugin, walletInfo }
+      )
+    } else {
+      // Only provide wallet info if currency requires it:
+      const privateKeys = unsafeMakeSpend ? walletInfo.keys : undefined
+      tx = await engine.makeSpend(engineSpendInfo, { privateKeys })
+      tx.spendTargets = savedTargets
+    }
+
+    upgradeTxNetworkFees(tx)
+    tx.networkFeeOption = networkFeeOption
+    tx.requestedCustomFee = customNetworkFee
+    tx.currencyCode = upgradedCurrency.currencyCode
+    tx.tokenId = upgradedCurrency.tokenId
+    if (metadata != null) tx.metadata = metadata
+    if (swapData != null) tx.swapData = asEdgeTxSwap(swapData)
+    if (savedAction != null) tx.savedAction = asEdgeTxAction(savedAction)
+    if (assetAction != null) tx.assetAction = asEdgeAssetAction(assetAction)
+    if (input.props.state.login.deviceInfo.deviceDescription != null)
+      tx.deviceDescription =
+        input.props.state.login.deviceInfo.deviceDescription
+
+    return tx
   }
 
   const out: EdgeCurrencyWallet & InternalWalletMethods = {
@@ -790,99 +916,10 @@ export function makeCurrencyWalletApi(
       return await engine.getPaymentProtocolInfo(paymentProtocolUrl)
     },
     async makeSpend(spendInfo: EdgeSpendInfo): Promise<EdgeTransaction> {
-      const engine = await getEngine()
-      spendInfo = upgradeMemos(spendInfo, plugin.currencyInfo)
-      const {
-        assetAction,
-        customNetworkFee,
-        enableRbf,
-        memos,
-        metadata,
-        networkFeeOption = 'standard',
-        noUnconfirmed = false,
-        otherParams,
-        pendingTxs,
-        rbfTxid,
-        savedAction,
-        skipChecks,
-        spendTargets = [],
-        swapData
-      } = spendInfo
-
-      // Figure out which asset this is:
-      const upgradedCurrency = upgradeCurrencyCode({
-        allTokens: input.props.state.accounts[accountId].allTokens[pluginId],
-        currencyInfo: plugin.currencyInfo,
-        tokenId: spendInfo.tokenId
-      })
-
-      // Check the spend targets:
-      const cleanTargets: EdgeSpendTarget[] = []
-      const savedTargets: SavedSpendTargets = []
-      for (const target of spendTargets) {
-        const {
-          memo,
-          publicAddress,
-          nativeAmount = '0',
-          otherParams = {}
-        } = target
-        if (publicAddress == null) continue
-
-        cleanTargets.push({
-          memo,
-          nativeAmount,
-          otherParams,
-          publicAddress,
-          uniqueIdentifier: memo
-        })
-        savedTargets.push({
-          currencyCode: upgradedCurrency.currencyCode,
-          memo,
-          nativeAmount,
-          publicAddress,
-          uniqueIdentifier: memo
-        })
-      }
-
-      if (spendInfo.privateKeys != null) {
-        throw new TypeError('Only sweepPrivateKeys takes private keys')
-      }
-
-      // Only provide wallet info if currency requires it:
-      const privateKeys = unsafeMakeSpend ? walletInfo.keys : undefined
-
-      const tx: EdgeTransaction = await engine.makeSpend(
-        {
-          ...upgradedCurrency,
-          customNetworkFee,
-          enableRbf,
-          memos,
-          metadata,
-          networkFeeOption,
-          noUnconfirmed,
-          otherParams,
-          pendingTxs,
-          rbfTxid,
-          skipChecks,
-          spendTargets: cleanTargets
-        },
-        { privateKeys }
-      )
-      upgradeTxNetworkFees(tx)
-      tx.networkFeeOption = networkFeeOption
-      tx.requestedCustomFee = customNetworkFee
-      tx.spendTargets = savedTargets
-      tx.currencyCode = upgradedCurrency.currencyCode
-      tx.tokenId = upgradedCurrency.tokenId
-      if (metadata != null) tx.metadata = metadata
-      if (swapData != null) tx.swapData = asEdgeTxSwap(swapData)
-      if (savedAction != null) tx.savedAction = asEdgeTxAction(savedAction)
-      if (assetAction != null) tx.assetAction = asEdgeAssetAction(assetAction)
-      if (input.props.state.login.deviceInfo.deviceDescription != null)
-        tx.deviceDescription =
-          input.props.state.login.deviceInfo.deviceDescription
-
-      return tx
+      return await makeSpendInner(spendInfo, { max: false })
+    },
+    async makeMaxSpend(spendInfo: EdgeMaxSpendInfo): Promise<EdgeTransaction> {
+      return await makeSpendInner(spendInfo, { max: true })
     },
     async saveTx(transaction: EdgeTransaction): Promise<void> {
       const engine = await getEngine()
@@ -995,7 +1032,7 @@ export function makeCurrencyWalletApi(
       if (engine.sweepPrivateKeys == null) {
         throw new Error('Sweeping this currency is not supported.')
       }
-      return await engine.sweepPrivateKeys(spendInfo)
+      return await engine.sweepPrivateKeys(applyCustomFee(spendInfo))
     },
 
     // Accelerating:
@@ -1146,8 +1183,9 @@ export function combineTxWithFile(
       }))
     }
 
-    const assetAction = file.tokens.get(tokenId)?.assetAction
+    const { assetAction, maxSpend } = file.tokens.get(tokenId) ?? {}
     if (assetAction != null) out.assetAction = assetAction
+    if (maxSpend != null) out.maxSpend = maxSpend
     if (file.savedAction != null) out.savedAction = file.savedAction
     if (file.swap != null) out.swapData = file.swap
     if (file.secret != null) out.txSecret = file.secret

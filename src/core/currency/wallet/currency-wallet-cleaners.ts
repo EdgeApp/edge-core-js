@@ -16,6 +16,7 @@ import {
   EdgeAssetActionType,
   EdgeAssetAmount,
   EdgeFiatAmount,
+  EdgeMaxSpendAddendum,
   EdgeMetadata,
   EdgeSubscribedAddress,
   EdgeSwapInfo,
@@ -33,8 +34,16 @@ import { asMap, asTokenIdMap } from '../../../util/asMap'
 import { asJsonObject } from '../../../util/file-helpers'
 import { asEdgeMetadata } from './metadata'
 
+/**
+ * The part of a max-spend addendum that gets saved with the transaction.
+ * The follow-up is a one-time instruction for the app, so it stays out.
+ */
+export type TransactionMaxSpend = Omit<EdgeMaxSpendAddendum, 'followUp'>
+
 export interface TransactionAsset {
   assetAction?: EdgeAssetAction
+  /** Describes this asset only, so a token max says nothing about the fee. */
+  maxSpend?: TransactionMaxSpend
   metadata: EdgeMetadata
   nativeAmount?: string
   providerFeeSent?: string
@@ -328,8 +337,15 @@ export const asWalletSettingsFile = asObject({
   walletSettings: asOptional(asJsonObject, () => ({}))
 })
 
+const asTransactionMaxSpend = asObject<TransactionMaxSpend>({
+  isFullAmount: asBoolean,
+  additionalNativeAmount: asOptional(asString),
+  additionalCost: asOptional(asString)
+})
+
 const asTransactionAsset = asObject<TransactionAsset>({
   assetAction: asOptional(asEdgeAssetAction),
+  maxSpend: asOptional(asTransactionMaxSpend),
   metadata: asEdgeMetadata,
   nativeAmount: asOptional(asString),
   providerFeeSent: asOptional(asString)

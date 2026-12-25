@@ -49,6 +49,21 @@ export class ChallengeError extends Error {
 }
 
 /**
+ * A max spend asked to spend the protocol reserve (`destroy: true`),
+ * but this wallet cannot do that: the chain has no way to close an account,
+ * the account is not in a state that allows it, or the currency engine
+ * does not implement `makeMaxSpend` yet.
+ */
+export class DestroyNotSupportedError extends Error {
+  name: string
+
+  constructor(message: string = 'This wallet cannot spend its reserve') {
+    super(message)
+    this.name = 'DestroyNotSupportedError'
+  }
+}
+
+/**
  * Trying to spend an uneconomically small amount of money.
  */
 export class DustSpendError extends Error {
@@ -421,6 +436,8 @@ function asMaybeError<T>(name: string): Cleaner<T | undefined> {
 
 export const asMaybeChallengeError =
   asMaybeError<ChallengeError>('ChallengeError')
+export const asMaybeDestroyNotSupportedError =
+  asMaybeError<DestroyNotSupportedError>('DestroyNotSupportedError')
 export const asMaybeDustSpendError =
   asMaybeError<DustSpendError>('DustSpendError')
 export const asMaybeInsufficientFundsError =

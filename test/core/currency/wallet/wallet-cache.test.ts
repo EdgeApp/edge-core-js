@@ -800,6 +800,7 @@ describe('wallet cache', function () {
       'getPaymentProtocolInfo',
       'getTransactions',
       'lockReceiveAddress',
+      'makeMaxSpend',
       'makeSpend',
       'resyncBlockchain',
       'saveReceiveAddress',

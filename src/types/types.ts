@@ -700,11 +700,26 @@ export interface EdgeTransaction {
   /** App-provided action data for all assets in a transaction */
   savedAction?: EdgeTxAction
 
-  /** This has the same format as the `customNetworkFee` */
+  /**
+   * The fee parameters the engine actually used, in the same format as
+   * `customNetworkFee`. To build another transaction with the same fee, pass
+   * it back as `customNetworkFee`. This works for a transaction that
+   * the wallet just built. One from `getTransactions` may lack the fields
+   * that a custom fee needs.
+   *
+   * Some engines do not report this. Passing back a missing value leaves
+   * `networkFeeOption` in charge, so the fee can change.
+   */
   feeRateUsed?: JsonObject
 
   // Spend-specific metadata:
   deviceDescription?: string
+  /**
+   * What a max spend leaves behind. Only present if the currency engine
+   * implements `makeMaxSpend`. If this is missing, the wallet may or may not
+   * have something left to spend.
+   */
+  maxSpend?: EdgeMaxSpendAddendum
   networkFeeOption?: 'high' | 'standard' | 'low' | 'custom'
   requestedCustomFee?: JsonObject
   spendTargets?: Array<{
@@ -779,7 +794,18 @@ export interface EdgeSpendInfo {
   // Options:
   noUnconfirmed?: boolean
   networkFeeOption?: 'high' | 'standard' | 'low' | 'custom'
-  customNetworkFee?: JsonObject // Some kind of currency-specific JSON
+  /**
+   * Currency-specific fee parameters, in the shape of the currency's
+   * `customFeeTemplate`. A custom fee with at least one value set overrides
+   * `networkFeeOption`. Pass the `feeRateUsed` of a transaction the wallet
+   * just built here to build another one with the same fee. If the engine
+   * did not report one, `networkFeeOption` stays in charge,
+   * so the fee can change.
+   *
+   * If every value is blank, the engine gets no custom fee at all,
+   * even when `networkFeeOption` is 'custom'. Engines have to handle that.
+   */
+  customNetworkFee?: JsonObject
   /** Enables RBF on chains where RBF is optional */
   enableRbf?: boolean
   pendingTxs?: EdgeTransaction[]
@@ -793,6 +819,66 @@ export interface EdgeSpendInfo {
   metadata?: EdgeMetadata
   swapData?: EdgeTxSwap
   otherParams?: JsonObject
+}
+
+export interface EdgeMaxSpendInfo extends EdgeSpendInfo {
+  /**
+   * Also spend the protocol reserve.
+   *
+   * On the parent currency, this closes the account (XRP AccountDelete,
+   * XLM AccountMerge, and so on), and the wallet is unusable afterwards
+   * until it is funded again.
+   *
+   * On a token, this releases the parent-currency reserve that the token
+   * holds, such as an XRP trust line, and the wallet stays usable. If that
+   * takes a second transaction, `maxSpend.followUp` on the result has it, and
+   * the reserve is not free until the app sends that one too.
+   *
+   * Throws a `DestroyNotSupportedError` if the chain or the account does not
+   * allow this, or if the currency engine does not implement `makeMaxSpend`.
+   */
+  destroy?: boolean
+}
+
+/**
+ * A second transaction the app should build with `makeSpend`, sign, and
+ * broadcast after a max spend, when the chain cannot finish the job in one
+ * transaction (XRP needs a separate `TrustSet` to drop a trust line after
+ * a token max spend, for instance).
+ */
+export interface EdgeMaxSpendFollowUp {
+  spendInfo: EdgeSpendInfo
+  /** The parent-currency reserve the follow-up frees. */
+  releasesNativeAmount?: string
+}
+
+/**
+ * Describes how complete a max spend is,
+ * so the app can offer to spend the rest.
+ */
+export interface EdgeMaxSpendAddendum {
+  /**
+   * True when this transaction sends all of the asset being spent.
+   * A token max spend can be full while the wallet still holds its parent
+   * currency, and while a `destroy` could still free some of that.
+   */
+  isFullAmount: boolean
+  /**
+   * The extra amount a `destroy: true` rebuild would send.
+   * Only present when the engine has verified it can perform the destroy
+   * in the wallet's current state.
+   */
+  additionalNativeAmount?: string
+  /**
+   * The fee or burn the destroy path costs, in the parent currency.
+   * This is '0' if the destroy is free.
+   * Only present when the engine has verified it can perform the destroy
+   * in the wallet's current state. A token max spend already sends all of
+   * the token, so this is its only sign that a `destroy` would work.
+   */
+  additionalCost?: string
+  /** Only present on a freshly built transaction; not saved with it. */
+  followUp?: EdgeMaxSpendFollowUp
 }
 
 // query data ----------------------------------------------------------
@@ -1169,6 +1255,36 @@ export interface EdgeCurrencyEngine {
     spendInfo: EdgeSpendInfo,
     opts?: EdgeEnginePrivateKeyOptions
   ) => Promise<EdgeTransaction>
+  /**
+   * Builds the transaction that spends the maximum amount, pricing the fee
+   * once and building from that same fee context. The core provides a
+   * fallback (`getMaxSpendable` followed by `makeSpend`) for engines that
+   * don't implement this.
+   *
+   * Contract:
+   * - `spendTargets[0].nativeAmount` arrives as '0' and the engine picks
+   *   the amount. Any other targets keep their amounts.
+   * - Throw an `InsufficientFundsError` when the first target would get
+   *   zero or less. This goes for tokens too, such as one with no balance.
+   * - The core derives the recipient's amount from the sign convention:
+   *   a native-currency send has `nativeAmount = -(sent + networkFee)`,
+   *   and a token send has `nativeAmount = -sent` with the fee in
+   *   `parentNetworkFee`.
+   * - Some spends report just the fee, because the amount stays in the
+   *   wallet: staking, a move between pools, or a send to the wallet's own
+   *   address on an engine that leaves its own outputs out of
+   *   `nativeAmount`. The engine has to name the real amount in
+   *   `spendTargets[0]` on those transactions. Otherwise the core derives
+   *   zero and refuses them, whatever `otherParams` asks for.
+   * - Set `feeRateUsed` in the `customFeeTemplate` shape when the currency
+   *   declares one, so callers can rebuild with the same fee.
+   * - Set `maxSpend` to say whether anything stays behind.
+   * - Honor `destroy`, or throw a `DestroyNotSupportedError`.
+   */
+  readonly makeMaxSpend?: (
+    spendInfo: EdgeMaxSpendInfo,
+    opts?: EdgeEnginePrivateKeyOptions
+  ) => Promise<EdgeTransaction>
   readonly signTx: (
     transaction: EdgeTransaction,
     privateKeys: JsonObject
@@ -1438,11 +1554,39 @@ export interface EdgeCurrencyWallet {
 
   // Sending:
   readonly broadcastTx: (tx: EdgeTransaction) => Promise<EdgeTransaction>
+  /**
+   * @deprecated Use `makeMaxSpend`, and read `spendTargets[0].nativeAmount`
+   * from the result if you only need the amount. When the wallet cannot send
+   * anything, this returns '0' or rejects, depending on the engine,
+   * but `makeMaxSpend` always rejects.
+   *
+   * For engines without their own method, the core searches for the amount.
+   * That search ignores `skipChecks`, since it relies on the engine refusing
+   * amounts it cannot afford.
+   */
   readonly getMaxSpendable: (spendInfo: EdgeSpendInfo) => Promise<string>
   readonly getPaymentProtocolInfo: (
     paymentProtocolUrl: string
   ) => Promise<EdgePaymentProtocolInfo>
   readonly makeSpend: (spendInfo: EdgeSpendInfo) => Promise<EdgeTransaction>
+  /**
+   * Builds a transaction that spends the maximum amount in one step.
+   * Same signature as `makeSpend`, except `spendTargets[0].nativeAmount`
+   * is ignored, and the result's `spendTargets[0].nativeAmount` is the
+   * amount the recipient gets. The first target needs a `publicAddress`.
+   * Rejects when the wallet cannot send anything,
+   * with an `InsufficientFundsError` or the engine's own reason.
+   *
+   * Always available, since the core provides a fallback for engines that
+   * don't implement it natively. The fallback does not set `maxSpend`
+   * on the result, and refuses `destroy`. It also refuses more than one target
+   * if the engine has its own `getMaxSpendable`. It may search for the amount,
+   * and that search ignores `skipChecks`, since it relies on the engine
+   * refusing amounts it cannot afford.
+   */
+  readonly makeMaxSpend: (
+    spendInfo: EdgeMaxSpendInfo
+  ) => Promise<EdgeTransaction>
 
   /**
    * Saves a transaction along with the data the caller attached to it,
@@ -1543,8 +1687,26 @@ export interface EdgeMemoryWallet {
   readonly syncStatus: EdgeSyncStatus
   readonly changeEnabledTokenIds: (tokenIds: string[]) => Promise<void>
   readonly startEngine: () => Promise<void>
+  /**
+   * @deprecated Use `makeMaxSpend`, and read `spendTargets[0].nativeAmount`
+   * from the result if you only need the amount. When the wallet cannot send
+   * anything, this returns '0' or rejects, depending on the engine,
+   * but `makeMaxSpend` always rejects.
+   *
+   * For engines without their own method, the core searches for the amount.
+   * That search ignores `skipChecks`, since it relies on the engine refusing
+   * amounts it cannot afford.
+   */
   readonly getMaxSpendable: (spendInfo: EdgeSpendInfo) => Promise<string>
   readonly makeSpend: (spendInfo: EdgeSpendInfo) => Promise<EdgeTransaction>
+  /**
+   * Same as `EdgeCurrencyWallet.makeMaxSpend`, except that the result is the
+   * engine's own transaction with just the `spendTargets` filled in. Like
+   * `makeSpend` here, this adds no metadata, fee option, or `networkFees`.
+   */
+  readonly makeMaxSpend: (
+    spendInfo: EdgeMaxSpendInfo
+  ) => Promise<EdgeTransaction>
   readonly signTx: (tx: EdgeTransaction) => Promise<EdgeTransaction>
   readonly broadcastTx: (tx: EdgeTransaction) => Promise<EdgeTransaction>
   readonly saveTx: (tx: EdgeTransaction) => Promise<void>

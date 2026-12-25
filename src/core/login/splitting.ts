@@ -283,11 +283,9 @@ async function protectBchWallet(wallet: EdgeCurrencyWallet): Promise<void> {
         'This transaction is to protect your BCH wallet from unintentionally spending BSV funds. Please wait for the transaction to confirm before making additional transactions using this BCH wallet.'
     },
     networkFeeOption: 'high',
-    spendTargets: [{ publicAddress, nativeAmount: '0' }]
+    spendTargets: [{ publicAddress }]
   }
-  const maxAmount = await wallet.getMaxSpendable(spendInfoTaint)
-  spendInfoTaint.spendTargets[0].nativeAmount = maxAmount
-  const taintTx = await wallet.makeSpend(spendInfoTaint)
+  const taintTx = await wallet.makeMaxSpend(spendInfoTaint)
   const signedTaintTx = await wallet.signTx(taintTx)
   const broadcastedTaintTx = await wallet.broadcastTx(signedTaintTx)
   await wallet.saveTx(broadcastedTaintTx)

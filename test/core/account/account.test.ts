@@ -412,7 +412,7 @@ describe('account', function () {
       })
       const tx = await broadcast
       expect(tx.walletId).equals(result.result.id)
-      expect(tx.nativeAmount).equals('1000')
+      expect(tx.spendTargets?.[0].nativeAmount).equals('1000')
       expect(tx.spendTargets?.[0].publicAddress).equals('fakesegwit')
 
       // The wallet sweeps once and records the sweep for the GUI:
@@ -466,7 +466,7 @@ describe('account', function () {
       })
       const tx = await broadcast
       expect(tx.walletId).equals(ecashWalletId)
-      expect(tx.nativeAmount).equals('1000')
+      expect(tx.spendTargets?.[0].nativeAmount).equals('1000')
       expect(errors).deep.equals([])
     } finally {
       fakePluginTestConfig.onBroadcast = undefined
@@ -505,6 +505,55 @@ describe('account', function () {
       expect(
         JSON.parse(await result.result.disklet.getText('EcxProtection.json'))
       ).deep.equals({ status: 'empty' })
+    } finally {
+      fakePluginTestConfig.onBroadcast = undefined
+    }
+  })
+
+  it('protects bitcoincash wallets split into bitcoinsv', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { bitcoincash: true, bitcoinsv: true }
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.createCurrencyWallet('wallet:bitcoincash')
+    await account.currencyConfig.bitcoincash.changeUserSettings({
+      balance: 20000
+    })
+    const { publicAddress } = await wallet.getReceiveAddress({ tokenId: null })
+
+    const broadcasts: EdgeTransaction[] = []
+    fakePluginTestConfig.onBroadcast = tx => broadcasts.push(tx)
+    try {
+      const [result] = await wallet.split([{ walletType: 'wallet:bitcoinsv' }])
+      if (!result.ok) throw result.error
+
+      // The replay protection goes out first, followed by a max spend
+      // back to the same wallet:
+      expect(
+        broadcasts.map(({ spendTargets = [], walletId }) => ({
+          targets: spendTargets.map(target => [
+            target.publicAddress,
+            target.nativeAmount
+          ]),
+          walletId
+        }))
+      ).deep.equals([
+        { targets: [['', '10000']], walletId: wallet.id },
+        { targets: [[publicAddress, '20000']], walletId: wallet.id }
+      ])
+
+      // An empty wallet has nothing to protect the coins with:
+      await account.currencyConfig.bitcoincash.changeUserSettings({
+        balance: 0
+      })
+      const wallet2 = await account.createCurrencyWallet('wallet:bitcoincash')
+      await expectRejection(
+        wallet2.split([{ walletType: 'wallet:bitcoinsv' }]),
+        'InsufficientFundsError: Insufficient funds'
+      )
+      expect(broadcasts.length).equals(2)
     } finally {
       fakePluginTestConfig.onBroadcast = undefined
     }

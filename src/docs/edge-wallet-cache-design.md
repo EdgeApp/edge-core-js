@@ -300,7 +300,7 @@ Method classification. Everything that reads Redux state on master keeps its cur
 
 | Serves from Redux (no code change) | Engine-gated (`await getEngine()`) |
 |---|---|
-| `balanceMap` / `balances` | `makeSpend`, `signTx`, `broadcastTx`, `saveTx` |
+| `balanceMap` / `balances` | `makeSpend`, `makeMaxSpend`, `signTx`, `broadcastTx`, `saveTx` |
 | `name`, `renameWallet`* | `sweepPrivateKeys`, `signMessage`, key export |
 | `fiatCurrencyCode`, `setFiatCurrencyCode`* | `getMaxSpendable`, fee/quote paths |
 | `enabledTokenIds`, `currencyConfig` accessors | `resyncBlockchain`, `dumpData`, staking actions |

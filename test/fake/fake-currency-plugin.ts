@@ -1,7 +1,8 @@
-import { add, lt } from 'biggystring'
+import { abs, add, lt, lte, sub } from 'biggystring'
 import { asNumber, asObject, asOptional, asString } from 'cleaners'
 
 import {
+  DestroyNotSupportedError,
   EdgeCurrencyEngine,
   EdgeCurrencyEngineCallbacks,
   EdgeCurrencyEngineOptions,
@@ -9,9 +10,12 @@ import {
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   EdgeDataDump,
+  EdgeEnginePrivateKeyOptions,
   EdgeFreshAddress,
   EdgeGetReceiveAddressOptions,
   EdgeGetTransactionsOptions,
+  EdgeMaxSpendAddendum,
+  EdgeMaxSpendInfo,
   EdgeMetaToken,
   EdgeParsedUri,
   EdgeSpendInfo,
@@ -28,6 +32,7 @@ import {
 import { upgradeCurrencyCode } from '../../src/types/type-helpers'
 
 const GENESIS_BLOCK = 1231006505
+const FAKE_FEE = '23'
 
 /**
  * Test configuration for controlling fake plugin behavior.
@@ -97,6 +102,18 @@ export interface FakePluginTestConfig {
   onEngineKill?: (walletId: string) => void
 
   /**
+   * If set, `startEngine` will wait for this promise to resolve,
+   * so tests can close a wallet while its engine is still starting.
+   */
+  startEngineGate?: Promise<void>
+
+  /**
+   * If set, engines have a `syncNetwork` method that calls this.
+   * It returns the delay before the next call, in ms.
+   */
+  onSyncNetwork?: () => number
+
+  /**
    * If set, receives the callbacks handed to each engine, so tests can
    * fire one after its session is gone.
    */
@@ -112,9 +129,52 @@ export interface FakePluginTestConfig {
   stakingStatusHook?: () => Promise<EdgeStakingStatus>
 
   /**
-   * If set, receives each transaction an engine broadcasts.
+   * If set, receives each transaction an engine broadcasts,
+   * along with the options the core passed.
    */
-  onBroadcast?: (transaction: EdgeTransaction) => void
+  onBroadcast?: (
+    transaction: EdgeTransaction,
+    opts: EdgeEnginePrivateKeyOptions
+  ) => void
+
+  /**
+   * If set, receives the spend info and options of each `makeSpend` call
+   * an engine gets.
+   */
+  onMakeSpend?: (
+    spendInfo: EdgeSpendInfo,
+    opts: EdgeEnginePrivateKeyOptions
+  ) => void
+
+  /**
+   * If set, receives the spend info and options of each `getMaxSpendable`
+   * call an engine gets.
+   */
+  onGetMaxSpendable?: (
+    spendInfo: EdgeSpendInfo,
+    opts: EdgeEnginePrivateKeyOptions
+  ) => void
+
+  /**
+   * If set, receives the spend info and options of each `makeMaxSpend` call
+   * an engine gets.
+   */
+  onMakeMaxSpend?: (
+    spendInfo: EdgeMaxSpendInfo,
+    opts: EdgeEnginePrivateKeyOptions
+  ) => void
+
+  /**
+   * If set, spread over the transaction an engine's `makeSpend` returns,
+   * so a test can make the engine build something else than the core asked.
+   */
+  makeSpendPatch?: Partial<EdgeTransaction>
+
+  /**
+   * If set, spread over the transaction an engine's `makeMaxSpend` returns,
+   * so a test can make the engine break its side of the contract.
+   */
+  maxSpendPatch?: Partial<EdgeTransaction>
 }
 
 export const fakePluginTestConfig: FakePluginTestConfig = {
@@ -127,9 +187,16 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   onEngineCreate: undefined,
   failEngineFor: undefined,
   onEngineKill: undefined,
+  startEngineGate: undefined,
+  onSyncNetwork: undefined,
   onEngineCallbacks: undefined,
   stakingStatusHook: undefined,
-  onBroadcast: undefined
+  onBroadcast: undefined,
+  onMakeSpend: undefined,
+  onGetMaxSpendable: undefined,
+  onMakeMaxSpend: undefined,
+  makeSpendPatch: undefined,
+  maxSpendPatch: undefined
 }
 
 /**
@@ -204,15 +271,25 @@ const asState = asObject({
 })
 
 /**
+ * Like real engines, only honor the custom fee when asked to.
+ */
+function getFeeRateUsed(spendInfo: EdgeSpendInfo): JsonObject {
+  const { customNetworkFee, networkFeeOption } = spendInfo
+  return networkFeeOption === 'custom' && customNetworkFee != null
+    ? customNetworkFee
+    : { fakePrice: 0 }
+}
+
+/**
  * Currency plugin transaction engine.
  */
 class FakeCurrencyEngine implements EdgeCurrencyEngine {
-  private readonly walletId: string
+  protected readonly walletId: string
   private readonly callbacks: EdgeCurrencyEngineCallbacks
   private running: boolean
-  private readonly state: State
-  private allTokens: EdgeTokenMap = fakeTokens
-  private readonly currencyInfo: EdgeCurrencyInfo
+  protected readonly state: State
+  protected allTokens: EdgeTokenMap = fakeTokens
+  protected readonly currencyInfo: EdgeCurrencyInfo
 
   // Exercises the wallet's pre-engine `otherMethods` guarantee in tests.
   // `omitEngineOtherMethods` simulates an engine that dropped a method
@@ -232,6 +309,13 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     return async () => {}
   }
 
+  // Present only when a test watches the sync routine:
+  get syncNetwork(): (() => Promise<number>) | undefined {
+    const { onSyncNetwork } = fakePluginTestConfig
+    if (onSyncNetwork == null) return
+    return async () => onSyncNetwork()
+  }
+
   constructor(
     walletInfo: EdgeWalletInfo,
     opts: EdgeCurrencyEngineOptions,
@@ -249,8 +333,9 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
       progress: 0,
       txs: {}
     }
-    // Fire initial callbacks:
+    // Fire initial callbacks, then apply any initial user settings:
     this.updateState(this.state)
+    this.updateState(asState(opts.userSettings ?? {}))
   }
 
   private updateState(settings: Partial<State>): void {
@@ -338,6 +423,9 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
 
   // Engine state
   async startEngine(): Promise<void> {
+    if (fakePluginTestConfig.startEngineGate != null) {
+      await fakePluginTestConfig.startEngineGate
+    }
     this.running = true
   }
 
@@ -425,8 +513,19 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
   }
 
   // Spending:
-  makeSpend(spendInfo: EdgeSpendInfo): Promise<EdgeTransaction> {
-    const { memos = [], spendTargets, tokenId = null } = spendInfo
+  makeSpend(
+    spendInfo: EdgeSpendInfo,
+    opts: EdgeEnginePrivateKeyOptions = {}
+  ): Promise<EdgeTransaction> {
+    if (fakePluginTestConfig.onMakeSpend != null) {
+      fakePluginTestConfig.onMakeSpend(spendInfo, opts)
+    }
+    const {
+      memos = [],
+      pendingTxs = [],
+      spendTargets,
+      tokenId = null
+    } = spendInfo
     const { currencyCode } =
       tokenId == null ? this.currencyInfo : this.allTokens[tokenId]
 
@@ -438,8 +537,16 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
       }
     }
 
+    // Funds committed to pending transactions are already spent:
+    let available = this.getBalance({ tokenId })
+    for (const pendingTx of pendingTxs) {
+      if (pendingTx.tokenId === tokenId) {
+        available = sub(available, abs(pendingTx.nativeAmount))
+      }
+    }
+
     // Check the balances:
-    if (lt(this.getBalance({ tokenId }), total)) {
+    if (lt(available, total)) {
       return Promise.reject(new InsufficientFundsError({ tokenId }))
     }
 
@@ -448,18 +555,19 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
       blockHeight: 0,
       currencyCode,
       date: GENESIS_BLOCK,
-      feeRateUsed: { fakePrice: 0 },
+      feeRateUsed: getFeeRateUsed(spendInfo),
       isSend: false,
       memos,
-      nativeAmount: total,
-      networkFee: '23',
+      nativeAmount: sub('0', tokenId == null ? add(total, FAKE_FEE) : total),
+      networkFee: FAKE_FEE,
       networkFees: [],
       otherParams: {},
       ourReceiveAddresses: [],
       signedTx: '',
       txid: 'spend',
       tokenId,
-      walletId: this.walletId
+      walletId: this.walletId,
+      ...fakePluginTestConfig.makeSpendPatch
     })
   }
 
@@ -468,11 +576,18 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     return Promise.resolve(transaction)
   }
 
-  broadcastTx(transaction: EdgeTransaction): Promise<EdgeTransaction> {
+  broadcastTx(
+    transaction: EdgeTransaction,
+    opts: EdgeEnginePrivateKeyOptions = {}
+  ): Promise<EdgeTransaction> {
     if (fakePluginTestConfig.onBroadcast != null) {
-      fakePluginTestConfig.onBroadcast(transaction)
+      fakePluginTestConfig.onBroadcast(transaction, opts)
     }
     return Promise.resolve(transaction)
+  }
+
+  sweepPrivateKeys(spendInfo: EdgeSpendInfo): Promise<EdgeTransaction> {
+    return this.makeSpend(spendInfo)
   }
 
   saveTx(transaction: EdgeTransaction): Promise<void> {
@@ -484,6 +599,131 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     transaction: EdgeTransaction
   ): Promise<EdgeTransaction | null> {
     return null
+  }
+}
+
+/**
+ * A fake engine with its own `getMaxSpendable`, but no `makeMaxSpend`.
+ * Unlike the balance check in the fake `makeSpend`,
+ * it leaves room for the fee.
+ */
+export class FakeGetMaxCurrencyEngine extends FakeCurrencyEngine {
+  async getMaxSpendable(
+    spendInfo: EdgeSpendInfo,
+    opts: EdgeEnginePrivateKeyOptions = {}
+  ): Promise<string> {
+    if (fakePluginTestConfig.onGetMaxSpendable != null) {
+      fakePluginTestConfig.onGetMaxSpendable(spendInfo, opts)
+    }
+    const { spendTargets, tokenId } = spendInfo
+    let amount = sub(this.getBalance({ tokenId }), FAKE_FEE)
+    for (const spendTarget of spendTargets.slice(1)) {
+      amount = sub(amount, spendTarget.nativeAmount ?? '0')
+    }
+    return amount
+  }
+}
+
+/**
+ * A fake engine with a native `makeMaxSpend`. It reads `this`, to prove
+ * the core calls it as a method, and treats the staked balance as a
+ * protocol reserve that only a `destroy` build can spend.
+ */
+export class FakeMaxSpendCurrencyEngine extends FakeCurrencyEngine {
+  async makeMaxSpend(
+    spendInfo: EdgeMaxSpendInfo,
+    opts: EdgeEnginePrivateKeyOptions = {}
+  ): Promise<EdgeTransaction> {
+    if (fakePluginTestConfig.onMakeMaxSpend != null) {
+      fakePluginTestConfig.onMakeMaxSpend(spendInfo, opts)
+    }
+    const {
+      destroy = false,
+      memos = [],
+      spendTargets,
+      tokenId = null
+    } = spendInfo
+    const { currencyCode } =
+      tokenId == null ? this.currencyInfo : this.allTokens[tokenId]
+
+    // Any targets after the first keep their amounts:
+    let fixedAmount = '0'
+    for (const spendTarget of spendTargets.slice(1)) {
+      fixedAmount = add(fixedAmount, spendTarget.nativeAmount ?? '0')
+    }
+
+    const common = {
+      blockHeight: 0,
+      currencyCode,
+      date: GENESIS_BLOCK,
+      feeRateUsed: getFeeRateUsed(spendInfo),
+      isSend: true,
+      memos,
+      networkFees: [],
+      otherParams: {
+        engineMaxSpend: true,
+        hasPrivateKeys: opts.privateKeys != null
+      },
+      ourReceiveAddresses: [],
+      signedTx: '',
+      tokenId,
+      txid: 'maxspend',
+      walletId: this.walletId
+    }
+
+    // Tokens send their whole balance and pay the fee in the parent currency:
+    if (tokenId != null) {
+      const tokenBalance = this.getBalance({ tokenId })
+      if (lte(sub(tokenBalance, fixedAmount), '0')) {
+        throw new InsufficientFundsError({ tokenId })
+      }
+      const maxSpend: EdgeMaxSpendAddendum = destroy
+        ? {
+            isFullAmount: true,
+            followUp: {
+              spendInfo: {
+                tokenId: null,
+                spendTargets: [],
+                otherParams: { closeToken: tokenId }
+              },
+              releasesNativeAmount: '7'
+            }
+          }
+        : { isFullAmount: true }
+      return {
+        ...common,
+        maxSpend,
+        nativeAmount: sub('0', tokenBalance),
+        networkFee: '0',
+        parentNetworkFee: FAKE_FEE,
+        ...fakePluginTestConfig.maxSpendPatch
+      }
+    }
+
+    // The staked balance stands in for a reserve:
+    const balance = this.getBalance({ tokenId: null })
+    const reserve = String(this.state.stakedBalance)
+    if (destroy && reserve === '0') throw new DestroyNotSupportedError()
+    const spendable = destroy ? add(balance, reserve) : balance
+    const maxAmount = sub(sub(spendable, FAKE_FEE), fixedAmount)
+    if (lte(maxAmount, '0')) {
+      throw new InsufficientFundsError({ tokenId: null })
+    }
+    const maxSpend: EdgeMaxSpendAddendum =
+      destroy || reserve === '0'
+        ? { isFullAmount: true }
+        : {
+            isFullAmount: false,
+            additionalNativeAmount: reserve,
+            additionalCost: '0'
+          }
+    return {
+      ...common,
+      maxSpend,
+      nativeAmount: sub('0', spendable),
+      networkFee: FAKE_FEE,
+      ...fakePluginTestConfig.maxSpendPatch
+    }
   }
 }
 
@@ -566,7 +806,8 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
 }
 
 export function makeFakeCurrencyPlugin(
-  overrides: Partial<EdgeCurrencyInfo> = {}
+  overrides: Partial<EdgeCurrencyInfo> = {},
+  Engine: typeof FakeCurrencyEngine = FakeCurrencyEngine
 ): EdgeCurrencyPlugin {
   const currencyInfo: EdgeCurrencyInfo = { ...fakeCurrencyInfo, ...overrides }
 
@@ -605,7 +846,7 @@ export function makeFakeCurrencyPlugin(
       if (fakePluginTestConfig.engineGate != null) {
         await fakePluginTestConfig.engineGate
       }
-      return new FakeCurrencyEngine(walletInfo, opts, currencyInfo)
+      return new Engine(walletInfo, opts, currencyInfo)
     },
 
     makeCurrencyTools(): Promise<EdgeCurrencyTools> {
