@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- changed: Keep the wallet cache in the encrypted disklet.
+- changed: The first login after this update loads wallets the way a new device does.
+
 ## 2.55.1 (2026-11-14)
 
 - fixed: Android keyboard no longer stays open with no input focused after a text input closes.

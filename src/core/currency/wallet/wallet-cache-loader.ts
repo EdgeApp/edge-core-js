@@ -5,7 +5,6 @@ import {
   AccountCacheWallet
 } from '../../account/account-cleaners'
 import { ApiInput } from '../../root-pixie'
-import { makeLocalDisklet } from '../../storage/repo'
 import { WalletCacheSeed } from './wallet-cache-file'
 
 /**
@@ -109,9 +108,7 @@ async function readWalletCacheSeed(
     const accountState = ai.props.state.accounts[accountId]
     if (accountState == null) return
     cache = (
-      await loadAccountCache(
-        makeLocalDisklet(ai.props.io, accountState.accountWalletInfo.id)
-      )
+      await loadAccountCache(ai.props.io, accountState.accountWalletInfo)
     ).cache
   }
   const cached = cache?.wallets[walletId]

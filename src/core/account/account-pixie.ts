@@ -28,7 +28,6 @@ import {
 import { syncLogin } from '../login/login'
 import { waitForPlugins } from '../plugins/plugins-selectors'
 import { RootProps, toApiInput } from '../root-pixie'
-import { makeLocalDisklet } from '../storage/repo'
 import {
   addStorageWallet,
   SYNC_INTERVAL,
@@ -148,7 +147,9 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           // (their infos cannot be cached), this is today's boot,
           // unchanged:
           const { cache: accountCache } = await loadAccountCache(
-            makeLocalDisklet(ai.props.io, accountWalletInfo.id)
+            ai.props.io,
+            accountWalletInfo,
+            log
           )
 
           // Keep the parsed file for the session, so a wallet the bulk
@@ -560,16 +561,14 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
       }
 
       try {
-        const disklet = makeLocalDisklet(
-          input.props.io,
-          accountState.accountWalletInfo.id
-        )
+        const { io } = input.props
+        const { accountWalletInfo } = accountState
 
         // Resolve the starting slot once. A fresh session must not
         // overwrite the generation it booted from, or a kill during
         // this very first write would leave nothing intact:
         if (nextSlot == null) {
-          const existing = await loadAccountCache(disklet)
+          const existing = await loadAccountCache(io, accountWalletInfo)
           nextSlot = existing.nextSlot
           sequence = existing.cache?.sequence ?? 0
           lastWallets = existing.cache?.wallets ?? {}
@@ -586,7 +585,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           wallets
         }
         const startMs = Date.now()
-        nextSlot = await saveAccountCache(disklet, nextSlot, file)
+        nextSlot = await saveAccountCache(io, accountWalletInfo, nextSlot, file)
 
         // A wallet activated later this session seeds from the memo,
         // so it has to follow the disk. A wallet created after boot

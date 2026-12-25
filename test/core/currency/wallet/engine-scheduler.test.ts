@@ -1,10 +1,7 @@
 import { expect } from 'chai'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 
-import {
-  ACCOUNT_CACHE_FILES,
-  accountCacheSaverConfig
-} from '../../../../src/core/account/account-cache-file'
+import { accountCacheSaverConfig } from '../../../../src/core/account/account-cache-file'
 import {
   engineSchedulerConfig,
   getEngineScheduler
@@ -17,6 +14,7 @@ import {
   fakePluginTestConfig
 } from '../../../fake/fake-currency-plugin'
 import { fakeUser } from '../../../fake/fake-user'
+import { changeSealedWallets } from '../../account/account-cache-helpers'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
@@ -34,7 +32,8 @@ interface MultiWalletWorld {
 
 /**
  * Logs in once, pads the account out to at least `count` fakecoin
- * wallets, waits for their cache files to persist, and logs out.
+ * wallets, waits for the account cache saver to write their entries,
+ * and logs out.
  * The next login on the returned context is a warm start where every
  * wallet's engine startup enters the scheduler queue. The returned
  * ids cover EVERY wallet in the account (the fake user starts with
@@ -62,7 +61,8 @@ async function makeMultiWalletWorld(count: number): Promise<MultiWalletWorld> {
     walletIds.push(wallet.id)
   }
 
-  // Let the throttled saver persist each wallet's cache file:
+  // Let the throttled saver write every wallet's entry into the
+  // account cache:
   await snooze(SAVE_WAIT_MS)
   await account.logout()
 
@@ -199,16 +199,7 @@ describe('engine scheduler', function () {
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     await account.waitForAllWallets()
     await snooze(SAVE_WAIT_MS)
-    accountCacheSaverConfig.throttleMs = 5000
-    for (const path of ACCOUNT_CACHE_FILES) {
-      try {
-        const cache = JSON.parse(await account.localDisklet.getText(path))
-        await account.localDisklet.setText(
-          path,
-          JSON.stringify({ ...cache, wallets: {} })
-        )
-      } catch (error: unknown) {}
-    }
+    await changeSealedWallets(account, () => ({}))
     await account.logout()
     accountCacheSaverConfig.throttleMs = 50
 

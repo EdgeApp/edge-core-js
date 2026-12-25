@@ -5,6 +5,7 @@ import {
   ACCOUNT_CACHE_FILES,
   accountCacheSaverConfig
 } from '../../../../src/core/account/account-cache-file'
+import { AccountCacheWallet } from '../../../../src/core/account/account-cleaners'
 import { walletCacheLoaderHooks } from '../../../../src/core/currency/wallet/wallet-cache-loader'
 import { fakeWorldTestConfig } from '../../../../src/core/fake/fake-world'
 import {
@@ -24,8 +25,13 @@ import {
 } from '../../../fake/fake-currency-plugin'
 import { fakeUser } from '../../../fake/fake-user'
 import {
+  changeSealedWallets,
+  makeCacheTestDisklet,
+  makePlainAccountSlot,
   makePlainPublicKeyFile,
-  makePlainWalletCacheFile
+  makePlainWalletCacheFile,
+  readAccountCache,
+  stopCacheSaves
 } from '../../account/account-cache-helpers'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
@@ -75,25 +81,6 @@ async function makeCachedWorld(): Promise<CachedWorld> {
   return { context, walletId: walletInfo.id, world }
 }
 
-/**
- * Returns the newest readable account-cache slot as raw text. The
- * cache alternates between two slots, so a test that wants to inspect
- * what was actually written has to pick the current generation.
- */
-async function readAccountCache(account: EdgeAccount): Promise<any> {
-  let best: any
-  for (const path of ACCOUNT_CACHE_FILES) {
-    try {
-      const parsed = JSON.parse(await account.localDisklet.getText(path))
-      if (best == null || (parsed.sequence ?? 0) > (best.sequence ?? 0)) {
-        best = parsed
-      }
-    } catch (error: unknown) {}
-  }
-  if (best == null) throw new Error('No readable account cache')
-  return best
-}
-
 describe('wallet cache', function () {
   beforeEach(function () {
     fakePluginTestConfig.engineGate = undefined
@@ -101,6 +88,7 @@ describe('wallet cache', function () {
     fakePluginTestConfig.omitEngineOtherMethods = undefined
     fakePluginTestConfig.onEngineKill = undefined
     fakePluginTestConfig.onEngineCreate = undefined
+    fakePluginTestConfig.onDisplayPublicKey = undefined
     fakePluginTestConfig.builtinTokensGate = undefined
     fakePluginTestConfig.publicKeyCheckGate = undefined
     fakePluginTestConfig.omitCheckPublicKey = undefined
@@ -120,6 +108,7 @@ describe('wallet cache', function () {
     fakePluginTestConfig.omitEngineOtherMethods = undefined
     fakePluginTestConfig.onEngineKill = undefined
     fakePluginTestConfig.onEngineCreate = undefined
+    fakePluginTestConfig.onDisplayPublicKey = undefined
     fakePluginTestConfig.builtinTokensGate = undefined
     fakePluginTestConfig.publicKeyCheckGate = undefined
     fakePluginTestConfig.omitCheckPublicKey = undefined
@@ -728,10 +717,13 @@ describe('wallet cache', function () {
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     await account.waitForCurrencyWallet(walletId)
     await snooze(SAVE_WAIT_MS)
+    await stopCacheSaves()
+    const cacheDisklet = await makeCacheTestDisklet(account)
     for (const path of ACCOUNT_CACHE_FILES) {
-      await account.localDisklet.setText(path, '{ "version": 99 }')
+      await cacheDisklet.setText(path, '{ "version": 99 }')
     }
     await account.logout()
+    accountCacheSaverConfig.throttleMs = 50
 
     // A corrupt file means the cold path runs:
     const { gate, release } = createEngineGate()
@@ -1200,19 +1192,13 @@ describe('wallet cache', function () {
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     const wallet = await account.waitForCurrencyWallet(walletId)
     await snooze(SAVE_WAIT_MS)
-    accountCacheSaverConfig.throttleMs = 5000
-    await snooze(SAVE_WAIT_MS)
-    for (const path of ACCOUNT_CACHE_FILES) {
-      const file = JSON.parse(await account.localDisklet.getText(path))
-      const wallets: { [id: string]: unknown } = {}
-      for (const id of Object.keys(file.wallets)) {
-        if (id !== walletId) wallets[id] = file.wallets[id]
+    await changeSealedWallets(account, wallets => {
+      const out: { [id: string]: AccountCacheWallet } = {}
+      for (const id of Object.keys(wallets)) {
+        if (id !== walletId) out[id] = wallets[id]
       }
-      await account.localDisklet.setText(
-        path,
-        JSON.stringify({ ...file, wallets })
-      )
-    }
+      return out
+    })
     await wallet.localDisklet.setText(
       'publicKey.json',
       makePlainPublicKeyFile(walletId)
@@ -1249,32 +1235,149 @@ describe('wallet cache', function () {
     await account2.logout()
   })
 
-  it('derives the public keys of a wallet whose cached entry holds none', async function () {
+  it('ignores plain 2.55.1 account cache slots on the first login after the update', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+
+    // Replace the cache with the plain slots 2.55.1 wrote, holding
+    // values the engine would never produce:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await stopCacheSaves()
+    for (const path of ACCOUNT_CACHE_FILES) {
+      await account.localDisklet.delete(path)
+    }
+    const plainSlot = makePlainAccountSlot(account, walletId)
+    await account.localDisklet.setText('accountCache.json', plainSlot)
+    await account.localDisklet.setText('accountCache.2.json', plainSlot)
+    await account.logout()
+    accountCacheSaverConfig.throttleMs = 50
+
+    // Nothing is seeded from the plain slots, so the wallet cannot
+    // emit while its engine and the account's file loads are held:
+    const engineKeys: object[] = []
+    fakePluginTestConfig.onEngineCreate = (id, walletInfo) => {
+      if (id === walletId) engineKeys.push(walletInfo.keys)
+    }
+    const { gate, release } = createEngineGate()
+    fakePluginTestConfig.engineGate = gate
+    const { gate: tokensGate, release: releaseTokens } = createEngineGate()
+    fakePluginTestConfig.builtinTokensGate = tokensGate
+    let earlyAccount: EdgeAccount | undefined
+    const loginPromise = context
+      .loginWithPIN(fakeUser.username, fakeUser.pin)
+      .then(account2 => {
+        earlyAccount = account2
+        return account2
+      })
+    await snooze(RACE_WAIT_MS)
+    expect(earlyAccount?.currencyWallets[walletId]).equals(undefined)
+
+    // Once released, every value is the engine's or the synced one:
+    releaseTokens()
+    release()
+    const account2 = await loginPromise
+    const wallet2 = await account2.waitForCurrencyWallet(walletId)
+    expect(engineKeys).deep.equals([{ fakeAddress: 'FakePublicAddress' }])
+    const addresses = await wallet2.getAddresses({ tokenId: null })
+    expect(addresses[0].publicAddress).equals('fakesegwit')
+    expect(addresses.map(row => row.publicAddress)).not.includes('PlainAddress')
+    await snooze(SAVE_WAIT_MS)
+    expect(wallet2.balanceMap.get(null)).equals('12345')
+    expect(wallet2.name).equals('Cached Name')
+    expect(wallet2.enabledTokenIds).deep.equals(['badf00d5'])
+
+    // The saver seals what the engine derived:
+    const cache = await readAccountCache(account2)
+    expect(cache.wallets[walletId].walletInfo.keys).deep.equals({
+      fakeAddress: 'FakePublicAddress'
+    })
+    await account2.logout()
+  })
+
+  it('answers key calls and starts the engine with the sealed public keys', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+
+    // Archive the other wallet, then give every sealed entry keys the
+    // wallets' private keys do not derive:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account.waitForCurrencyWallet(walletId)
+    const [archivedId] = account.activeWalletIds.filter(id => id !== walletId)
+    await account.changeWalletStates({ [archivedId]: { archived: true } })
+    await snooze(SAVE_WAIT_MS)
+    await changeSealedWallets(account, wallets => {
+      const out: { [id: string]: AccountCacheWallet } = {}
+      for (const id of Object.keys(wallets)) {
+        const { walletInfo } = wallets[id]
+        out[id] = {
+          ...wallets[id],
+          walletInfo: { ...walletInfo, keys: { fakeAddress: 'SealedKey' } }
+        }
+      }
+      return out
+    })
+    expect(Object.keys((await readAccountCache(account)).wallets)).includes(
+      archivedId
+    )
+    await account.logout()
+    accountCacheSaverConfig.throttleMs = 50
+
+    const engineKeys: object[] = []
+    fakePluginTestConfig.onEngineCreate = (id, walletInfo) => {
+      if (id === walletId) engineKeys.push(walletInfo.keys)
+    }
+    const displayKeys: object[] = []
+    fakePluginTestConfig.onDisplayPublicKey = info => {
+      displayKeys.push(info.keys)
+    }
+    const { gate, release } = createEngineGate()
+    fakePluginTestConfig.engineGate = gate
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet2 = await account2.waitForCurrencyWallet(walletId)
+
+    // The loaded wallet answers with its sealed keys. The archived one
+    // has nothing loaded, so it derives:
+    expect(await account2.getRawPublicKey(walletId)).deep.equals({
+      fakeAddress: 'SealedKey'
+    })
+    expect(await account2.getRawPublicKey(archivedId)).deep.equals({
+      fakeAddress: 'FakePublicAddress'
+    })
+    expect(await account2.getDisplayPublicKey(walletId)).equals('xpub')
+    expect(await account2.getDisplayPublicKey(archivedId)).equals('xpub')
+    expect(displayKeys).deep.equals([
+      { fakeAddress: 'SealedKey' },
+      { fakeAddress: 'FakePublicAddress' }
+    ])
+
+    // The engine starts with the sealed keys, not derived ones:
+    release()
+    await waitForOtherMethods(wallet2)
+    expect(engineKeys).deep.equals([{ fakeAddress: 'SealedKey' }])
+    await account2.logout()
+  })
+
+  it('derives the public keys of a wallet whose sealed entry holds none', async function () {
     this.timeout(15000)
     const { context, walletId } = await makeCachedWorld()
 
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     await account.waitForCurrencyWallet(walletId)
     await snooze(SAVE_WAIT_MS)
-    accountCacheSaverConfig.throttleMs = 5000
-    await snooze(SAVE_WAIT_MS)
-    for (const path of ACCOUNT_CACHE_FILES) {
-      const file = JSON.parse(await account.localDisklet.getText(path))
-      const entry = file.wallets[walletId]
-      const wallets = {
-        ...file.wallets,
-        [walletId]: { ...entry, walletInfo: { ...entry.walletInfo, keys: {} } }
+    await changeSealedWallets(account, wallets => ({
+      ...wallets,
+      [walletId]: {
+        ...wallets[walletId],
+        walletInfo: { ...wallets[walletId].walletInfo, keys: {} }
       }
-      await account.localDisklet.setText(
-        path,
-        JSON.stringify({ ...file, wallets })
-      )
-    }
+    }))
     await account.logout()
     accountCacheSaverConfig.throttleMs = 50
 
     // With no checkPublicKey to reject the empty keys, the engine still
-    // starts with derived keys, and the saver writes those:
+    // starts with derived keys, and the saver seals those:
     fakePluginTestConfig.omitCheckPublicKey = true
     const engineKeys: object[] = []
     fakePluginTestConfig.onEngineCreate = (id, walletInfo) => {

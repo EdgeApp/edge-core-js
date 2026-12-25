@@ -108,13 +108,17 @@ export const asCustomTokensFile = asObject({
 })
 
 /**
- * Cached account boot state, stored on the account's local disklet.
+ * Cached account boot state, sealed in the account's local folder
+ * under the account cache key (see `makeAccountCacheDisklet`).
  * This is what the deferred account file loads would produce,
  * so wallet pixies can start before the account repo syncs.
  * Values are last-known and explicitly allowed to be stale;
  * the authoritative loads overwrite them within seconds.
- * Never contains private key material: wallet keys stay in the
- * encrypted login stash, which is already in memory at login.
+ * Never contains spending keys: wallet private keys stay in the
+ * encrypted login stash, which is already in memory at login. Each
+ * wallet entry holds that wallet's public info, which for some chains
+ * includes viewing keys (the Monero private view key, the Zcash and
+ * Pirate Chain viewing keys).
  * Plugin settings are deliberately excluded: unlike wallet states
  * and token definitions, they can hold credentials (custom node
  * auth, API keys), which must never leave the encrypted repo.
@@ -144,8 +148,8 @@ export interface AccountCacheFile {
 
   /**
    * Increases on every write. Two slots hold alternating generations,
-   * so the reader can take the newest one that still parses; see
-   * `loadAccountCache`.
+   * so the reader can take the newest one that still decrypts and
+   * parses; see `loadAccountCache`.
    */
   sequence: number
 }
