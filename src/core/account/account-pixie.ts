@@ -20,7 +20,6 @@ import {
 import { makePeriodicTask } from '../../util/periodic-task'
 import { snooze } from '../../util/snooze'
 import {
-  bulkLoadWalletCaches,
   forgetAccountCache,
   rememberAccountCache,
   seedWalletCachesFromAccount,
@@ -174,18 +173,12 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
               walletCacheLoaderHooks.onAccountSeed(accountId)
             }
 
-            // Seed every wallet's cache in one dispatch. The current
-            // schema carries them all in the file just read, so the
-            // warm path touches no further disk. A file written by an
-            // older version has none, so those wallets come from
-            // their own files this once, and the saver then folds
-            // them into the consolidated file:
-            const cachedWallets = Object.keys(accountCache.wallets)
-            if (cachedWallets.length > 0) {
-              seedWalletCachesFromAccount(ai, accountId, accountCache.wallets)
-            } else {
-              await bulkLoadWalletCaches(ai, accountId)
-            }
+            // Seed every wallet's cache in one dispatch. The file just
+            // read carries them all, so the warm path touches no
+            // further disk. A wallet with no entry boots cold, and the
+            // dispatch lands even with no seeds, since the wallet
+            // pixies hold for it:
+            seedWalletCachesFromAccount(ai, accountId, accountCache.wallets)
 
             // The GUI already has the account, so retry transient
             // failures instead of leaving the session half-loaded
@@ -367,7 +360,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
   /**
    * Watches the account's cache-relevant Redux state and persists it
-   * to `accountCache.json`, so the next login can start its wallets
+   * to the account cache file, so the next login can start its wallets
    * before the account repo loads. Writes are throttled (trailing
    * edge), never happen after logout, and stop after 3 consecutive
    * failures to avoid log spam. The dirty set deliberately includes
@@ -468,9 +461,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
     /**
      * Collects every active wallet's cache-relevant Redux state.
-     * This is the whole point of the consolidated file: one writer
-     * for the entire account, instead of one throttled writer per
-     * wallet all racing for the same bridge.
+     * One file holds the entire account, so one writer serves every
+     * wallet instead of each racing for the same bridge.
      */
     function collectWallets(): {
       [walletId: string]: AccountCacheWallet
@@ -479,11 +471,11 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
       // Start from what the file already holds, so a wallet that is
       // archived (or simply not running this session) keeps its cached
-      // boot state, the way its own file used to just sit on disk.
-      // Entries for wallets the account no longer has are dropped, so
-      // this cannot grow without bound. The wallet list is the test,
-      // not `walletStates`, which only lists wallets with an explicit
-      // state and would drop a plain wallet that is merely not loaded:
+      // boot state. Entries for wallets the account no longer has are
+      // dropped, so this cannot grow without bound. The wallet list is
+      // the test, not `walletStates`, which only lists wallets with an
+      // explicit state and would drop a plain wallet that is merely not
+      // loaded:
       const wallets: { [walletId: string]: AccountCacheWallet } = {}
       for (const walletId of Object.keys(lastWallets)) {
         if (accountState.walletInfos[walletId] == null) continue
@@ -497,10 +489,10 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
         // Skip a wallet that has not finished loading its
         // authoritative files, so a cold start never caches
-        // placeholder values (the per-wallet saver's old guard). The
-        // token-file flag is the sticky one, so a resync, which clears
-        // `tokenFileLoaded` but keeps the enabled list, does not
-        // freeze this wallet's entry for the rest of the session:
+        // placeholder values. The token-file flag is the sticky one,
+        // so a resync, which clears `tokenFileLoaded` but keeps the
+        // enabled list, does not freeze this wallet's entry for the
+        // rest of the session:
         const {
           fiatLoaded,
           nameLoaded,

@@ -1,11 +1,7 @@
 import { Disklet } from 'disklet'
 
 import { makeJsonFile } from '../../util/file-helpers'
-import {
-  AccountCacheFile,
-  asAccountCacheFile,
-  asStoredAccountCacheFile
-} from './account-cleaners'
+import { AccountCacheFile, asAccountCacheFile } from './account-cleaners'
 
 /**
  * Cached account boot state, stored on the account's local disklet.
@@ -22,10 +18,7 @@ import {
  * this only earns its keep on Android.)
  */
 export const ACCOUNT_CACHE_FILES = ['accountCache.json', 'accountCache.2.json']
-export const accountCacheFile = {
-  load: makeJsonFile(asStoredAccountCacheFile).load,
-  save: makeJsonFile(asAccountCacheFile).save
-}
+export const accountCacheFile = makeJsonFile(asAccountCacheFile)
 
 /**
  * Tuning for the account boot-state cache saver.

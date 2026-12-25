@@ -13,6 +13,7 @@ import { snooze } from '../../../src/util/snooze'
 import { expectRejection } from '../../expect-rejection'
 import { fakePluginTestConfig } from '../../fake/fake-currency-plugin'
 import { fakeUser } from '../../fake/fake-user'
+import { localPath, makePlainPublicKeyFile } from './account-cache-helpers'
 
 const plugins = { fakecoin: true, tulipcoin: true }
 const contextOptions = { apiKey: '', appId: '', plugins }
@@ -192,6 +193,34 @@ describe('account', function () {
     })
     expect(await account.getDisplayPrivateKey(walletId)).deep.equals('xpriv')
     expect(await account.getDisplayPublicKey(walletId)).deep.equals('xpub')
+  })
+
+  it('getRawPublicKey ignores publicKey.json', async function () {
+    const { account, walletIds } = await loginWithPublicKeyFiles()
+    for (const id of walletIds) {
+      expect(await account.getRawPublicKey(id)).deep.equals({
+        fakeAddress: 'FakePublicAddress'
+      })
+    }
+  })
+
+  it('getDisplayPublicKey ignores publicKey.json', async function () {
+    const { account, walletIds } = await loginWithPublicKeyFiles()
+    const displayKeys: object[] = []
+    fakePluginTestConfig.onDisplayPublicKey = info => {
+      displayKeys.push(info.keys)
+    }
+    try {
+      for (const id of walletIds) {
+        expect(await account.getDisplayPublicKey(id)).equals('xpub')
+      }
+    } finally {
+      fakePluginTestConfig.onDisplayPublicKey = undefined
+    }
+    expect(displayKeys).deep.equals([
+      { fakeAddress: 'FakePublicAddress' },
+      { fakeAddress: 'FakePublicAddress' }
+    ])
   })
 
   it('parses a URI without a wallet', async function () {
@@ -615,3 +644,31 @@ describe('account', function () {
     ])
   })
 })
+
+/**
+ * Logs the fake user in on a device where both fakecoin wallets have a
+ * `publicKey.json` in their own folders, holding keys their private
+ * keys do not derive. The first wallet stays loaded, and the second
+ * is archived.
+ */
+async function loginWithPublicKeyFiles(): Promise<{
+  account: EdgeAccount
+  walletIds: string[]
+}> {
+  const walletIds = [
+    'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54=',
+    '3ZR9nMKd0vpZgEcSbehoBsLoLlFWMJhBbsxTs/d/jqA='
+  ]
+  const extraFiles: { [path: string]: string } = {}
+  for (const id of walletIds) {
+    extraFiles[localPath(id, 'publicKey.json')] = makePlainPublicKeyFile(id)
+  }
+
+  const world = await makeFakeEdgeWorld([fakeUser], quiet)
+  const context = await world.makeEdgeContext({ ...contextOptions, extraFiles })
+  const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+  const [activeId, archivedId] = walletIds
+  await account.changeWalletStates({ [archivedId]: { archived: true } })
+  await account.waitForCurrencyWallet(activeId)
+  return { account, walletIds }
+}

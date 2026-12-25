@@ -79,10 +79,24 @@ export interface FakePluginTestConfig {
   publicKeyCheckGate?: Promise<void>
 
   /**
-   * If set, receives each wallet id as its `makeCurrencyEngine` call
-   * begins (before any gate), so tests can observe creation order.
+   * If set, the tools have no `checkPublicKey`, like a plugin that
+   * never asks to re-derive its public keys, so cached keys are kept
+   * unless they are empty.
    */
-  onEngineCreate?: (walletId: string) => void
+  omitCheckPublicKey?: boolean
+
+  /**
+   * If set, receives each wallet id and the public wallet info handed
+   * to `makeCurrencyEngine` as the call begins (before any gate), so
+   * tests can observe creation order and the keys each engine got.
+   */
+  onEngineCreate?: (walletId: string, walletInfo: EdgeWalletInfo) => void
+
+  /**
+   * If set, receives the public wallet info each
+   * `tools.getDisplayPublicKey` call is given.
+   */
+  onDisplayPublicKey?: (publicWalletInfo: EdgeWalletInfo) => void
 
   /**
    * If set, engine creation for this one wallet id fails before any
@@ -124,7 +138,9 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   omitEngineOtherMethods: undefined,
   legacyTokenPlugin: undefined,
   publicKeyCheckGate: undefined,
+  omitCheckPublicKey: undefined,
   onEngineCreate: undefined,
+  onDisplayPublicKey: undefined,
   failEngineFor: undefined,
   onEngineKill: undefined,
   onEngineCallbacks: undefined,
@@ -501,11 +517,17 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
     return Promise.resolve({ fakeKey: 'FakePrivateKey' })
   }
 
-  async checkPublicKey(publicKey: JsonObject): Promise<boolean> {
-    if (fakePluginTestConfig.publicKeyCheckGate != null) {
-      await fakePluginTestConfig.publicKeyCheckGate
+  // Absent when a test models a plugin with no public key check:
+  get checkPublicKey():
+    | ((publicKey: JsonObject) => Promise<boolean>)
+    | undefined {
+    if (fakePluginTestConfig.omitCheckPublicKey === true) return
+    return async (publicKey: JsonObject): Promise<boolean> => {
+      if (fakePluginTestConfig.publicKeyCheckGate != null) {
+        await fakePluginTestConfig.publicKeyCheckGate
+      }
+      return true
     }
-    return true
   }
 
   async derivePublicKey(privateWalletInfo: EdgeWalletInfo): Promise<object> {
@@ -527,9 +549,10 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
     return 'xpriv'
   }
 
-  async getDisplayPublicKey(
-    privateWalletInfo: EdgeWalletInfo
-  ): Promise<string> {
+  async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
+    if (fakePluginTestConfig.onDisplayPublicKey != null) {
+      fakePluginTestConfig.onDisplayPublicKey(publicWalletInfo)
+    }
     return 'xpub'
   }
 
@@ -594,7 +617,7 @@ export function makeFakeCurrencyPlugin(
       opts: EdgeCurrencyEngineOptions
     ): Promise<EdgeCurrencyEngine> {
       if (fakePluginTestConfig.onEngineCreate != null) {
-        fakePluginTestConfig.onEngineCreate(walletInfo.id)
+        fakePluginTestConfig.onEngineCreate(walletInfo.id, walletInfo)
       }
       if (fakePluginTestConfig.onEngineCallbacks != null) {
         fakePluginTestConfig.onEngineCallbacks(walletInfo.id, opts.callbacks)

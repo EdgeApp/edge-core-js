@@ -9,6 +9,7 @@ import {
   engineSchedulerConfig,
   getEngineScheduler
 } from '../../../../src/core/currency/wallet/engine-scheduler'
+import { walletCacheLoaderHooks } from '../../../../src/core/currency/wallet/wallet-cache-loader'
 import { EdgeContext, makeFakeEdgeWorld } from '../../../../src/index'
 import { snooze } from '../../../../src/util/snooze'
 import {
@@ -86,12 +87,14 @@ describe('engine scheduler', function () {
   beforeEach(function () {
     fakePluginTestConfig.engineGate = undefined
     fakePluginTestConfig.onEngineCreate = undefined
+    walletCacheLoaderHooks.onBulkSeed = undefined
     accountCacheSaverConfig.throttleMs = 50
   })
 
   afterEach(function () {
     fakePluginTestConfig.engineGate = undefined
     fakePluginTestConfig.onEngineCreate = undefined
+    walletCacheLoaderHooks.onBulkSeed = undefined
     accountCacheSaverConfig.throttleMs = 5000
     engineSchedulerConfig.concurrency = 8
     engineSchedulerConfig.slotTimeoutMs = 30000
@@ -214,12 +217,18 @@ describe('engine scheduler', function () {
     fakePluginTestConfig.onEngineCreate = walletId => created.push(walletId)
     const { gate, release } = createEngineGate()
     fakePluginTestConfig.engineGate = gate
+    const bulkSeeds: string[][] = []
+    walletCacheLoaderHooks.onBulkSeed = ids => bulkSeeds.push(ids)
 
     // Cold wallets cannot emit until their startup work runs,
     // so they bypass the queue: every creation begins even though
     // the single queue slot never opens:
     const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     await pollUntil(() => created.length === walletIds.length)
+
+    // The cache hit still seeds once, with no wallets, so the wallet
+    // pixies stop holding at boot rather than when the keys load:
+    expect(bulkSeeds).deep.equals([[]])
 
     release()
     await account2.waitForAllWallets()

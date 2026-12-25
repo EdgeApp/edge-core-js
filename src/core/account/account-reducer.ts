@@ -556,18 +556,18 @@ const accountInner = buildReducer<AccountState, RootAction, AccountNext>({
   bulkWalletSeedPending(state = false, action): boolean {
     switch (action.type) {
       case 'ACCOUNT_CACHE_LOADED':
-        // The account pixie's bulk loader is about to read every
-        // wallet's cache files and seed them in a single dispatch;
-        // wallet pixies hold their own fallback reads until then:
+        // The account pixie is about to seed every wallet from the
+        // account cache file in a single dispatch; wallet pixies
+        // hold their own fallback lookups until then:
         return true
 
       case 'CURRENCY_WALLETS_CACHE_LOADED':
         return false
 
       case 'ACCOUNT_KEYS_LOADED':
-        // Backstop: if the bulk loader somehow died, the authoritative
-        // load unwedges the wallet pixies (they fall back to their own
-        // reads):
+        // Backstop: if the bulk seed somehow never came, the
+        // authoritative load unwedges the wallet pixies (they fall
+        // back to their own lookups):
         return false
 
       case 'ACCOUNT_LOAD_FAILED':

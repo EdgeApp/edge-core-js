@@ -43,8 +43,8 @@ interface AccountCachedWorld {
 
 /**
  * Logs in once (a cold start), decorates the account with
- * recognizable values, waits for the account and wallet cache savers
- * to persist them, and logs out. The returned context has a warm
+ * recognizable values, waits for the account cache saver to persist
+ * them, and logs out. The returned context has a warm
  * account cache on disk, so the next login seeds from it.
  * The fake user starts with two fakecoin wallets; pass `archiveSecond`
  * to archive the second one, so cached wallet states are observable.
@@ -73,8 +73,8 @@ async function makeAccountCachedWorld(
     networkLocation: { contractAddress: '0xCACHED' }
   })
 
-  // Let both wallets' cache files persist before any archiving,
-  // so archived wallets still have a cache to seed from later:
+  // Let both wallets' account cache entries persist before any
+  // archiving, so archived wallets still have an entry to seed from:
   await snooze(SAVE_WAIT_MS)
 
   if (archiveSecond) {
@@ -577,6 +577,51 @@ describe('account cache', function () {
     expect(account3.activeWalletIds.length).equals(2)
     release3()
     await account3.logout()
+  })
+
+  it('boots cold from a version-1 account cache file', async function () {
+    this.timeout(15000)
+    const { context } = await makeAccountCachedWorld()
+
+    // Replace both slots with the version-1 shape, which has no
+    // wallet table and no sequence, but valid wallet states and tokens:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await snooze(SAVE_WAIT_MS)
+    accountCacheSaverConfig.throttleMs = 5000
+    await snooze(SAVE_WAIT_MS)
+    const cache = await readAccountCache(account)
+    for (const path of ACCOUNT_CACHE_FILES) {
+      await account.localDisklet.setText(
+        path,
+        JSON.stringify({
+          version: 1,
+          customTokens: cache.customTokens,
+          legacyWallets: false,
+          walletStates: cache.walletStates,
+          configOtherMethodNames: cache.configOtherMethodNames
+        })
+      )
+    }
+    await account.logout()
+    accountCacheSaverConfig.throttleMs = 50
+
+    // The cold path runs, so a gated login blocks:
+    const { gate, release } = createEngineGate()
+    fakePluginTestConfig.builtinTokensGate = gate
+    let settled = false
+    const loginPromise = context
+      .loginWithPIN(fakeUser.username, fakeUser.pin)
+      .then(account2 => {
+        settled = true
+        return account2
+      })
+    await snooze(RACE_WAIT_MS)
+    expect(settled).equals(false)
+
+    release()
+    const account2 = await loginPromise
+    expect(account2.activeWalletIds.length).equals(2)
+    await account2.logout()
   })
 })
 

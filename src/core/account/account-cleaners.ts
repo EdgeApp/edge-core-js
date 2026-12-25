@@ -136,10 +136,9 @@ export interface AccountCacheFile {
   configOtherMethodNames: EdgePluginMap<string[]>
 
   /**
-   * Every active wallet's cached boot state, keyed by wallet id.
-   * This absorbs what used to live in each wallet's own
-   * `publicKey.json` + `walletCache.json` pair, so a warm boot reads
-   * one file for the whole account instead of two per wallet.
+   * Every wallet's cached boot state, keyed by wallet id, so a warm
+   * boot reads one file for the whole account. A wallet with no entry
+   * boots cold and derives its public keys.
    */
   wallets: { [walletId: string]: AccountCacheWallet }
 
@@ -153,8 +152,8 @@ export interface AccountCacheFile {
 
 /**
  * One wallet's cached boot state inside the account cache file:
- * the public keys that were in `publicKey.json` plus the UI state
- * that was in `walletCache.json`.
+ * its public keys plus the UI state the wallet list shows before
+ * the engine exists.
  */
 export interface AccountCacheWallet {
   walletInfo: { id: string; keys: object; type: string }
@@ -228,28 +227,3 @@ export const asAccountCacheFile: Cleaner<AccountCacheFile> = asObject({
   configOtherMethodNames: asOptional(asObject(asArray(asString)), () => ({})),
   wallets: asObject(asAccountCacheWallet)
 })
-
-const asAccountCacheFileV1 = asObject({
-  version: asValue(1),
-  customTokens: asObject(asObject(asEdgeToken)),
-  legacyWallets: asOptional(asBoolean, false),
-  walletStates: asObject(asEdgeWalletState),
-  configOtherMethodNames: asOptional(asObject(asArray(asString)), () => ({}))
-})
-
-/**
- * Read-side cleaner: upgrades a version-1 file instead of falling
- * through to a cold boot. A version-1 file predates the consolidated
- * wallet table, so its wallets are still in their own per-wallet
- * files, which `bulkLoadWalletCaches` reads once before this file is
- * rewritten in the current schema. Writes always use
- * `asAccountCacheFile`.
- */
-export const asStoredAccountCacheFile: Cleaner<AccountCacheFile> = raw => {
-  try {
-    return asAccountCacheFile(raw)
-  } catch (error: unknown) {
-    const clean = asAccountCacheFileV1(raw)
-    return { ...clean, version: 2, sequence: 0, wallets: {} }
-  }
-}
