@@ -36,6 +36,7 @@ import {
 import { makeAccountApi } from './account-api'
 import {
   accountCacheSaverConfig,
+  deletePlainCacheFiles,
   loadAccountCache,
   saveAccountCache
 } from './account-cache-file'
@@ -133,6 +134,39 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           log.warn('Login: loaded files')
         }
 
+        // Removes the plain cache files earlier versions wrote, in the
+        // background. A logout mid-pass does not stop the deletes (the
+        // files belong to the device, not the session), but the result
+        // is only recorded while the account is still logged in. The
+        // per-wallet names only ever lived in currency wallet folders,
+        // so the account repos' folders, which the app reads and
+        // writes, are left alone:
+        function startPlainFilePass(): void {
+          const state = ai.props.state.accounts[accountId]
+          if (state == null) return
+          deletePlainCacheFiles(
+            ai.props.io,
+            log,
+            accountWalletInfo,
+            state.allWalletInfosFull
+              .filter(info => info.type.startsWith('wallet:'))
+              .map(info => info.id),
+            state.plainCacheFilesDeleted
+          )
+            .then(done => {
+              // Dispatch only when the flag changes. A recorded pass
+              // already set it at boot:
+              const current = ai.props.state.accounts[accountId]
+              if (!done || current == null) return
+              if (current.plainCacheFilesDeleted) return
+              input.props.dispatch({
+                type: 'ACCOUNT_PLAIN_CACHE_FILES_DELETED',
+                payload: { accountId }
+              })
+            })
+            .catch((error: unknown) => input.props.onError(error))
+        }
+
         let emitted = false
         try {
           // Wait for the currency plugins (should already be loaded by now):
@@ -156,6 +190,16 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           // seed misses looks its entry up here instead of re-reading
           // both slots:
           rememberAccountCache(accountId, accountCache)
+
+          // Any slot that opened says whether a plain-file pass has
+          // completed for this account on this device, even one that
+          // sends the boot cold:
+          if (accountCache?.plainFilesDeleted === true) {
+            input.props.dispatch({
+              type: 'ACCOUNT_PLAIN_CACHE_FILES_DELETED',
+              payload: { accountId }
+            })
+          }
 
           if (accountCache != null && !accountCache.legacyWallets) {
             input.props.dispatch({
@@ -216,6 +260,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
               }
             }
             log.warn('Login: complete')
+            startPlainFilePass()
             return await stopUpdates
           }
 
@@ -224,6 +269,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           // Create the API object:
           input.onOutput(makeAccountApi(ai, accountId))
           log.warn('Login: complete')
+          startPlainFilePass()
         } catch (error: unknown) {
           // The account may have logged out while we were loading:
           if (ai.props.state.accounts[accountId] == null) {
@@ -366,13 +412,16 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
    * edge), never happen after logout, and stop after 3 consecutive
    * failures to avoid log spam. The dirty set deliberately includes
    * account-level `customTokens`: a saver that misses those wipes
-   * custom tokens on the next warm login.
+   * custom tokens on the next warm login. It also includes
+   * `plainCacheFilesDeleted`, so the save after a completed plain-file
+   * pass records it and later logins skip the pass.
    */
   cacheSaver(input: AccountInput) {
     interface CacheSnapshot {
       currencyWalletIds: string[]
       customTokens: EdgePluginMap<EdgeTokenMap>
       legacyWalletInfos: EdgeWalletInfo[]
+      plainCacheFilesDeleted: boolean
       walletStates: EdgeWalletStates
 
       /**
@@ -536,6 +585,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         currencyWalletIds: accountState.currencyWalletIds,
         customTokens: accountState.customTokens,
         legacyWalletInfos: accountState.legacyWalletInfos,
+        plainCacheFilesDeleted: accountState.plainCacheFilesDeleted,
         walletStates: accountState.walletStates,
         walletStamp: pendingStamp
       }
@@ -582,7 +632,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           legacyWallets,
           walletStates: snapshot.walletStates,
           configOtherMethodNames,
-          wallets
+          wallets,
+          plainFilesDeleted: snapshot.plainCacheFilesDeleted
         }
         const startMs = Date.now()
         nextSlot = await saveAccountCache(io, accountWalletInfo, nextSlot, file)
@@ -639,6 +690,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           lastSaved.currencyWalletIds === accountState.currencyWalletIds &&
           lastSaved.customTokens === accountState.customTokens &&
           lastSaved.legacyWalletInfos === accountState.legacyWalletInfos &&
+          lastSaved.plainCacheFilesDeleted ===
+            accountState.plainCacheFilesDeleted &&
           lastSaved.walletStates === accountState.walletStates &&
           sameStamp(lastSaved.walletStamp, walletStamp)
         ) {

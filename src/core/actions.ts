@@ -126,6 +126,15 @@ export type RootAction =
       }
     }
   | {
+      // A plain-file pass has completed for this account on this
+      // device: either the sealed cache records one, or one just
+      // finished.
+      type: 'ACCOUNT_PLAIN_CACHE_FILES_DELETED'
+      payload: {
+        accountId: string
+      }
+    }
+  | {
       // Fired when somebody changes the currency settings for a plugin.
       type: 'ACCOUNT_PLUGIN_SETTINGS_CHANGED'
       payload: {

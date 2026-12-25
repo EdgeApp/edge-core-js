@@ -31,14 +31,12 @@ import {
   makePlainPublicKeyFile,
   makePlainWalletCacheFile,
   readAccountCache,
+  SAVE_WAIT_MS,
   stopCacheSaves
 } from '../../account/account-cache-helpers'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
-
-// Generous wait for the throttled cache saver (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
 
 // Short wait to prove something has *not* happened:
 const RACE_WAIT_MS = 150

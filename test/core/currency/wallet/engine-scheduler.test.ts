@@ -14,13 +14,15 @@ import {
   fakePluginTestConfig
 } from '../../../fake/fake-currency-plugin'
 import { fakeUser } from '../../../fake/fake-user'
-import { changeSealedWallets } from '../../account/account-cache-helpers'
+import {
+  changeSealedWallets,
+  pollUntil,
+  SAVE_WAIT_MS,
+  sorted
+} from '../../account/account-cache-helpers'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
-
-// Generous wait for the throttled cache saver (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
 
 // Short wait to prove something has *not* happened:
 const RACE_WAIT_MS = 150
@@ -67,20 +69,6 @@ async function makeMultiWalletWorld(count: number): Promise<MultiWalletWorld> {
   await account.logout()
 
   return { context, walletIds }
-}
-
-/** Returns a sorted copy, so order-insensitive comparisons read cleanly. */
-function sorted(list: string[]): string[] {
-  return [...list].sort((a, b) => a.localeCompare(b))
-}
-
-/** Polls until `condition` holds, or fails the test after ~5s. */
-async function pollUntil(condition: () => boolean): Promise<void> {
-  for (let i = 0; i < 100; ++i) {
-    if (condition()) return
-    await snooze(50)
-  }
-  throw new Error('Timed out waiting for a test condition')
 }
 
 describe('engine scheduler', function () {

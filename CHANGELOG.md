@@ -4,6 +4,7 @@
 
 - changed: Keep the wallet cache in the encrypted disklet.
 - changed: The first login after this update loads wallets the way a new device does.
+- changed: Delete the unencrypted wallet cache files earlier versions wrote.
 
 ## 2.55.1 (2026-11-14)
 

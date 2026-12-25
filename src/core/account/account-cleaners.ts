@@ -147,6 +147,14 @@ export interface AccountCacheFile {
   wallets: { [walletId: string]: AccountCacheWallet }
 
   /**
+   * True once the plain-file pass (`deletePlainCacheFiles`) has
+   * completed for this account on this device. It lives inside the
+   * seal, so a later login skips the pass unless the account folder
+   * lists a plain slot again.
+   */
+  plainFilesDeleted: boolean
+
+  /**
    * Increases on every write. Two slots hold alternating generations,
    * so the reader can take the newest one that still decrypts and
    * parses; see `loadAccountCache`.
@@ -229,5 +237,6 @@ export const asAccountCacheFile: Cleaner<AccountCacheFile> = asObject({
   legacyWallets: asOptional(asBoolean, false),
   walletStates: asObject(asEdgeWalletState),
   configOtherMethodNames: asOptional(asObject(asArray(asString)), () => ({})),
-  wallets: asObject(asAccountCacheWallet)
+  wallets: asObject(asAccountCacheWallet),
+  plainFilesDeleted: asOptional(asBoolean, false)
 })

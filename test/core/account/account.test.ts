@@ -2,6 +2,7 @@ import { makeAssertLog } from 'assert-log'
 import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
+import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import {
   EdgeAccount,
   EdgeSwapSendRequest,
@@ -13,7 +14,12 @@ import { snooze } from '../../../src/util/snooze'
 import { expectRejection } from '../../expect-rejection'
 import { fakePluginTestConfig } from '../../fake/fake-currency-plugin'
 import { fakeUser } from '../../fake/fake-user'
-import { localPath, makePlainPublicKeyFile } from './account-cache-helpers'
+import {
+  listLocalFiles,
+  localPath,
+  makePlainPublicKeyFile,
+  pollUntil
+} from './account-cache-helpers'
 
 const plugins = { fakecoin: true, tulipcoin: true }
 const contextOptions = { apiKey: '', appId: '', plugins }
@@ -649,7 +655,9 @@ describe('account', function () {
  * Logs the fake user in on a device where both fakecoin wallets have a
  * `publicKey.json` in their own folders, holding keys their private
  * keys do not derive. The first wallet stays loaded, and the second
- * is archived.
+ * is archived. The login's plain-file pass cannot delete those two
+ * files, and no second pass runs in the session, so both are still on
+ * disk when this returns.
  */
 async function loginWithPublicKeyFiles(): Promise<{
   account: EdgeAccount
@@ -663,12 +671,30 @@ async function loginWithPublicKeyFiles(): Promise<{
   for (const id of walletIds) {
     extraFiles[localPath(id, 'publicKey.json')] = makePlainPublicKeyFile(id)
   }
+  const keptPaths = Object.keys(extraFiles)
+  const refused: string[] = []
+  fakeWorldTestConfig.failDelete = path => {
+    if (!keptPaths.includes(path)) return false
+    refused.push(path)
+    return true
+  }
 
-  const world = await makeFakeEdgeWorld([fakeUser], quiet)
-  const context = await world.makeEdgeContext({ ...contextOptions, extraFiles })
-  const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
-  const [activeId, archivedId] = walletIds
-  await account.changeWalletStates({ [archivedId]: { archived: true } })
-  await account.waitForCurrencyWallet(activeId)
-  return { account, walletIds }
+  try {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      extraFiles
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await pollUntil(() => refused.length === keptPaths.length)
+    const [activeId, archivedId] = walletIds
+    await account.changeWalletStates({ [archivedId]: { archived: true } })
+    await account.waitForCurrencyWallet(activeId)
+    for (const id of walletIds) {
+      expect(await listLocalFiles(account, id)).includes('publicKey.json')
+    }
+    return { account, walletIds }
+  } finally {
+    fakeWorldTestConfig.failDelete = undefined
+  }
 }

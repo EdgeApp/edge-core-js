@@ -14,7 +14,7 @@ import { base58 } from '../../../src/util/encoding'
 import { snooze } from '../../../src/util/snooze'
 
 // Generous wait for the throttled cache saver (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
+export const SAVE_WAIT_MS = 300
 
 /**
  * Returns the account repo's full wallet info, keys included.
@@ -135,6 +135,17 @@ export function localPath(id: string, file: string): string {
   return `local/${localFolder(id)}/${file}`
 }
 
+/** The names of the files in a wallet's or account's local folder. */
+export async function listLocalFiles(
+  account: EdgeAccount,
+  id: string
+): Promise<string[]> {
+  const listing = await account.localDisklet.list(`../${localFolder(id)}`)
+  return Object.keys(listing)
+    .filter(path => listing[path] === 'file')
+    .map(path => path.slice(path.lastIndexOf('/') + 1))
+}
+
 /**
  * A plain `publicKey.json`, as 2.48.1 and older wrote it in a wallet's
  * folder, holding a key the wallet's private keys do not derive.
@@ -209,4 +220,29 @@ export function makePlainAccountSlot(
     configOtherMethodNames: {},
     wallets
   })
+}
+
+/** Polls until `condition` holds, or fails the test after ~5s. */
+export async function pollUntil(condition: () => boolean): Promise<void> {
+  for (let i = 0; i < 100; ++i) {
+    if (condition()) return
+    await snooze(50)
+  }
+  throw new Error('Timed out waiting for a test condition')
+}
+
+/** Polls an async condition, or fails the test after ~5s. */
+export async function pollUntilAsync(
+  condition: () => Promise<boolean>
+): Promise<void> {
+  for (let i = 0; i < 100; ++i) {
+    if (await condition()) return
+    await snooze(50)
+  }
+  throw new Error('Timed out waiting for a test condition')
+}
+
+/** Returns a sorted copy, so order-insensitive comparisons read cleanly. */
+export function sorted(list: string[]): string[] {
+  return [...list].sort((a, b) => a.localeCompare(b))
 }

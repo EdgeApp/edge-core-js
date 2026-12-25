@@ -102,6 +102,13 @@ async function saveRepo(
 export const fakeWorldTestConfig: {
   readGate?: Promise<void>
   writeGate?: Promise<void>
+  /** Holds every delete of a path under `local/`, the same way. */
+  deleteGate?: Promise<void>
+  /**
+   * Called with the full disk path of every delete. Returning true
+   * makes that delete throw instead.
+   */
+  failDelete?: (path: string) => boolean
 } = {}
 
 function makeGatedDisklet(disklet: Disklet): Disklet {
@@ -118,6 +125,16 @@ function makeGatedDisklet(disklet: Disklet): Disklet {
       const out = await disklet.setText(path, text)
       if (fakeWorldTestConfig.writeGate != null) {
         await fakeWorldTestConfig.writeGate
+      }
+      return out
+    },
+    async delete(path: string): Promise<unknown> {
+      if (fakeWorldTestConfig.failDelete?.(path) === true) {
+        throw new Error(`Cannot delete ${path}`)
+      }
+      const out = await disklet.delete(path)
+      if (fakeWorldTestConfig.deleteGate != null && path.startsWith('local/')) {
+        await fakeWorldTestConfig.deleteGate
       }
       return out
     }

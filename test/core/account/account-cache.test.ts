@@ -1,6 +1,6 @@
 import { expect } from 'chai'
 import { afterEach, beforeEach, describe, it } from 'mocha'
-import { base16, base64 } from 'rfc4648'
+import { base16 } from 'rfc4648'
 
 import {
   ACCOUNT_CACHE_FILES,
@@ -20,7 +20,6 @@ import {
   makeFakeEdgeWorld
 } from '../../../src/index'
 import { asEdgeBox } from '../../../src/types/server-cleaners'
-import { base58 } from '../../../src/util/encoding'
 import { snooze } from '../../../src/util/snooze'
 import { expectRejection } from '../../expect-rejection'
 import {
@@ -31,18 +30,24 @@ import { fakeUser } from '../../fake/fake-user'
 import {
   findNewestAccountCacheSlot,
   getAccountRepoInfo,
+  listLocalFiles,
+  localFolder,
+  localPath,
   makeCacheTestDisklet,
   makePlainAccountSlot,
+  makePlainPublicKeyFile,
+  makePlainWalletCacheFile,
+  pollUntil,
+  pollUntilAsync,
   readAccountCache,
   readAccountCacheSlots,
+  SAVE_WAIT_MS,
+  sorted,
   stopCacheSaves
 } from './account-cache-helpers'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
-
-// Generous wait for the throttled cache savers (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
 
 // Short wait to prove something has *not* happened:
 const RACE_WAIT_MS = 150
@@ -157,6 +162,8 @@ describe('account cache', function () {
     walletCacheLoaderHooks.onFallbackSeed = undefined
     fakeWorldTestConfig.readGate = undefined
     fakeWorldTestConfig.writeGate = undefined
+    fakeWorldTestConfig.failDelete = undefined
+    fakeWorldTestConfig.deleteGate = undefined
     accountCacheSaverConfig.throttleMs = 50
   })
 
@@ -168,6 +175,8 @@ describe('account cache', function () {
     walletCacheLoaderHooks.onFallbackSeed = undefined
     fakeWorldTestConfig.readGate = undefined
     fakeWorldTestConfig.writeGate = undefined
+    fakeWorldTestConfig.failDelete = undefined
+    fakeWorldTestConfig.deleteGate = undefined
     accountCacheSaverConfig.throttleMs = 5000
   })
 
@@ -865,6 +874,343 @@ describe('account cache', function () {
     const account2 = await expectColdLogin(context)
     await account2.logout()
   })
+
+  it('deletes the plain cache files after a cache-seeded login', async function () {
+    this.timeout(20000)
+    const plainWorld = await makePlainFileWorld()
+    const seeded: string[] = []
+    walletCacheLoaderHooks.onAccountSeed = accountId => seeded.push(accountId)
+    const context = await plainWorld.world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true },
+      extraFiles: { ...plainWorld.sealedFiles, ...makePlainFiles(plainWorld) }
+    })
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    expect(seeded.length).equals(1)
+    await pollUntilAsync(
+      async () => (await listPlainFiles(account, plainWorld)).length === 0
+    )
+    await expectOtherFilesKept(account, plainWorld)
+    await snooze(SAVE_WAIT_MS)
+    expect((await readAccountCache(account)).plainFilesDeleted).equals(true)
+    await account.logout()
+  })
+
+  it('deletes the plain cache files after a cold login', async function () {
+    this.timeout(20000)
+    const plainWorld = await makePlainFileWorld()
+    const seeded: string[] = []
+    walletCacheLoaderHooks.onAccountSeed = accountId => seeded.push(accountId)
+    const context = await plainWorld.world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true },
+      extraFiles: makePlainFiles(plainWorld)
+    })
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    expect(seeded.length).equals(0)
+    await pollUntilAsync(
+      async () => (await listPlainFiles(account, plainWorld)).length === 0
+    )
+    await expectOtherFilesKept(account, plainWorld)
+    await snooze(SAVE_WAIT_MS)
+    expect((await readAccountCache(account)).plainFilesDeleted).equals(true)
+    await account.logout()
+  })
+
+  it('saves the completed pass when it ends after the other saves', async function () {
+    this.timeout(20000)
+    const plainWorld = await makePlainFileWorld()
+    const context = await plainWorld.world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true },
+      extraFiles: { ...plainWorld.sealedFiles, ...makePlainFiles(plainWorld) }
+    })
+
+    // Hold the pass's deletes until the login's own saves have settled:
+    const { gate, release } = createEngineGate()
+    fakeWorldTestConfig.deleteGate = gate
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account.waitForCurrencyWallet(plainWorld.activeId)
+    await snooze(3 * SAVE_WAIT_MS)
+    expect((await readAccountCache(account)).plainFilesDeleted).equals(false)
+
+    // Once the pass completes, the flag alone makes the saver write:
+    release()
+    await pollUntilAsync(
+      async () => (await listPlainFiles(account, plainWorld)).length === 0
+    )
+    await snooze(SAVE_WAIT_MS)
+    expect((await readAccountCache(account)).plainFilesDeleted).equals(true)
+    await account.logout()
+  })
+
+  it('runs an interrupted plain-file pass again on the next login', async function () {
+    this.timeout(20000)
+    const plainWorld = await makePlainFileWorld()
+    const { activeId, archivedId } = plainWorld
+    const failedPath = localPath(archivedId, 'walletCache.json')
+    const failed: string[] = []
+    fakeWorldTestConfig.failDelete = path => {
+      if (path !== failedPath) return false
+      failed.push(path)
+      return true
+    }
+    const context = await plainWorld.world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true },
+      extraFiles: makePlainFiles(plainWorld)
+    })
+
+    // The login and the account work while the pass fails. Every other
+    // plain file goes, the plain slots included, since no pass is
+    // recorded and the next login runs it again anyway:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(activeId)
+    await wallet.renameWallet('After Pass')
+    await pollUntil(() => failed.length === 1)
+    await snooze(SAVE_WAIT_MS)
+    expect(await listPlainFiles(account, plainWorld)).deep.equals([failedPath])
+    const cache = await readAccountCache(account)
+    expect(cache.plainFilesDeleted).equals(false)
+    expect(cache.wallets[activeId].name).equals('After Pass')
+    await account.logout()
+
+    // The next login finishes the pass:
+    fakeWorldTestConfig.failDelete = undefined
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await pollUntilAsync(
+      async () => (await listPlainFiles(account2, plainWorld)).length === 0
+    )
+    await expectOtherFilesKept(account2, plainWorld)
+    await snooze(SAVE_WAIT_MS)
+    expect((await readAccountCache(account2)).plainFilesDeleted).equals(true)
+    await account2.logout()
+  })
+
+  it('skips the plain-file pass once one has completed', async function () {
+    this.timeout(15000)
+    const { context, walletIds } = await makeAccountCachedWorld()
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await snooze(SAVE_WAIT_MS)
+    expect((await readAccountCache(account)).plainFilesDeleted).equals(true)
+    await account.localDisklet.setText(
+      `../${localFolder(walletIds[0])}/walletCache.json`,
+      '{}'
+    )
+    expect(await listLocalFiles(account, walletIds[0])).includes(
+      'walletCache.json'
+    )
+    await expectNoPlainSlot(account)
+    await account.logout()
+
+    const deleted = recordDeletes()
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account2.waitForCurrencyWallet(walletIds[0])
+    await snooze(SAVE_WAIT_MS)
+    expect(deleted.filter(path => path.startsWith('local/'))).deep.equals([])
+    expect(await listLocalFiles(account2, walletIds[0])).includes(
+      'walletCache.json'
+    )
+    await account2.logout()
+  })
+
+  it('deletes the publicKey.json files a 2.48.1 device left', async function () {
+    this.timeout(20000)
+    const plainWorld = await makePlainFileWorld()
+    const { activeId, archivedId } = plainWorld
+
+    // That version wrote a publicKey.json per wallet and no account slot:
+    const extraFiles: { [path: string]: string } = {}
+    for (const id of [activeId, archivedId]) {
+      extraFiles[localPath(id, 'publicKey.json')] = makePlainPublicKeyFile(id)
+    }
+    const context = await plainWorld.world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true },
+      extraFiles
+    })
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    expect(account.archivedWalletIds).deep.equals([archivedId])
+    await pollUntilAsync(async () => {
+      for (const id of [activeId, archivedId]) {
+        const files = await listLocalFiles(account, id)
+        if (files.includes('publicKey.json')) return false
+      }
+      return true
+    })
+    for (const id of [activeId, archivedId]) {
+      expect(await account.getRawPublicKey(id)).deep.equals({
+        fakeAddress: 'FakePublicAddress'
+      })
+    }
+    await account.logout()
+  })
+
+  it('keeps a completed pass recorded in a legacyWallets cache', async function () {
+    this.timeout(15000)
+    const { context, walletIds } = await makeAccountCachedWorld()
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await snooze(SAVE_WAIT_MS)
+    await stopCacheSaves()
+
+    const disklet = await makeCacheTestDisklet(account)
+    const { cache } = await findNewestAccountCacheSlot(account)
+    const legacyText = JSON.stringify({
+      ...cache,
+      legacyWallets: true,
+      plainFilesDeleted: true
+    })
+    for (const path of ACCOUNT_CACHE_FILES) {
+      await disklet.setText(path, legacyText)
+    }
+    await account.localDisklet.setText(
+      `../${localFolder(walletIds[0])}/walletCache.json`,
+      '{}'
+    )
+    await expectNoPlainSlot(account)
+    await account.logout()
+
+    // The slot sends the boot cold, but its recorded pass still holds:
+    const deleted = recordDeletes()
+    const account2 = await expectColdLogin(context)
+    await snooze(SAVE_WAIT_MS)
+    expect(deleted.filter(path => path.startsWith('local/'))).deep.equals([])
+    expect(await listLocalFiles(account2, walletIds[0])).includes(
+      'walletCache.json'
+    )
+    await account2.logout()
+  })
+
+  it('runs the plain-file pass again when a plain slot is listed', async function () {
+    this.timeout(20000)
+    const { context, walletIds } = await makeAccountCachedWorld()
+    const [walletId] = walletIds
+
+    // A completed pass is recorded, then an earlier version writes a
+    // plain slot and a wallet's plain files again, leaving the sealed
+    // slots as they are:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await snooze(SAVE_WAIT_MS)
+    expect((await readAccountCache(account)).plainFilesDeleted).equals(true)
+    const { id: accountRepoId } = await getAccountRepoInfo(account)
+    await account.localDisklet.setText(
+      'accountCache.json',
+      makePlainAccountSlot()
+    )
+    await account.localDisklet.setText(
+      `../${localFolder(walletId)}/publicKey.json`,
+      makePlainPublicKeyFile(walletId)
+    )
+    await account.localDisklet.setText(
+      `../${localFolder(walletId)}/walletCache.json`,
+      '{}'
+    )
+    await account.logout()
+
+    // The listed plain slot makes the next login run a full pass:
+    const deleted = recordDeletes()
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await pollUntilAsync(async () => {
+      const files = await listLocalFiles(account2, walletId)
+      const listing = await account2.localDisklet.list()
+      return (
+        !files.includes('publicKey.json') &&
+        !files.includes('walletCache.json') &&
+        listing['accountCache.json'] == null
+      )
+    })
+    expect(deleted).includes.members([
+      localPath(walletId, 'publicKey.json'),
+      localPath(walletId, 'walletCache.json'),
+      localPath(walletIds[1], 'publicKey.json'),
+      localPath(walletIds[1], 'walletCache.json'),
+      localPath(accountRepoId, 'accountCache.json'),
+      localPath(accountRepoId, 'accountCache.2.json')
+    ])
+    await snooze(SAVE_WAIT_MS)
+    expect((await readAccountCache(account2)).plainFilesDeleted).equals(true)
+
+    // With no plain slot listed, the login after it deletes nothing:
+    await account2.localDisklet.setText(
+      `../${localFolder(walletId)}/walletCache.json`,
+      '{}'
+    )
+    await account2.logout()
+    deleted.length = 0
+    const account3 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account3.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    expect(deleted.filter(path => path.startsWith('local/'))).deep.equals([])
+    expect(await listLocalFiles(account3, walletId)).includes(
+      'walletCache.json'
+    )
+    await account3.logout()
+  })
+
+  it('keeps the plain slot listed when a recorded pass fails a delete', async function () {
+    this.timeout(20000)
+    const logs: EdgeLogEvent[] = []
+    const { context, walletIds } = await makeAccountCachedWorld({ logs })
+    const [walletId] = walletIds
+    const failedPath = localPath(walletId, 'publicKey.json')
+
+    // A completed pass is recorded, then the test writes a plain slot,
+    // as a downgrade to 2.49.0 through 2.55.1 leaves one, and a
+    // wallet's publicKey.json, as 2.48.1 and older wrote it. It writes
+    // them once this session's own pass has listed the account folder,
+    // which it does right after logging the login complete:
+    logs.length = 0
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await pollUntil(() =>
+      logs.some(event => event.message === 'Login: complete')
+    )
+    await snooze(SAVE_WAIT_MS)
+    expect((await readAccountCache(account)).plainFilesDeleted).equals(true)
+    await account.localDisklet.setText(
+      'accountCache.json',
+      makePlainAccountSlot()
+    )
+    await account.localDisklet.setText(
+      `../${localFolder(walletId)}/publicKey.json`,
+      makePlainPublicKeyFile(walletId)
+    )
+    await account.logout()
+
+    // The pass that runs fails that one delete, so it leaves the plain
+    // slot listed:
+    const failed: string[] = []
+    fakeWorldTestConfig.failDelete = path => {
+      if (path !== failedPath) return false
+      failed.push(path)
+      return true
+    }
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await pollUntil(() => failed.length === 1)
+    await snooze(SAVE_WAIT_MS)
+    expect((await account2.localDisklet.list())['accountCache.json']).equals(
+      'file'
+    )
+    expect(await listLocalFiles(account2, walletId)).includes('publicKey.json')
+    await account2.logout()
+
+    // So the next login runs the pass again, and the file goes:
+    fakeWorldTestConfig.failDelete = undefined
+    const account3 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await pollUntilAsync(async () => {
+      const files = await listLocalFiles(account3, walletId)
+      const listing = await account3.localDisklet.list()
+      return (
+        !files.includes('publicKey.json') &&
+        listing['accountCache.json'] == null
+      )
+    })
+    await account3.logout()
+  })
 })
 
 describe('write-path staleness', function () {
@@ -1253,38 +1599,147 @@ describe('write-path staleness', function () {
   })
 })
 
+interface PlainFileWorld {
+  world: EdgeFakeWorld
+  accountRepoId: string
+  activeId: string
+  archivedId: string
+  deletedId: string
+  /** The sealed slots' raw text, recording no completed pass. */
+  sealedFiles: { [path: string]: string }
+}
+
+/**
+ * Logs in once, archives the second fakecoin wallet, deletes the
+ * bitcoin wallet, and syncs, so a new device sees those states. The
+ * sealed slots it returns hold that session's cache with
+ * `plainFilesDeleted: false`, so a warm login from them runs the pass.
+ */
+async function makePlainFileWorld(): Promise<PlainFileWorld> {
+  const world = await makeFakeEdgeWorld([fakeUser], quiet)
+  const context = await world.makeEdgeContext({
+    ...contextOptions,
+    plugins: { fakecoin: true }
+  })
+  const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+  const [activeId, archivedId] = account.activeWalletIds
+  await account.waitForCurrencyWallet(activeId)
+  await account.waitForCurrencyWallet(archivedId)
+  const deletedInfo = account.allKeys.find(
+    info => info.type === 'wallet:bitcoin'
+  )
+  if (deletedInfo == null) throw new Error('Broken test account')
+  await account.changeWalletStates({
+    [archivedId]: { archived: true },
+    [deletedInfo.id]: { deleted: true }
+  })
+  await snooze(SAVE_WAIT_MS)
+  await stopCacheSaves()
+
+  const repoInfo = await getAccountRepoInfo(account)
+  const disklet = await makeCacheTestDisklet(account)
+  const { cache } = await findNewestAccountCacheSlot(account)
+  const sealedFiles: { [path: string]: string } = {}
+  for (const path of ACCOUNT_CACHE_FILES) {
+    await disklet.setText(
+      path,
+      JSON.stringify({ ...cache, plainFilesDeleted: false })
+    )
+    sealedFiles[localPath(repoInfo.id, path)] =
+      await account.localDisklet.getText(path)
+  }
+  await account.sync()
+  await account.logout()
+  accountCacheSaverConfig.throttleMs = 50
+
+  return {
+    world,
+    accountRepoId: repoInfo.id,
+    activeId,
+    archivedId,
+    deletedId: deletedInfo.id,
+    sealedFiles
+  }
+}
+
+/**
+ * The plain files earlier versions leave on a device: both account
+ * slots, and the per-wallet pair in the active, archived and deleted
+ * wallets' folders, plus other files in the account folder and in a
+ * wallet folder, which must survive.
+ */
+function makePlainFiles(plainWorld: PlainFileWorld): {
+  [path: string]: string
+} {
+  const { accountRepoId, activeId, archivedId, deletedId } = plainWorld
+  const out: { [path: string]: string } = {}
+  for (const file of ['accountCache.json', 'accountCache.2.json']) {
+    out[localPath(accountRepoId, file)] = makePlainAccountSlot()
+  }
+  for (const id of [activeId, archivedId, deletedId]) {
+    out[localPath(id, 'publicKey.json')] = makePlainPublicKeyFile(id)
+    out[localPath(id, 'walletCache.json')] = makePlainWalletCacheFile()
+  }
+  out[localPath(accountRepoId, 'gui-settings.json')] = '{}'
+  out[localPath(activeId, 'engine-state.json')] = '{}'
+
+  // The app owns the account folder, so files there that share the
+  // per-wallet names are its own:
+  out[localPath(accountRepoId, 'publicKey.json')] = '{}'
+  out[localPath(accountRepoId, 'walletCache.json')] = '{}'
+  return out
+}
+
+/** The disk paths of the plain files `makePlainFiles` writes still listed. */
+async function listPlainFiles(
+  account: EdgeAccount,
+  plainWorld: PlainFileWorld
+): Promise<string[]> {
+  const { accountRepoId, activeId, archivedId, deletedId } = plainWorld
+  const out: string[] = []
+  const folders: Array<[string, string[]]> = [
+    [accountRepoId, ['accountCache.json', 'accountCache.2.json']],
+    [activeId, ['publicKey.json', 'walletCache.json']],
+    [archivedId, ['publicKey.json', 'walletCache.json']],
+    [deletedId, ['publicKey.json', 'walletCache.json']]
+  ]
+  for (const [id, files] of folders) {
+    const listed = await listLocalFiles(account, id)
+    for (const file of files) {
+      if (listed.includes(file)) out.push(localPath(id, file))
+    }
+  }
+  return out
+}
+
+async function expectOtherFilesKept(
+  account: EdgeAccount,
+  plainWorld: PlainFileWorld
+): Promise<void> {
+  const { accountRepoId, activeId } = plainWorld
+  expect(await listLocalFiles(account, accountRepoId)).includes.members([
+    'gui-settings.json',
+    'publicKey.json',
+    'walletCache.json'
+  ])
+  expect(await listLocalFiles(account, activeId)).includes('engine-state.json')
+}
+
 async function expectNoPlainSlot(account: EdgeAccount): Promise<void> {
   const listing = await account.localDisklet.list()
   expect(listing['accountCache.json']).equals(undefined)
   expect(listing['accountCache.2.json']).equals(undefined)
 }
 
-/** The disklet path of a file on a wallet's or account's local storage. */
-function localPath(id: string, file: string): string {
-  return `local/${base58.stringify(base64.parse(id))}/${file}`
-}
-
-/** Returns a sorted copy, so order-insensitive comparisons read cleanly. */
-function sorted(list: string[]): string[] {
-  return [...list].sort((a, b) => a.localeCompare(b))
-}
-
-/** Polls until `condition` holds, or fails the test after ~5s. */
-async function pollUntil(condition: () => boolean): Promise<void> {
-  for (let i = 0; i < 100; ++i) {
-    if (condition()) return
-    await snooze(50)
+/**
+ * Records the disk path of every delete from now on, letting each
+ * one through.
+ */
+function recordDeletes(): string[] {
+  const deleted: string[] = []
+  fakeWorldTestConfig.failDelete = path => {
+    deleted.push(path)
+    return false
   }
-  throw new Error('Timed out waiting for a test condition')
-}
-
-/** Polls an async condition, or fails the test after ~5s. */
-async function pollUntilAsync(
-  condition: () => Promise<boolean>
-): Promise<void> {
-  for (let i = 0; i < 100; ++i) {
-    if (await condition()) return
-    await snooze(50)
-  }
-  throw new Error('Timed out waiting for a test condition')
+  return deleted
 }

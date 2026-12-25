@@ -1,5 +1,5 @@
 import { asJSON, uncleaner } from 'cleaners'
-import { Disklet } from 'disklet'
+import { Disklet, DiskletListing } from 'disklet'
 
 import { asEdgeBox } from '../../types/server-cleaners'
 import { EdgeIo, EdgeLog, EdgeWalletInfo } from '../../types/types'
@@ -188,4 +188,107 @@ export async function saveAccountCache(
     wasAccountCacheText(data)
   )
   return (slot + 1) % ACCOUNT_CACHE_FILES.length
+}
+
+/**
+ * The plain account slots versions 2.49.0 through 2.55.1 wrote in the
+ * account's local folder. Nothing reads them; `deletePlainCacheFiles`
+ * removes them.
+ */
+export const PLAIN_ACCOUNT_CACHE_FILES = [
+  'accountCache.json',
+  'accountCache.2.json'
+]
+
+/**
+ * The plain per-wallet cache files earlier versions wrote in each
+ * wallet's local folder. Nothing reads them; `deletePlainCacheFiles`
+ * removes them.
+ */
+export const PLAIN_WALLET_CACHE_FILES = ['publicKey.json', 'walletCache.json']
+
+/**
+ * Deletes the plain cache files earlier versions wrote: the per-wallet
+ * `PLAIN_WALLET_CACHE_FILES` in every given wallet's local folder,
+ * then the `PLAIN_ACCOUNT_CACHE_FILES` in the account's folder.
+ *
+ * Lists the account folder once. When `passDone` is true (the sealed
+ * cache records a completed pass) and no plain slot is listed, it
+ * returns `true` with no deletes. Otherwise the deletes run one at a
+ * time, so the disk bridge stays free for engine startup. Every
+ * per-wallet delete is attempted, and each failure logs a `warn`
+ * line, so one file that cannot be deleted does not keep the files
+ * after it on disk.
+ * The plain slots go last. With `passDone` true they go only once
+ * every per-wallet delete resolved, so a pass with a failure leaves
+ * them listed and the next login runs it again. With `passDone` false
+ * the unset flag already makes the next login run the pass, so they go
+ * even after a failure, and a per-wallet file that can never be
+ * deleted does not keep them on disk. Deleting a missing file resolves
+ * on every disklet backend, so the per-wallet folders need no listing.
+ *
+ * Resolves `true` when every delete resolved, or when a completed
+ * pass was already recorded and no plain slot is listed, and `false`
+ * when any delete or the listing failed. It does not check per-wallet
+ * files written after a recorded pass by a version that writes no
+ * account slot (2.48.1 and older), and Android's backend reports no
+ * failed delete (`AtomicFile.delete` drops the result), so there a
+ * per-wallet file whose delete did not take still counts as gone.
+ * Never rejects.
+ */
+export async function deletePlainCacheFiles(
+  io: EdgeIo,
+  log: EdgeLog,
+  accountWalletInfo: EdgeWalletInfo,
+  walletIds: string[],
+  passDone: boolean
+): Promise<boolean> {
+  const startMs = Date.now()
+  const accountDisklet = makeLocalDisklet(io, accountWalletInfo.id)
+  let listing: DiskletListing
+  try {
+    listing = await accountDisklet.list()
+  } catch (error: unknown) {
+    log.warn(`Wallet cache: cannot list the account folder: ${String(error)}`)
+    return false
+  }
+  const plainSlotListed = PLAIN_ACCOUNT_CACHE_FILES.some(
+    name => listing[name] != null
+  )
+  if (passDone && !plainSlotListed) return true
+
+  let failures = 0
+  async function tryDelete(disklet: Disklet, name: string): Promise<void> {
+    try {
+      await disklet.delete(name)
+    } catch (error: unknown) {
+      ++failures
+      log.warn(`Wallet cache: cannot delete a plain file: ${String(error)}`)
+    }
+  }
+
+  for (const walletId of walletIds) {
+    const walletDisklet = makeLocalDisklet(io, walletId)
+    for (const name of PLAIN_WALLET_CACHE_FILES) {
+      await tryDelete(walletDisklet, name)
+    }
+  }
+  if (failures === 0 || !passDone) {
+    for (const name of PLAIN_ACCOUNT_CACHE_FILES) {
+      await tryDelete(accountDisklet, name)
+    }
+  }
+
+  if (failures > 0) {
+    log.warn(
+      `Wallet cache: plain cache file pass ended with ${failures} failed deletes`
+    )
+    return false
+  }
+  log(
+    `Wallet cache: deleted plain cache files for ${
+      walletIds.length
+    } wallets in ${Date.now() - startMs}ms`
+  )
+  return true
 }
