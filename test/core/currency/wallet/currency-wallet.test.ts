@@ -2,13 +2,14 @@ import { makeAssertLog } from 'assert-log'
 import { add } from 'biggystring'
 import { expect } from 'chai'
 import { justFiles } from 'disklet'
-import { describe, it } from 'mocha'
+import { afterEach, describe, it } from 'mocha'
 
 import {
   EdgeAccount,
   EdgeAssetAction,
   EdgeContext,
   EdgeCurrencyConfig,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyWallet,
   EdgeMetadata,
   EdgeToken,
@@ -17,7 +18,12 @@ import {
   EdgeTxSwap,
   makeFakeEdgeWorld
 } from '../../../../src/index'
+import { snooze } from '../../../../src/util/snooze'
 import { expectRejection } from '../../../expect-rejection'
+import {
+  createEngineGate,
+  fakePluginTestConfig
+} from '../../../fake/fake-currency-plugin'
 import { moreTxs, walletTxs } from '../../../fake/fake-transactions'
 import { fakeUser } from '../../../fake/fake-user'
 
@@ -940,30 +946,26 @@ describe('currency wallets', function () {
 
   it('can be paused and un-paused', async function () {
     const { wallet, context } = await makeFakeCurrencyWallet(true)
-    const isEngineRunning = async (): Promise<boolean> => {
-      const dump = await wallet.dumpData()
-      return dump.data.fakeEngine.running
-    }
 
     // We should start paused:
     expect(wallet.paused).equals(true)
-    expect(await isEngineRunning()).equals(false)
+    expect(await isEngineRunning(wallet)).equals(false)
 
     // Unpausing should start the engine:
     await wallet.changePaused(false)
     expect(wallet.paused).equals(false)
-    expect(await isEngineRunning()).equals(true)
+    expect(await isEngineRunning(wallet)).equals(true)
 
     // Pausing should stop the engine:
     await wallet.changePaused(true)
     expect(wallet.paused).equals(true)
-    expect(await isEngineRunning()).equals(false)
+    expect(await isEngineRunning(wallet)).equals(false)
 
     // Pausing the context should keep the engine off:
     await context.changePaused(true)
     await wallet.changePaused(false)
     expect(wallet.paused).equals(false)
-    expect(await isEngineRunning()).equals(false)
+    expect(await isEngineRunning(wallet)).equals(false)
   })
 
   it('expose engine failures', async function () {
@@ -993,6 +995,158 @@ describe('currency wallets', function () {
     await account.waitForAllWallets()
   })
 })
+
+describe('currency wallet refresh', function () {
+  afterEach(function () {
+    fakePluginTestConfig.onEngineCallbacks = undefined
+    fakePluginTestConfig.onRefresh = undefined
+    fakePluginTestConfig.startEngineGate = undefined
+  })
+
+  it('calls the engine once', async function () {
+    const calls = countRefreshes()
+    const { wallet } = await makeFakeCurrencyWallet()
+    await waitForEngineStart(wallet)
+
+    await wallet.refresh()
+    expect(calls).deep.equals([wallet.id])
+  })
+
+  it('resolves when the engine has no refresh', async function () {
+    const { wallet } = await makeFakeCurrencyWallet()
+    await waitForEngineStart(wallet)
+    await wallet.refresh()
+  })
+
+  it('does nothing when the wallet is paused', async function () {
+    const calls = countRefreshes()
+    const { wallet } = await makeFakeCurrencyWallet()
+    await waitForEngineStart(wallet)
+
+    await wallet.changePaused(true)
+    await wallet.refresh()
+    expect(calls).deep.equals([])
+    expect(wallet.paused).equals(true)
+
+    await wallet.changePaused(false)
+    await waitForEngineStart(wallet)
+    await wallet.refresh()
+    expect(calls).deep.equals([wallet.id])
+  })
+
+  it('does nothing when the context is paused', async function () {
+    const calls = countRefreshes()
+    const { context, wallet } = await makeFakeCurrencyWallet()
+    await waitForEngineStart(wallet)
+
+    await context.changePaused(true)
+    await wallet.refresh()
+    expect(calls).deep.equals([])
+  })
+
+  it('does nothing before startEngine finishes', async function () {
+    const calls = countRefreshes()
+    const { gate, release } = createEngineGate()
+    fakePluginTestConfig.startEngineGate = gate
+    const { wallet } = await makeFakeCurrencyWallet()
+
+    // The engine exists, but has not finished starting:
+    expect(await isEngineRunning(wallet)).equals(false)
+    await wallet.refresh()
+    expect(calls).deep.equals([])
+
+    release()
+    await waitForEngineStart(wallet)
+    await wallet.refresh()
+    expect(calls).deep.equals([wallet.id])
+  })
+
+  it('keeps balances, transactions and sync status', async function () {
+    const log = makeAssertLog()
+    const callbacks = new Map<string, EdgeCurrencyEngineCallbacks>()
+    fakePluginTestConfig.onEngineCallbacks = (walletId, engineCallbacks) => {
+      callbacks.set(walletId, engineCallbacks)
+    }
+    const calls = countRefreshes()
+    const { config, wallet } = await makeFakeCurrencyWallet()
+    await waitForEngineStart(wallet)
+    await config.changeUserSettings({
+      balance: 20,
+      progress: 1,
+      tokenBalance: 30,
+      txs: walletTxs
+    })
+    await snooze(100)
+    const oldTxs = await wallet.getTransactions({ tokenId: null })
+    const oldStatus = wallet.syncStatus
+    expect(oldTxs.length).greaterThan(0)
+    expect(wallet.syncRatio).equals(1)
+
+    wallet.on('transactionsRemoved', () => {
+      log('transactionsRemoved')
+    })
+    wallet.watch('balanceMap', balanceMap => {
+      log('balanceMap', Array.from(balanceMap.entries()))
+    })
+    wallet.watch('syncRatio', syncRatio => {
+      log('syncRatio', syncRatio)
+    })
+    wallet.watch('syncStatus', () => {
+      log('syncStatus')
+    })
+
+    await wallet.refresh()
+    await snooze(100)
+    expect(calls).deep.equals([wallet.id])
+    log.assert()
+    expect(Array.from(wallet.balanceMap.entries())).deep.equals([
+      [null, '20'],
+      ['badf00d5', '30']
+    ])
+    expect(wallet.syncStatus).deep.equals(oldStatus)
+    expect(await wallet.getTransactions({ tokenId: null })).deep.equals(oldTxs)
+
+    // A new balance arrives through the engine's normal callback:
+    fakePluginTestConfig.onRefresh = async walletId => {
+      callbacks.get(walletId)?.onTokenBalanceChanged(null, '25')
+    }
+    await wallet.refresh()
+    await log.waitFor(1).assert('balanceMap [[null, "25"], ["badf00d5", "30"]]')
+  })
+
+  it('passes an engine rejection to the caller', async function () {
+    fakePluginTestConfig.onRefresh = async () => {
+      throw new Error('Refresh failed')
+    }
+    const { wallet } = await makeFakeCurrencyWallet()
+    await waitForEngineStart(wallet)
+    await expectRejection(wallet.refresh(), 'Error: Refresh failed')
+  })
+})
+
+/**
+ * Gives engines a `refresh`, and returns the wallet ids it runs for.
+ */
+function countRefreshes(): string[] {
+  const calls: string[] = []
+  fakePluginTestConfig.onRefresh = async walletId => {
+    calls.push(walletId)
+  }
+  return calls
+}
+
+async function isEngineRunning(wallet: EdgeCurrencyWallet): Promise<boolean> {
+  const dump = await wallet.dumpData()
+  return dump.data.fakeEngine.running
+}
+
+/**
+ * Waits for `startEngine` to finish, and for the core to notice.
+ */
+async function waitForEngineStart(wallet: EdgeCurrencyWallet): Promise<void> {
+  while (!(await isEngineRunning(wallet))) await snooze(10)
+  await snooze(10)
+}
 
 /**
  * Adds demo transactions to the fake wallet.

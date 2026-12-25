@@ -1015,6 +1015,17 @@ export function makeCurrencyWalletApi(
       const engine = await getEngine()
       return await engine.dumpData()
     },
+    async refresh(): Promise<void> {
+      const { state, walletOutput, walletState } = input.props
+      if (state.paused || walletState.paused) return
+
+      // Only use an engine that is already running. Waiting for one would move
+      // this wallet to the front of the startup queue, and hang until it starts:
+      if (!walletOutput?.engineStarted) return
+      const { engine } = walletOutput
+      if (engine?.refresh == null) return
+      await engine.refresh()
+    },
     async resyncBlockchain(): Promise<void> {
       const engine = await getEngine()
       const shortId = input.props.walletId.slice(0, 2)

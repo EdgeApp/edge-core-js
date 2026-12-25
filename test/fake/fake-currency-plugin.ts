@@ -115,6 +115,18 @@ export interface FakePluginTestConfig {
    * If set, receives each transaction an engine broadcasts.
    */
   onBroadcast?: (transaction: EdgeTransaction) => void
+
+  /**
+   * If set, engines have a `refresh` method, which calls this hook with
+   * the wallet id. A test can count the calls, hold them, or reject them.
+   */
+  onRefresh?: (walletId: string) => Promise<void>
+
+  /**
+   * If set, `startEngine` waits for this promise to resolve. A test
+   * can use it to hold an engine that exists but has not finished starting.
+   */
+  startEngineGate?: Promise<void>
 }
 
 export const fakePluginTestConfig: FakePluginTestConfig = {
@@ -129,7 +141,9 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   onEngineKill: undefined,
   onEngineCallbacks: undefined,
   stakingStatusHook: undefined,
-  onBroadcast: undefined
+  onBroadcast: undefined,
+  onRefresh: undefined,
+  startEngineGate: undefined
 }
 
 /**
@@ -230,6 +244,15 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
   get addCustomToken(): ((token: unknown) => Promise<void>) | undefined {
     if (fakePluginTestConfig.legacyTokenPlugin !== true) return
     return async () => {}
+  }
+
+  // Present only when a test sets the hook:
+  get refresh(): (() => Promise<void>) | undefined {
+    const { onRefresh } = fakePluginTestConfig
+    if (onRefresh == null) return
+    return async () => {
+      await onRefresh(this.walletId)
+    }
   }
 
   constructor(
@@ -338,6 +361,7 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
 
   // Engine state
   async startEngine(): Promise<void> {
+    await fakePluginTestConfig.startEngineGate
     this.running = true
   }
 

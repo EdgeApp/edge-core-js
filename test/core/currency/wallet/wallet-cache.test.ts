@@ -103,6 +103,7 @@ describe('wallet cache', function () {
     fakePluginTestConfig.legacyTokenPlugin = undefined
     fakePluginTestConfig.failEngineFor = undefined
     fakePluginTestConfig.onEngineCallbacks = undefined
+    fakePluginTestConfig.onRefresh = undefined
     fakePluginTestConfig.stakingStatusHook = undefined
     fakeWorldTestConfig.readGate = undefined
     walletCacheLoaderHooks.fallbackSeedGate = undefined
@@ -172,6 +173,32 @@ describe('wallet cache', function () {
     expect(wallet.balances.TOKEN).equals('45')
 
     release()
+    await account.logout()
+  })
+
+  it('refresh does nothing before the engine exists', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+
+    const refreshed: string[] = []
+    fakePluginTestConfig.onRefresh = async walletId => {
+      refreshed.push(walletId)
+    }
+    const { gate, release } = createEngineGate()
+    fakePluginTestConfig.engineGate = gate
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+
+    // This resolves while the engine is still blocked:
+    await wallet.refresh()
+    expect(refreshed).deep.equals([])
+
+    // The same wallet can refresh once its engine runs:
+    release()
+    await wallet.dumpData()
+    await snooze(RACE_WAIT_MS)
+    await wallet.refresh()
+    expect(refreshed).deep.equals([walletId])
     await account.logout()
   })
 
@@ -824,7 +851,8 @@ describe('wallet cache', function () {
     const cacheAssisted = ['getAddresses', 'getReceiveAddress', 'otherMethods']
 
     // Identity, storage-backed, config, and tools surfaces, which
-    // never needed an engine in the first place:
+    // never needed an engine in the first place, plus `refresh`,
+    // which does nothing until an engine is running:
     const engineFree = [
       'changeEnabledTokenIds',
       'changePaused',
@@ -843,6 +871,7 @@ describe('wallet cache', function () {
       'parseUri',
       'paused',
       'publicWalletInfo',
+      'refresh',
       'renameWallet',
       'setFiatCurrencyCode',
       'sync',
