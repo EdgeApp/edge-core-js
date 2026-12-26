@@ -1,14 +1,12 @@
 import { expect } from 'chai'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 
-import {
-  ACCOUNT_CACHE_FILES,
-  accountCacheSaverConfig
-} from '../../../../src/core/account/account-cache-file'
+import { accountCacheSaverConfig } from '../../../../src/core/account/account-cache-file'
 import {
   engineSchedulerConfig,
   getEngineScheduler
 } from '../../../../src/core/currency/wallet/engine-scheduler'
+import { walletCacheLoaderHooks } from '../../../../src/core/currency/wallet/wallet-cache-loader'
 import { EdgeContext, makeFakeEdgeWorld } from '../../../../src/index'
 import { snooze } from '../../../../src/util/snooze'
 import {
@@ -16,12 +14,15 @@ import {
   fakePluginTestConfig
 } from '../../../fake/fake-currency-plugin'
 import { fakeUser } from '../../../fake/fake-user'
+import {
+  changeSealedWallets,
+  pollUntil,
+  SAVE_WAIT_MS,
+  sorted
+} from '../../account/account-cache-helpers'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
-
-// Generous wait for the throttled cache saver (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
 
 // Short wait to prove something has *not* happened:
 const RACE_WAIT_MS = 150
@@ -33,7 +34,8 @@ interface MultiWalletWorld {
 
 /**
  * Logs in once, pads the account out to at least `count` fakecoin
- * wallets, waits for their cache files to persist, and logs out.
+ * wallets, waits for the account cache saver to write their entries,
+ * and logs out.
  * The next login on the returned context is a warm start where every
  * wallet's engine startup enters the scheduler queue. The returned
  * ids cover EVERY wallet in the account (the fake user starts with
@@ -61,37 +63,26 @@ async function makeMultiWalletWorld(count: number): Promise<MultiWalletWorld> {
     walletIds.push(wallet.id)
   }
 
-  // Let the throttled saver persist each wallet's cache file:
+  // Let the throttled saver write every wallet's entry into the
+  // account cache:
   await snooze(SAVE_WAIT_MS)
   await account.logout()
 
   return { context, walletIds }
 }
 
-/** Returns a sorted copy, so order-insensitive comparisons read cleanly. */
-function sorted(list: string[]): string[] {
-  return [...list].sort((a, b) => a.localeCompare(b))
-}
-
-/** Polls until `condition` holds, or fails the test after ~5s. */
-async function pollUntil(condition: () => boolean): Promise<void> {
-  for (let i = 0; i < 100; ++i) {
-    if (condition()) return
-    await snooze(50)
-  }
-  throw new Error('Timed out waiting for a test condition')
-}
-
 describe('engine scheduler', function () {
   beforeEach(function () {
     fakePluginTestConfig.engineGate = undefined
     fakePluginTestConfig.onEngineCreate = undefined
+    walletCacheLoaderHooks.onBulkSeed = undefined
     accountCacheSaverConfig.throttleMs = 50
   })
 
   afterEach(function () {
     fakePluginTestConfig.engineGate = undefined
     fakePluginTestConfig.onEngineCreate = undefined
+    walletCacheLoaderHooks.onBulkSeed = undefined
     accountCacheSaverConfig.throttleMs = 5000
     engineSchedulerConfig.concurrency = 8
     engineSchedulerConfig.slotTimeoutMs = 30000
@@ -196,16 +187,7 @@ describe('engine scheduler', function () {
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     await account.waitForAllWallets()
     await snooze(SAVE_WAIT_MS)
-    accountCacheSaverConfig.throttleMs = 5000
-    for (const path of ACCOUNT_CACHE_FILES) {
-      try {
-        const cache = JSON.parse(await account.localDisklet.getText(path))
-        await account.localDisklet.setText(
-          path,
-          JSON.stringify({ ...cache, wallets: {} })
-        )
-      } catch (error: unknown) {}
-    }
+    await changeSealedWallets(account, () => ({}))
     await account.logout()
     accountCacheSaverConfig.throttleMs = 50
 
@@ -214,12 +196,18 @@ describe('engine scheduler', function () {
     fakePluginTestConfig.onEngineCreate = walletId => created.push(walletId)
     const { gate, release } = createEngineGate()
     fakePluginTestConfig.engineGate = gate
+    const bulkSeeds: string[][] = []
+    walletCacheLoaderHooks.onBulkSeed = ids => bulkSeeds.push(ids)
 
     // Cold wallets cannot emit until their startup work runs,
     // so they bypass the queue: every creation begins even though
     // the single queue slot never opens:
     const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     await pollUntil(() => created.length === walletIds.length)
+
+    // The cache hit still seeds once, with no wallets, so the wallet
+    // pixies stop holding at boot rather than when the keys load:
+    expect(bulkSeeds).deep.equals([[]])
 
     release()
     await account2.waitForAllWallets()

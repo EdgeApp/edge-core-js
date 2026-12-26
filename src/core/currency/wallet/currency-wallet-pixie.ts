@@ -1,5 +1,4 @@
 import { asMaybe } from 'cleaners'
-import { Disklet } from 'disklet'
 import {
   combinePixies,
   filterPixie,
@@ -59,8 +58,6 @@ import { tokenIdsToCurrencyCodes, uniqueStrings } from './enabled-tokens'
 import { getEngineScheduler } from './engine-scheduler'
 import {
   loadWalletCacheSeed,
-  PUBLIC_KEY_CACHE,
-  publicKeyFile,
   walletCacheLoaderHooks
 } from './wallet-cache-loader'
 
@@ -113,9 +110,9 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
       const plugin = state.plugins.currency[pluginId]
       const { currencyCode } = plugin.currencyInfo
 
-      // On a warm account login, one bulk loader reads every wallet's
-      // cache files and seeds them in a single dispatch. Hold our own
-      // read until then (this update re-runs when the dispatch lands):
+      // On a warm account login, the account pixie seeds every wallet
+      // from the account cache file in a single dispatch. Hold our own
+      // lookup until then (this update re-runs when the dispatch lands):
       if (state.accounts[accountId]?.bulkWalletSeedPending) {
         return
       }
@@ -124,10 +121,10 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
 
         // Load the UI-state cache before the storage-wallet sync,
         // so a previously-seen wallet can emit its API object right away.
-        // The bulk loader may have already seeded us; otherwise read our
-        // own files (cold logins, wallets activated after login, bulk
-        // misses). If either file is missing or invalid (first login,
-        // schema bump, corruption), fall through to the cold path:
+        // The bulk seed may have already seeded us; otherwise look our
+        // entry up in the account cache file (cold logins, wallets
+        // activated after login, bulk misses). With no entry (first
+        // login, schema bump, corruption), fall through to the cold path:
         let cacheSeeded =
           walletState.publicWalletInfo != null && walletState.nameLoaded
         if (!cacheSeeded) {
@@ -193,12 +190,10 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         // since new transactions may come in from the network:
         await loadTxFileNames(startupInput)
 
-        // Derive the public keys. The cache seeding path already read
-        // publicKey.json, so reuse that instead of a second disk read:
+        // Derive the public keys, unless the cache seed carried them:
         const tools = await getCurrencyTools(ai, pluginId)
         const publicWalletInfo = await getPublicWalletInfo(
           walletInfo,
-          walletLocalDisklet,
           tools,
           input.props.walletState.publicWalletInfo ?? undefined
         )
@@ -759,27 +754,29 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
 })
 
 /**
- * Attempts to load/derive the wallet public keys.
- * Pass `cachedWalletInfo` when `publicKey.json` was already read
- * (the cache seeding path), so it is not read a second time.
+ * Returns the wallet's public keys: `cachedWalletInfo` (the public
+ * info a loaded wallet already holds, seeded from the account cache
+ * file or derived at engine startup) when the plugin accepts it, and
+ * otherwise keys derived from the private keys. A cached info with
+ * empty keys counts as none: a derive that failed once (the catch
+ * below) and was then cached derives again, even for a plugin with no
+ * `checkPublicKey` to reject it.
  */
 export async function getPublicWalletInfo(
   walletInfo: EdgeWalletInfo,
-  disklet: Disklet,
   tools: EdgeCurrencyTools,
   cachedWalletInfo?: EdgeWalletInfo
 ): Promise<EdgeWalletInfo> {
-  // Try to load the cache:
-  const cached =
-    cachedWalletInfo ??
-    (await publicKeyFile.load(disklet, PUBLIC_KEY_CACHE))?.walletInfo
-  if (cached != null) {
+  if (
+    cachedWalletInfo != null &&
+    Object.keys(cachedWalletInfo.keys).length > 0
+  ) {
     // Return it if it needs not to be upgraded (re-derived):
     if (
       tools.checkPublicKey == null ||
-      (await tools.checkPublicKey(cached.keys))
+      (await tools.checkPublicKey(cachedWalletInfo.keys))
     ) {
-      return cached
+      return cachedWalletInfo
     }
   }
 
@@ -794,10 +791,10 @@ export async function getPublicWalletInfo(
     keys: publicKeys
   }
 
-  // The account cache saver persists these keys along with the rest
-  // of the wallet's boot state, so nothing is written per wallet
-  // here. Older `publicKey.json` files stay on disk as a recovery
-  // net for a boot that cannot read the account cache:
+  // Nothing is written here. The engine-startup caller dispatches the
+  // result into Redux, where the account cache saver picks it up. The
+  // account API passes no cached info for a wallet that has none loaded,
+  // so those calls derive the keys again each time:
   return publicWalletInfo
 }
 

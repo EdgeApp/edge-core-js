@@ -47,6 +47,16 @@ export interface AccountState {
   readonly walletStatesLoaded: boolean
   readonly pauseWallets: boolean
 
+  /**
+   * True once a plain-file pass (`deletePlainCacheFiles`) has completed
+   * for this account on this device, either recorded in the sealed
+   * cache or run this session. It does not mean no plain file is left:
+   * a plain slot written since is still found by the pass's listing.
+   * The cache saver writes it into the sealed cache as
+   * `plainFilesDeleted`.
+   */
+  readonly plainCacheFilesDeleted: boolean
+
   // Login stuff:
   readonly activeAppId: string
   readonly loadFailure: Error | null // Failed to create API object.
@@ -259,6 +269,10 @@ const accountInner = buildReducer<AccountState, RootAction, AccountNext>({
 
   pauseWallets(state = false, action): boolean {
     return action.type === 'LOGIN' ? action.payload.pauseWallets : state
+  },
+
+  plainCacheFilesDeleted(state = false, action): boolean {
+    return action.type === 'ACCOUNT_PLAIN_CACHE_FILES_DELETED' ? true : state
   },
 
   activeAppId: (state = '', action): string => {
@@ -556,18 +570,18 @@ const accountInner = buildReducer<AccountState, RootAction, AccountNext>({
   bulkWalletSeedPending(state = false, action): boolean {
     switch (action.type) {
       case 'ACCOUNT_CACHE_LOADED':
-        // The account pixie's bulk loader is about to read every
-        // wallet's cache files and seed them in a single dispatch;
-        // wallet pixies hold their own fallback reads until then:
+        // The account pixie is about to seed every wallet from the
+        // account cache file in a single dispatch; wallet pixies
+        // hold their own fallback lookups until then:
         return true
 
       case 'CURRENCY_WALLETS_CACHE_LOADED':
         return false
 
       case 'ACCOUNT_KEYS_LOADED':
-        // Backstop: if the bulk loader somehow died, the authoritative
-        // load unwedges the wallet pixies (they fall back to their own
-        // reads):
+        // Backstop: if the bulk seed somehow never came, the
+        // authoritative load unwedges the wallet pixies (they fall
+        // back to their own lookups):
         return false
 
       case 'ACCOUNT_LOAD_FAILED':

@@ -20,7 +20,6 @@ import {
 import { makePeriodicTask } from '../../util/periodic-task'
 import { snooze } from '../../util/snooze'
 import {
-  bulkLoadWalletCaches,
   forgetAccountCache,
   rememberAccountCache,
   seedWalletCachesFromAccount,
@@ -29,7 +28,6 @@ import {
 import { syncLogin } from '../login/login'
 import { waitForPlugins } from '../plugins/plugins-selectors'
 import { RootProps, toApiInput } from '../root-pixie'
-import { makeLocalDisklet } from '../storage/repo'
 import {
   addStorageWallet,
   SYNC_INTERVAL,
@@ -38,6 +36,7 @@ import {
 import { makeAccountApi } from './account-api'
 import {
   accountCacheSaverConfig,
+  deletePlainCacheFiles,
   loadAccountCache,
   saveAccountCache
 } from './account-cache-file'
@@ -135,6 +134,39 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           log.warn('Login: loaded files')
         }
 
+        // Removes the plain cache files earlier versions wrote, in the
+        // background. A logout mid-pass does not stop the deletes (the
+        // files belong to the device, not the session), but the result
+        // is only recorded while the account is still logged in. The
+        // per-wallet names only ever lived in currency wallet folders,
+        // so the account repos' folders, which the app reads and
+        // writes, are left alone:
+        function startPlainFilePass(): void {
+          const state = ai.props.state.accounts[accountId]
+          if (state == null) return
+          deletePlainCacheFiles(
+            ai.props.io,
+            log,
+            accountWalletInfo,
+            state.allWalletInfosFull
+              .filter(info => info.type.startsWith('wallet:'))
+              .map(info => info.id),
+            state.plainCacheFilesDeleted
+          )
+            .then(done => {
+              // Dispatch only when the flag changes. A recorded pass
+              // already set it at boot:
+              const current = ai.props.state.accounts[accountId]
+              if (!done || current == null) return
+              if (current.plainCacheFilesDeleted) return
+              input.props.dispatch({
+                type: 'ACCOUNT_PLAIN_CACHE_FILES_DELETED',
+                payload: { accountId }
+              })
+            })
+            .catch((error: unknown) => input.props.onError(error))
+        }
+
         let emitted = false
         try {
           // Wait for the currency plugins (should already be loaded by now):
@@ -149,13 +181,25 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           // (their infos cannot be cached), this is today's boot,
           // unchanged:
           const { cache: accountCache } = await loadAccountCache(
-            makeLocalDisklet(ai.props.io, accountWalletInfo.id)
+            ai.props.io,
+            accountWalletInfo,
+            log
           )
 
           // Keep the parsed file for the session, so a wallet the bulk
           // seed misses looks its entry up here instead of re-reading
           // both slots:
           rememberAccountCache(accountId, accountCache)
+
+          // Any slot that opened says whether a plain-file pass has
+          // completed for this account on this device, even one that
+          // sends the boot cold:
+          if (accountCache?.plainFilesDeleted === true) {
+            input.props.dispatch({
+              type: 'ACCOUNT_PLAIN_CACHE_FILES_DELETED',
+              payload: { accountId }
+            })
+          }
 
           if (accountCache != null && !accountCache.legacyWallets) {
             input.props.dispatch({
@@ -174,18 +218,12 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
               walletCacheLoaderHooks.onAccountSeed(accountId)
             }
 
-            // Seed every wallet's cache in one dispatch. The current
-            // schema carries them all in the file just read, so the
-            // warm path touches no further disk. A file written by an
-            // older version has none, so those wallets come from
-            // their own files this once, and the saver then folds
-            // them into the consolidated file:
-            const cachedWallets = Object.keys(accountCache.wallets)
-            if (cachedWallets.length > 0) {
-              seedWalletCachesFromAccount(ai, accountId, accountCache.wallets)
-            } else {
-              await bulkLoadWalletCaches(ai, accountId)
-            }
+            // Seed every wallet's cache in one dispatch. The file just
+            // read carries them all, so the warm path touches no
+            // further disk. A wallet with no entry boots cold, and the
+            // dispatch lands even with no seeds, since the wallet
+            // pixies hold for it:
+            seedWalletCachesFromAccount(ai, accountId, accountCache.wallets)
 
             // The GUI already has the account, so retry transient
             // failures instead of leaving the session half-loaded
@@ -222,6 +260,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
               }
             }
             log.warn('Login: complete')
+            startPlainFilePass()
             return await stopUpdates
           }
 
@@ -230,6 +269,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           // Create the API object:
           input.onOutput(makeAccountApi(ai, accountId))
           log.warn('Login: complete')
+          startPlainFilePass()
         } catch (error: unknown) {
           // The account may have logged out while we were loading:
           if (ai.props.state.accounts[accountId] == null) {
@@ -367,18 +407,21 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
   /**
    * Watches the account's cache-relevant Redux state and persists it
-   * to `accountCache.json`, so the next login can start its wallets
+   * to the account cache file, so the next login can start its wallets
    * before the account repo loads. Writes are throttled (trailing
    * edge), never happen after logout, and stop after 3 consecutive
    * failures to avoid log spam. The dirty set deliberately includes
    * account-level `customTokens`: a saver that misses those wipes
-   * custom tokens on the next warm login.
+   * custom tokens on the next warm login. It also includes
+   * `plainCacheFilesDeleted`, so the save after a completed plain-file
+   * pass records it and later logins skip the pass.
    */
   cacheSaver(input: AccountInput) {
     interface CacheSnapshot {
       currencyWalletIds: string[]
       customTokens: EdgePluginMap<EdgeTokenMap>
       legacyWalletInfos: EdgeWalletInfo[]
+      plainCacheFilesDeleted: boolean
       walletStates: EdgeWalletStates
 
       /**
@@ -468,9 +511,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
     /**
      * Collects every active wallet's cache-relevant Redux state.
-     * This is the whole point of the consolidated file: one writer
-     * for the entire account, instead of one throttled writer per
-     * wallet all racing for the same bridge.
+     * One file holds the entire account, so one writer serves every
+     * wallet instead of each racing for the same bridge.
      */
     function collectWallets(): {
       [walletId: string]: AccountCacheWallet
@@ -479,11 +521,11 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
       // Start from what the file already holds, so a wallet that is
       // archived (or simply not running this session) keeps its cached
-      // boot state, the way its own file used to just sit on disk.
-      // Entries for wallets the account no longer has are dropped, so
-      // this cannot grow without bound. The wallet list is the test,
-      // not `walletStates`, which only lists wallets with an explicit
-      // state and would drop a plain wallet that is merely not loaded:
+      // boot state. Entries for wallets the account no longer has are
+      // dropped, so this cannot grow without bound. The wallet list is
+      // the test, not `walletStates`, which only lists wallets with an
+      // explicit state and would drop a plain wallet that is merely not
+      // loaded:
       const wallets: { [walletId: string]: AccountCacheWallet } = {}
       for (const walletId of Object.keys(lastWallets)) {
         if (accountState.walletInfos[walletId] == null) continue
@@ -497,10 +539,10 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
         // Skip a wallet that has not finished loading its
         // authoritative files, so a cold start never caches
-        // placeholder values (the per-wallet saver's old guard). The
-        // token-file flag is the sticky one, so a resync, which clears
-        // `tokenFileLoaded` but keeps the enabled list, does not
-        // freeze this wallet's entry for the rest of the session:
+        // placeholder values. The token-file flag is the sticky one,
+        // so a resync, which clears `tokenFileLoaded` but keeps the
+        // enabled list, does not freeze this wallet's entry for the
+        // rest of the session:
         const {
           fiatLoaded,
           nameLoaded,
@@ -543,6 +585,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         currencyWalletIds: accountState.currencyWalletIds,
         customTokens: accountState.customTokens,
         legacyWalletInfos: accountState.legacyWalletInfos,
+        plainCacheFilesDeleted: accountState.plainCacheFilesDeleted,
         walletStates: accountState.walletStates,
         walletStamp: pendingStamp
       }
@@ -568,16 +611,14 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
       }
 
       try {
-        const disklet = makeLocalDisklet(
-          input.props.io,
-          accountState.accountWalletInfo.id
-        )
+        const { io } = input.props
+        const { accountWalletInfo } = accountState
 
         // Resolve the starting slot once. A fresh session must not
         // overwrite the generation it booted from, or a kill during
         // this very first write would leave nothing intact:
         if (nextSlot == null) {
-          const existing = await loadAccountCache(disklet)
+          const existing = await loadAccountCache(io, accountWalletInfo)
           nextSlot = existing.nextSlot
           sequence = existing.cache?.sequence ?? 0
           lastWallets = existing.cache?.wallets ?? {}
@@ -591,10 +632,11 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           legacyWallets,
           walletStates: snapshot.walletStates,
           configOtherMethodNames,
-          wallets
+          wallets,
+          plainFilesDeleted: snapshot.plainCacheFilesDeleted
         }
         const startMs = Date.now()
-        nextSlot = await saveAccountCache(disklet, nextSlot, file)
+        nextSlot = await saveAccountCache(io, accountWalletInfo, nextSlot, file)
 
         // A wallet activated later this session seeds from the memo,
         // so it has to follow the disk. A wallet created after boot
@@ -648,6 +690,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           lastSaved.currencyWalletIds === accountState.currencyWalletIds &&
           lastSaved.customTokens === accountState.customTokens &&
           lastSaved.legacyWalletInfos === accountState.legacyWalletInfos &&
+          lastSaved.plainCacheFilesDeleted ===
+            accountState.plainCacheFilesDeleted &&
           lastSaved.walletStates === accountState.walletStates &&
           sameStamp(lastSaved.walletStamp, walletStamp)
         ) {

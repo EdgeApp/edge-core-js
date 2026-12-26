@@ -126,6 +126,15 @@ export type RootAction =
       }
     }
   | {
+      // A plain-file pass has completed for this account on this
+      // device: either the sealed cache records one, or one just
+      // finished.
+      type: 'ACCOUNT_PLAIN_CACHE_FILES_DELETED'
+      payload: {
+        accountId: string
+      }
+    }
+  | {
       // Fired when somebody changes the currency settings for a plugin.
       type: 'ACCOUNT_PLUGIN_SETTINGS_CHANGED'
       payload: {
@@ -317,8 +326,8 @@ export type RootAction =
       }
     }
   | {
-      // Called when the wallet's UI-state cache file loads from disk,
-      // seeding Redux before the engine exists.
+      // Seeds one wallet's Redux state from its entry in the account
+      // cache, before the engine exists.
       type: 'CURRENCY_WALLET_CACHE_LOADED'
       payload: {
         addresses: { [tokenIdKey: string]: EdgeAddress[] }
@@ -333,8 +342,8 @@ export type RootAction =
       }
     }
   | {
-      // Called when the bulk loader finishes reading every active
-      // wallet's cache files, seeding all of them in one dispatch.
+      // Called when the account pixie seeds every active wallet from
+      // the account cache file, all of them in one dispatch.
       // The wallet reducer's filter hands each wallet its own seed,
       // and the account reducer uses it to clear `bulkWalletSeedPending`.
       type: 'CURRENCY_WALLETS_CACHE_LOADED'

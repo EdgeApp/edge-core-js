@@ -710,7 +710,7 @@ export const currencyWalletReducer = filterReducer<
   CurrencyWalletNext,
   RootAction
 >(currencyWalletInner, (action, next) => {
-  // The bulk loader seeds every wallet in one dispatch;
+  // The bulk seed covers every wallet in one dispatch;
   // hand each wallet its own seed as the per-wallet action:
   if (action.type === 'CURRENCY_WALLETS_CACHE_LOADED') {
     const seed = action.payload.seeds[next.id]
