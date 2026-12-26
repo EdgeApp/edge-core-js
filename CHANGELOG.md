@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.56.0 (2026-12-26)
+
 - changed: Fake-world `allowNetworkAccess` also fakes the login/info/sync hosts under `*.edgetest.co`.
 - changed: `validateServer` accepts `https`/`wss` servers under `*.edgetest.co`, the Edge test stack domain.
 
