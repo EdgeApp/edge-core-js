@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- changed: Fake-world `allowNetworkAccess` also fakes the login/info/sync hosts under `*.edgetest.co`.
+- changed: `validateServer` accepts `https`/`wss` servers under `*.edgetest.co`, the Edge test stack domain.
+
 ## 2.55.1 (2026-11-14)
 
 - fixed: Android keyboard no longer stays open with no input focused after a text input closes.
