@@ -120,7 +120,9 @@ describe('releaseInfo main', function () {
       version: '2.10.0',
       write: text => output.push(text)
     })
-    expect(urls).deep.equals(['https://registry.npmjs.org/edge-core-js'])
+    expect(urls).deep.equals([
+      'https://registry.npmjs.org/edge-core-js?write=true'
+    ])
     expect(output.join('')).equals('dist-tag=latest\npublished=false\n')
   })
 
@@ -177,7 +179,7 @@ describe('releaseInfo main', function () {
         version: '2.10.0',
         write: neverWrite
       }),
-      'Error: https://registry.npmjs.org/edge-core-js returned status 500'
+      'Error: https://registry.npmjs.org/edge-core-js?write=true returned status 500'
     )
   })
 })

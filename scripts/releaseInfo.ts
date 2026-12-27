@@ -5,7 +5,9 @@ import { asJSON, asObject, asString, asUnknown } from 'cleaners'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 
-const REGISTRY_URL = 'https://registry.npmjs.org/edge-core-js'
+// The plain URL comes from a cache, and can be 5 minutes old. npm's own client
+// adds `write=true` to skip that cache when it is about to change a package:
+const REGISTRY_URL = 'https://registry.npmjs.org/edge-core-js?write=true'
 
 const asPackageJson = asJSON(asObject({ version: asString }))
 const packageJson = asPackageJson(
