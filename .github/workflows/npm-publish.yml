@@ -1,0 +1,72 @@
+# Stages a pushed v* tag on npm, where a package owner approves it with 2FA.
+# docs/releasing.md is the runbook.
+name: npm publish
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: # Builds and packs, and never stages
+permissions:
+  contents: read
+concurrency:
+  # Tags run one at a time. A run cannot see a version that is still staged, so
+  # approve or reject each version before tagging the next.
+  # Manual runs never stage, so they have their own group:
+  group: npm-publish-${{ github.event_name }}
+  cancel-in-progress: false
+# Actions are pinned to commits, since their code can change what npm receives:
+jobs:
+  build:
+    name: Build and verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      dist-tag: ${{ steps.info.outputs.dist-tag }}
+      published: ${{ steps.info.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - id: info
+        run: node -r sucrase/register scripts/releaseInfo.ts >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'push' && steps.info.outputs.published == 'true'
+        run: echo "::warning::npm already has $GITHUB_REF_NAME, so this run stages nothing"
+      - run: npm run verify
+      # The prepare step in verify built lib/ and the Android assets, which git
+      # ignores. Pack those tested files without building again:
+      - run: mkdir pack && npm pack --ignore-scripts --pack-destination pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: pack/*.tgz
+          if-no-files-found: error
+  # Only this job can get an npm credential, so it runs no repository code:
+  publish:
+    name: Stage for approval
+    needs: build
+    if: github.event_name == 'push' && needs.build.outputs.published == 'false'
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      # Staged publishing needs npm 11.15.0 or later. The exact version keeps a
+      # new npm release out of the job that can stage:
+      - run: npm install -g npm@11.17.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: pack
+      - env:
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+        run: npm stage publish ./pack/*.tgz --access public --tag "$DIST_TAG"

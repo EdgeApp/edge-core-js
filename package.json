@@ -12,7 +12,7 @@
   "homepage": "https://edge.app",
   "repository": {
     "type": "git",
-    "url": "git@github.com:EdgeApp/edge-core-js.git"
+    "url": "git+https://github.com/EdgeApp/edge-core-js.git"
   },
   "license": "SEE LICENSE IN LICENSE",
   "author": "Airbitz, Inc.",
