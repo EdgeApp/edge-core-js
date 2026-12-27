@@ -1,0 +1,61 @@
+# Publishes a pushed v* tag to npm. docs/releasing.md is the runbook.
+name: npm publish
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: # Builds and packs, and never publishes
+permissions:
+  contents: read
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: Build and verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      dist-tag: ${{ steps.info.outputs.dist-tag }}
+      published: ${{ steps.info.outputs.published }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - id: info
+        run: node -r sucrase/register scripts/releaseInfo.ts >> "$GITHUB_OUTPUT"
+      - run: npm run verify
+      - run: mkdir pack && npm pack --ignore-scripts --pack-destination pack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: pack/*.tgz
+          if-no-files-found: error
+  # Only this job can get an npm credential, so it runs no repository code:
+  publish:
+    name: Publish
+    needs: build
+    if: github.event_name == 'push' && needs.build.outputs.published == 'false'
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - run: npm install -g npm@11.17.0
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: pack
+      - env:
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+        run: npm publish ./pack/*.tgz --access public --tag "$DIST_TAG"
