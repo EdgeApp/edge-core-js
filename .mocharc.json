@@ -1,4 +1,4 @@
 {
-  "require": "sucrase/register",
-  "spec": "test/**/*.test.ts"
+  "file": ["test/setup.test.ts"],
+  "require": "sucrase/register"
 }

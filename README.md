@@ -98,4 +98,6 @@ Run `npm install` to download dependencies, and then run `npm run prepare` to bu
 
 Use `npm run verify` to run all our code-quality tools. All sources are in the [JavaScript Standard Style](http://standardjs.com/) + [Prettier](https://prettier.io/). We check files prior to each commit, so if you have formatting issues, you can run `npm run fix` to fix them automatically.
 
+`verify` splits the mocha tests over three processes. To give a slow test file its own process, name it in a `verify.test-*` script, and add an `--ignore` for it to `verify.test-rest`. An `--ignore` without a matching script drops that file from CI. Keep `spec` out of `.mocharc.json`, since it would add its files to every process.
+
 If you use Visual Studio Code, consider installing the [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) extension. This will give you nice error highlighting as you work, along with quick fixes for formatting issues.
