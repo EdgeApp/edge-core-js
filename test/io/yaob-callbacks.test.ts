@@ -46,6 +46,8 @@ interface FakeWebView {
 interface FakeHost {
   errors: string[]
   loaded: string[]
+  reloads: YaobCallbacks.PageReloadInfo[]
+  staleErrors: string[]
 
   /** Connects the WebView component to the bridge. */
   mount: () => void
@@ -76,12 +78,11 @@ const unmountedError = 'Error: edge-core: The WebView has been unmounted.'
 const limitError =
   'Error: edge-core: The WebView died 3 times in a row while loading.'
 
-const { makeYaobCallbacks } = requireWithFakes<typeof YaobCallbacks>(
-  require.resolve('../../src/io/react-native/yaob-callbacks'),
-  {
-    'react-native': fakeReactNative
-  }
-)
+const { countPendingCalls, makeYaobCallbacks } = requireWithFakes<
+  typeof YaobCallbacks
+>(require.resolve('../../src/io/react-native/yaob-callbacks'), {
+  'react-native': fakeReactNative
+})
 
 /**
  * Waits for promises that are ready to settle.
@@ -115,13 +116,21 @@ function makeFakeHost(
   const webview: FakeWebView = {}
   const errors: string[] = []
   const loaded: string[] = []
+  const reloads: YaobCallbacks.PageReloadInfo[] = []
+  const staleErrors: string[] = []
 
   const callbacks = makeYaobCallbacks<FakeApi>({
     onError(error) {
       errors.push(String(error))
     },
+    onReload(info) {
+      reloads.push(info)
+    },
     async onRoot(root) {
       loaded.push(await root.load())
+    },
+    onStaleError(error) {
+      staleErrors.push(String(error))
     },
     ...overrides
   })
@@ -129,6 +138,8 @@ function makeFakeHost(
   const host: FakeHost = {
     errors,
     loaded,
+    reloads,
+    staleErrors,
 
     mount() {
       callbacks.setRef(webview as unknown as EdgeCoreWebViewRef)
@@ -217,6 +228,49 @@ describe('makeYaobCallbacks', function () {
     await waitFor(() => host.loaded.length > 0)
     expect(host.loaded).deep.equals(['second'])
     expect(host.errors).deep.equals([])
+    expect(host.staleErrors).deep.equals([])
+    expect(host.reloads).deep.equals([
+      { loading: true, pendingCalls: { load: 1 } }
+    ])
+  })
+
+  it('describes a page that dies after loading', async function () {
+    let api: FakeApi | undefined
+    const host = makeFakeHost({
+      async onRoot(root) {
+        await root.load()
+        api = root
+      }
+    })
+    const page = host.startPage('first')
+    await page.loadStarted
+    page.finishLoad()
+    await waitFor(() => api != null)
+
+    // Leave two calls hanging:
+    const calls = [api?.hang(), api?.hang()]
+    const settled = Promise.allSettled(calls)
+    await host.startPage('second').loadStarted
+    expect(host.reloads).deep.equals([
+      { loading: false, pendingCalls: { hang: 2 } }
+    ])
+    expect((await settled).map(result => result.status)).deep.equals([
+      'rejected',
+      'rejected'
+    ])
+    expect(host.errors).deep.equals([])
+  })
+
+  it('describes the last reload before reporting an error', async function () {
+    const order: string[] = []
+    const host = makeFakeHost({
+      onError: () => order.push('error'),
+      onReload: () => order.push('reload')
+    })
+    for (const name of ['first', 'second', 'third', 'fourth']) {
+      await host.startPage(name).loadStarted
+    }
+    expect(order).deep.equals(['reload', 'reload', 'reload', 'error'])
   })
 
   it('reports an error once if three pages in a row die', async function () {
@@ -339,6 +393,30 @@ describe('makeYaobCallbacks', function () {
       await waitFor(() => ready === i)
     }
     expect(host.errors).deep.equals([])
+    expect(host.reloads.map(info => info.loading)).deep.equals([
+      false,
+      false,
+      false
+    ])
+  })
+
+  it('logs a failure that has nothing to do with the reload', async function () {
+    let failHost: (error: Error) => void = () => {}
+    const host = makeFakeHost({
+      async onRoot(root) {
+        root.load().catch(() => 'The page died, as expected')
+        await new Promise((resolve, reject) => {
+          failHost = reject
+        })
+      }
+    })
+    await host.startPage('first').loadStarted
+    const failFirst = failHost
+    await host.startPage('second').loadStarted
+    failFirst(new Error('Bad setup'))
+    await flushPromises()
+    expect(host.staleErrors).deep.equals(['Error: Bad setup'])
+    expect(host.errors).deep.equals([])
   })
 
   it('reports a host failure after the page was ready', async function () {
@@ -358,6 +436,7 @@ describe('makeYaobCallbacks', function () {
     failFirst(new Error('Bad host'))
     await flushPromises()
     expect(host.errors).deep.equals(['Error: Bad host'])
+    expect(host.staleErrors).deep.equals([])
   })
 
   it('ignores calls to a dead page once it was ready', async function () {
@@ -389,6 +468,7 @@ describe('makeYaobCallbacks', function () {
     await flushPromises()
     expect(calls.length).equals(3)
     expect(host.errors).deep.equals([])
+    expect(host.staleErrors).deep.equals([])
   })
 
   it('reports a failure without an error object', async function () {
@@ -403,6 +483,11 @@ describe('makeYaobCallbacks', function () {
     expect(host.errors).deep.equals(['undefined'])
   })
 
+  it('counts no pending calls if YAOB changes its internals', function () {
+    const bridge = { _state: {} } as unknown as Bridge
+    expect(countPendingCalls(bridge)).deep.equals({})
+  })
+
   it('keeps the new page running if the host throws', async function () {
     const originalError = console.error
     const logged: string[] = []
@@ -415,8 +500,18 @@ describe('makeYaobCallbacks', function () {
         onError() {
           throw new Error('Bad host')
         },
+        onReload() {
+          throw new Error('Bad logger')
+        },
         async onRoot(root) {
-          host.loaded.push(await root.load())
+          try {
+            host.loaded.push(await root.load())
+          } catch {
+            throw new Error('Bad setup')
+          }
+        },
+        onStaleError() {
+          throw new Error('Bad stale logger')
         }
       })
       await host.startPage('first').loadStarted
@@ -430,6 +525,13 @@ describe('makeYaobCallbacks', function () {
       console.error = originalError
     }
     expect(host.loaded).deep.equals(['fourth'])
-    expect(logged).deep.equals(['Error: Bad host'])
+    const stale = 'Error: Bad stale logger'
+    expect(logged.filter(line => line === stale).length).equals(3)
+    expect(logged.filter(line => line !== stale)).deep.equals([
+      'Error: Bad logger',
+      'Error: Bad logger',
+      'Error: Bad logger',
+      'Error: Bad host'
+    ])
   })
 })

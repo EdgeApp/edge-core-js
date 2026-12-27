@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: Log a breadcrumb with the unanswered calls when the React Native WebView reloads.
 - fixed: Keep loading when the React Native WebView restarts during startup, instead of reporting a fatal error.
 
 ## 2.56.0 (2026-12-26)

@@ -8,12 +8,12 @@ import { validateServer } from '../util/validateServer'
 import { Dispatch } from './actions'
 import { CLIENT_FILE_NAME, clientFile } from './context/client-file'
 import { INFO_CACHE_FILE_NAME, infoCacheFile } from './context/info-cache-file'
-import { filterLogs, LogBackend, makeLog } from './log/log'
+import { defaultLogSettings, filterLogs, LogBackend, makeLog } from './log/log'
 import { loadAirbitzStashes } from './login/airbitz-stashes'
 import { loadStashes } from './login/login-stash'
 import { PluginIos, watchPlugins } from './plugins/plugins-actions'
 import { RootOutput, rootPixie, RootProps } from './root-pixie'
-import { defaultLogSettings, reducer, RootState } from './root-reducer'
+import { reducer, RootState } from './root-reducer'
 
 let allContexts: EdgeContext[] = []
 

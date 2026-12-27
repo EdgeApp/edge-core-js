@@ -15,16 +15,30 @@ export interface YaobCallbacks {
   setRef: (element: EdgeCoreWebViewRef | null) => void
 }
 
+/**
+ * Describes an inner HTML page that went away.
+ */
+export interface PageReloadInfo {
+  /** True if the page was still loading. */
+  loading: boolean
+
+  /** How many calls the page never answered, by method name. */
+  pendingCalls: { [methodName: string]: number }
+}
+
 export interface YaobCallbackOptions<Root> {
   /** A message prefix. Enables debugging if present. */
   debug?: string
 
   /**
    * Called if `onRoot` rejects, or once if several pages in a row die while
-   * loading. If a page dies while loading, its own `onRoot` rejection is not
-   * an error, since the next page gets a fresh `onRoot` call.
+   * loading. If a page dies while loading, its own `onRoot` rejection goes to
+   * `onStaleError` instead, since the next page gets a fresh `onRoot` call.
    */
   onError: (error: unknown) => void
+
+  /** Called when a new page replaces an old one, for logging. */
+  onReload: (info: PageReloadInfo) => void
 
   /**
    * Called when the inner HTML sends a root object.
@@ -33,6 +47,12 @@ export interface YaobCallbackOptions<Root> {
    * during any later host work does not count as an interrupted load.
    */
   onRoot: (root: Root, onReady: () => void) => Promise<void>
+
+  /**
+   * Called if `onRoot` rejects for a page that was replaced while loading,
+   * for logging. Skips the error that the replacement itself causes.
+   */
+  onStaleError: (error: unknown) => void
 }
 
 /**
@@ -64,7 +84,7 @@ const MAX_INTERRUPTED_LOADS = 3
 export function makeYaobCallbacks<Root>(
   opts: YaobCallbackOptions<Root>
 ): YaobCallbacks {
-  const { debug, onError, onRoot } = opts
+  const { debug, onError, onReload, onRoot, onStaleError } = opts
   let session: PageSession | undefined
   let interruptedLoads = 0
   let gatedRoot: Root | undefined
@@ -89,7 +109,10 @@ export function makeYaobCallbacks<Root>(
       // The replacement page gets its own `onRoot` call:
       const { closeError, loading } = rootSession
       if (closeError != null && isCloseError(error, closeError)) return
-      if (session !== rootSession && loading) return
+      if (session !== rootSession && loading) {
+        callHost(onStaleError, error)
+        return
+      }
       finishLoad(rootSession)
       onError(error)
     })
@@ -102,17 +125,22 @@ export function makeYaobCallbacks<Root>(
 
     // This is a terrible hack. We are using our inside knowledge
     // of YAOB's message format to determine when the client has restarted.
-    let interrupted = false
+    let restart: { error: Error; info: PageReloadInfo } | undefined
     if (
       session != null &&
       message.events != null &&
       message.events.find((event: any) => event.localId === 0) != null
     ) {
-      interrupted = session.loading
-      if (interrupted) ++interruptedLoads
-      const closeError = new Error('edge-core: The WebView has been unmounted.')
-      session.closeError = closeError
-      session.bridge.close(closeError)
+      restart = {
+        error: new Error('edge-core: The WebView has been unmounted.'),
+        info: {
+          loading: session.loading,
+          pendingCalls: countPendingCalls(session.bridge)
+        }
+      }
+      if (session.loading) ++interruptedLoads
+      session.closeError = restart.error
+      session.bridge.close(restart.error)
       session = undefined
     }
 
@@ -158,7 +186,9 @@ export function makeYaobCallbacks<Root>(
     session.bridge.handleMessage(message)
 
     // Only call the host once the new page is running:
-    if (interrupted && interruptedLoads === MAX_INTERRUPTED_LOADS) {
+    if (restart == null) return
+    callHost(onReload, restart.info)
+    if (restart.info.loading && interruptedLoads === MAX_INTERRUPTED_LOADS) {
       callHost(
         onError,
         new Error(
@@ -198,4 +228,22 @@ function isCloseError(error: unknown, closeError: Error): boolean {
   return (
     error instanceof TypeError && error.message.includes(' of closed proxy')
   )
+}
+
+/**
+ * Uses our inside knowledge of YAOB to find the calls awaiting a reply.
+ */
+export function countPendingCalls(
+  bridge: Bridge
+): PageReloadInfo['pendingCalls'] {
+  // This is only for logging, so a YAOB change must not break the reload:
+  const calls: { [callId: string]: { name: string } } =
+    // @ts-expect-error
+    bridge._state.pendingCalls ?? {}
+
+  const out: PageReloadInfo['pendingCalls'] = {}
+  for (const { name } of Object.values(calls)) {
+    out[name] = (out[name] ?? 0) + 1
+  }
+  return out
 }
