@@ -6,6 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
+  # A new push cancels a pull request's old run, but never a run on master:
   group: ci-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
   cancel-in-progress: true
 jobs:
