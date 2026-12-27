@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- added: `getDisplayPublicKeyParts` on `EdgeAccount` and `EdgeCurrencyTools`, to show each public key separately.
+- deprecated: `EdgeCurrencyTools.getDisplayPublicKeys`, replaced by `getDisplayPublicKeyParts`.
+
 ## 2.56.0 (2026-12-26)
 
 - changed: Fake-world `allowNetworkAccess` also fakes the login/info/sync hosts under `*.edgetest.co`.

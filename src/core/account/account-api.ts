@@ -15,6 +15,7 @@ import {
   EdgeCurrencyTools,
   EdgeCurrencyWallet,
   EdgeDataStore,
+  EdgeDisplayKeyPart,
   EdgeGetActivationAssetsOptions,
   EdgeGetActivationAssetsResults,
   EdgeLobby,
@@ -631,6 +632,26 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
       const out = await engine.getDisplayPublicSeed()
       if (out == null) throw new Error('The engine failed to return a key')
       return out
+    },
+
+    async getDisplayPublicKeyParts(
+      walletId: string
+    ): Promise<EdgeDisplayKeyPart[]> {
+      const { privateInfo, tools } = await getPrivateInfoAndTools(
+        ai,
+        accountId,
+        walletId
+      )
+      if (tools.getDisplayPublicKeyParts == null) {
+        // Some plugins return a private view key here,
+        // and the core cannot tell which ones do:
+        const value = await out.getDisplayPublicKey(walletId)
+        return [{ name: 'unstructured', value, secret: true }]
+      }
+
+      return await tools.getDisplayPublicKeyParts(
+        await loadPublicInfo(ai, privateInfo, tools)
+      )
     },
 
     async getRawPrivateKey(walletId: string): Promise<object> {

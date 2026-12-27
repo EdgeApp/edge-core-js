@@ -28,6 +28,26 @@ Not all wallets can operate with just public keys. Monero, in particular, has tr
 
 Since Edge doesn't have this feature yet, the public key format is "work in progress". We _do_ cache some elements of these keys on disk for faster startup times, so the format needs to at least be semi-functional.
 
+## Display key parts
+
+The `getDisplayPublicKeyParts` method lists the public keys a wallet can show to its owner, in display order. Each part has a name, a value, and a `secret` flag. The value is a bare key, except in the core's `unstructured` part below. The flag is true if the value must stay private.
+
+The core passes these parts through without checking the names. Plugins should use the following names where they fit, since the GUI has labels for them:
+
+| Name                                               | Secret | Intended for        |
+| -------------------------------------------------- | ------ | ------------------- |
+| `address`, `publicKey`                             | no     | most plugins        |
+| `ownerPublicKey`, `activePublicKey`                | no     | EOS, Telos, WAX     |
+| `bip32Xpub`, `bip44Xpub`, `bip49Xpub`, `bip84Xpub` | no     | Bitcoin-like chains |
+| `accountXpub`                                      | no     | Filecoin            |
+| `rootPublicKey`                                    | no     | Cardano             |
+| `privateViewKey`                                   | yes    | Monero              |
+| `publicViewKey`, `publicSpendKey`                  | no     | Monero              |
+| `viewingKey`                                       | yes    | Zcash, Pirate Chain |
+| `unstructured`                                     | yes    | core fallback only  |
+
+If a plugin does not provide parts, the core returns its `getDisplayPublicKey` text as a single `unstructured` part. This text can contain labels, several lines, or a private view key.
+
 # Detailed key formats
 
 ## Storage keys

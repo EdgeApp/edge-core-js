@@ -1,11 +1,13 @@
 import { makeAssertLog } from 'assert-log'
 import { expect } from 'chai'
-import { describe, it } from 'mocha'
+import { afterEach, describe, it } from 'mocha'
 
 import {
   EdgeAccount,
+  EdgeDisplayKeyPart,
   EdgeSwapSendRequest,
   EdgeTransaction,
+  EdgeWalletInfo,
   EdgeWalletInfoFull,
   makeFakeEdgeWorld
 } from '../../../src/index'
@@ -17,6 +19,9 @@ import { fakeUser } from '../../fake/fake-user'
 const plugins = { fakecoin: true, tulipcoin: true }
 const contextOptions = { apiKey: '', appId: '', plugins }
 const quiet = { onLog() {} }
+
+// The fake user's fakecoin wallet:
+const walletId = 'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54='
 
 function findWallet(
   walletInfos: EdgeWalletInfoFull[],
@@ -168,7 +173,7 @@ describe('account', function () {
 
     const ids = account.activeWalletIds
     expect(ids).deep.equals([
-      'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54=',
+      walletId,
       '3ZR9nMKd0vpZgEcSbehoBsLoLlFWMJhBbsxTs/d/jqA='
     ])
   })
@@ -178,7 +183,6 @@ describe('account', function () {
     const context = await world.makeEdgeContext(contextOptions)
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
 
-    const walletId = 'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54='
     expect(account.getWalletInfo(walletId)?.created).deep.equals(
       new Date('2024-01-01')
     )
@@ -192,6 +196,87 @@ describe('account', function () {
     })
     expect(await account.getDisplayPrivateKey(walletId)).deep.equals('xpriv')
     expect(await account.getDisplayPublicKey(walletId)).deep.equals('xpub')
+  })
+
+  describe('display public key parts', function () {
+    async function makeTestAccount(): Promise<EdgeAccount> {
+      const world = await makeFakeEdgeWorld([fakeUser], quiet)
+      const context = await world.makeEdgeContext(contextOptions)
+      return await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    }
+
+    afterEach(function () {
+      fakePluginTestConfig.getDisplayPublicKeyParts = undefined
+      fakePluginTestConfig.omitDisplayPublicKey = undefined
+      fakePluginTestConfig.engineDisplayPublicSeed = undefined
+    })
+
+    it('passes plugin parts through in order', async function () {
+      const parts: EdgeDisplayKeyPart[] = [
+        { name: 'bip84Xpub', value: 'zpub', secret: false },
+        { name: 'bip49Xpub', value: 'ypub', secret: false },
+        { name: 'futureKey', value: 'something', secret: true }
+      ]
+      const infos: EdgeWalletInfo[] = []
+      fakePluginTestConfig.getDisplayPublicKeyParts = info => {
+        infos.push(info)
+        return [...parts]
+      }
+      const account = await makeTestAccount()
+
+      expect(await account.getDisplayPublicKeyParts(walletId)).deep.equals(
+        parts
+      )
+      expect(await account.getDisplayPublicKey(walletId)).equals('xpub')
+
+      // The plugin sees the public keys, never the private ones:
+      expect(infos.map(info => info.keys)).deep.equals([
+        { fakeAddress: 'FakePublicAddress' }
+      ])
+    })
+
+    it('wraps the display key if the plugin has no parts', async function () {
+      const account = await makeTestAccount()
+
+      expect(await account.getDisplayPublicKeyParts(walletId)).deep.equals([
+        { name: 'unstructured', value: 'xpub', secret: true }
+      ])
+      expect(await account.getDisplayPublicKey(walletId)).equals('xpub')
+    })
+
+    it('wraps a display key that comes from the engine', async function () {
+      fakePluginTestConfig.omitDisplayPublicKey = true
+      fakePluginTestConfig.engineDisplayPublicSeed = () => 'ypub\nzpub'
+      const account = await makeTestAccount()
+      await account.waitForCurrencyWallet(walletId)
+
+      expect(await account.getDisplayPublicKeyParts(walletId)).deep.equals([
+        { name: 'unstructured', value: 'ypub\nzpub', secret: true }
+      ])
+      expect(await account.getDisplayPublicKey(walletId)).equals('ypub\nzpub')
+    })
+
+    it('rejects if the plugin has no display key', async function () {
+      fakePluginTestConfig.omitDisplayPublicKey = true
+      const account = await makeTestAccount()
+      await account.waitForCurrencyWallet(walletId)
+
+      const message =
+        'Error: getDisplayPublicKey unsupported by wallet:fakecoin'
+      await expectRejection(account.getDisplayPublicKeyParts(walletId), message)
+      await expectRejection(account.getDisplayPublicKey(walletId), message)
+    })
+
+    it('rejects if the engine returns no display key', async function () {
+      fakePluginTestConfig.omitDisplayPublicKey = true
+      fakePluginTestConfig.engineDisplayPublicSeed = () => null
+      const account = await makeTestAccount()
+      await account.waitForCurrencyWallet(walletId)
+
+      const message = 'Error: The engine failed to return a key'
+      await expectRejection(account.getDisplayPublicKeyParts(walletId), message)
+      await expectRejection(account.getDisplayPublicKey(walletId), message)
+    })
   })
 
   it('parses a URI without a wallet', async function () {
@@ -335,10 +420,10 @@ describe('account', function () {
     await account.changeWalletStates({
       'l3A0+Sx7oNFmrmRa1eefkCxbF9Y3ya9afVadVOBLgT8=': { sortIndex: 1 },
       'JN4meEIJO05QhDMN3QZd48Qh7F1xHUpUmy2oEhg9DdY=': { deleted: true },
-      'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54=': { sortIndex: 0 }
+      [walletId]: { sortIndex: 0 }
     })
     await account.changeWalletStates({
-      'narfavJN4rp9ZzYigcRj1i0vrU2OAGGp4+KksAksj54=': { archived: true }
+      [walletId]: { archived: true }
     })
     const allKeys = account.allKeys
     expect(allKeys[0].sortIndex).equals(1)

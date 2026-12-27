@@ -9,6 +9,7 @@ import {
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   EdgeDataDump,
+  EdgeDisplayKeyPart,
   EdgeFreshAddress,
   EdgeGetReceiveAddressOptions,
   EdgeGetTransactionsOptions,
@@ -115,6 +116,25 @@ export interface FakePluginTestConfig {
    * If set, receives each transaction an engine broadcasts.
    */
   onBroadcast?: (transaction: EdgeTransaction) => void
+
+  /**
+   * If set, the tools provide `getDisplayPublicKeyParts`,
+   * and it calls this with the wallet info the core passes in.
+   */
+  getDisplayPublicKeyParts?: (
+    publicWalletInfo: EdgeWalletInfo
+  ) => EdgeDisplayKeyPart[]
+
+  /**
+   * If set, the tools lack `getDisplayPublicKey`,
+   * which makes the core ask a running engine for the key.
+   */
+  omitDisplayPublicKey?: boolean
+
+  /**
+   * If set, engines provide this `getDisplayPublicSeed` method.
+   */
+  engineDisplayPublicSeed?: () => string | null
 }
 
 export const fakePluginTestConfig: FakePluginTestConfig = {
@@ -129,7 +149,10 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   onEngineKill: undefined,
   onEngineCallbacks: undefined,
   stakingStatusHook: undefined,
-  onBroadcast: undefined
+  onBroadcast: undefined,
+  getDisplayPublicKeyParts: undefined,
+  omitDisplayPublicKey: undefined,
+  engineDisplayPublicSeed: undefined
 }
 
 /**
@@ -230,6 +253,11 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
   get addCustomToken(): ((token: unknown) => Promise<void>) | undefined {
     if (fakePluginTestConfig.legacyTokenPlugin !== true) return
     return async () => {}
+  }
+
+  // Present only when a test models an engine that holds the display key:
+  get getDisplayPublicSeed(): (() => string | null) | undefined {
+    return fakePluginTestConfig.engineDisplayPublicSeed
   }
 
   constructor(
@@ -527,10 +555,21 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
     return 'xpriv'
   }
 
-  async getDisplayPublicKey(
-    privateWalletInfo: EdgeWalletInfo
-  ): Promise<string> {
-    return 'xpub'
+  // Absent when a test models a plugin whose engine holds the display key:
+  get getDisplayPublicKey():
+    | ((publicWalletInfo: EdgeWalletInfo) => Promise<string>)
+    | undefined {
+    if (fakePluginTestConfig.omitDisplayPublicKey === true) return
+    return async () => 'xpub'
+  }
+
+  // Present only when a test models a plugin with structured keys:
+  get getDisplayPublicKeyParts():
+    | ((publicWalletInfo: EdgeWalletInfo) => Promise<EdgeDisplayKeyPart[]>)
+    | undefined {
+    const { getDisplayPublicKeyParts } = fakePluginTestConfig
+    if (getDisplayPublicKeyParts == null) return
+    return async publicWalletInfo => getDisplayPublicKeyParts(publicWalletInfo)
   }
 
   getSplittableTypes(publicWalletInfo: EdgeWalletInfo): string[] {
