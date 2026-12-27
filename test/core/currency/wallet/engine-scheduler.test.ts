@@ -190,24 +190,21 @@ describe('engine scheduler', function () {
     const { context, walletIds } = await makeMultiWalletWorld(3)
 
     // Strip every wallet out of the account cache, so the account
-    // still boots warm but no wallet has anything cached. Let the
-    // login's own cache save settle first, so nothing rewrites the
+    // still boots warm but no wallet has anything cached. Log out
+    // first, which stops the cache saver, so nothing rewrites the
     // file afterwards:
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
-    await account.waitForAllWallets()
-    await snooze(SAVE_WAIT_MS)
-    accountCacheSaverConfig.throttleMs = 5000
+    const { localDisklet } = account
+    await account.logout()
     for (const path of ACCOUNT_CACHE_FILES) {
       try {
-        const cache = JSON.parse(await account.localDisklet.getText(path))
-        await account.localDisklet.setText(
+        const cache = JSON.parse(await localDisklet.getText(path))
+        await localDisklet.setText(
           path,
           JSON.stringify({ ...cache, wallets: {} })
         )
       } catch (error: unknown) {}
     }
-    await account.logout()
-    accountCacheSaverConfig.throttleMs = 50
 
     engineSchedulerConfig.concurrency = 1
     const created: string[] = []
