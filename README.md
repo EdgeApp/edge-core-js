@@ -101,3 +101,5 @@ Use `npm run verify` to run all our code-quality tools. All sources are in the [
 `verify` splits the mocha tests over three processes. To give a slow test file its own process, name it in a `verify.test-*` script, and add an `--ignore` for it to `verify.test-rest`. An `--ignore` without a matching script drops that file from CI. Keep `spec` out of `.mocharc.json`, since it would add its files to every process.
 
 If you use Visual Studio Code, consider installing the [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) extension. This will give you nice error highlighting as you work, along with quick fixes for formatting issues.
+
+Pushing a `v*` tag stages a release on npm, which a package owner then approves. See [Releasing edge-core-js](./docs/releasing.md).
