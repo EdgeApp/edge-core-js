@@ -539,15 +539,16 @@ describe('account cache', function () {
     this.timeout(15000)
     const { context, walletIds } = await makeAccountCachedWorld()
 
-    // Corrupt the account cache after the saver has settled:
+    // Corrupt the account cache after logout. Logging out cancels the
+    // saver's pending save, and a save that is already running ends at
+    // once on the fake world's in-memory disklet, so nothing rewrites
+    // the files:
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
-    await snooze(SAVE_WAIT_MS)
-    accountCacheSaverConfig.throttleMs = 5000
-    for (const path of ACCOUNT_CACHE_FILES) {
-      await account.localDisklet.setText(path, '{ "version": 99 }')
-    }
+    const { localDisklet } = account
     await account.logout()
-    accountCacheSaverConfig.throttleMs = 50
+    for (const path of ACCOUNT_CACHE_FILES) {
+      await localDisklet.setText(path, '{ "version": 99 }')
+    }
 
     // A corrupt file means the cold path runs: a gated login blocks,
     // exactly as with no cache at all:
@@ -567,7 +568,9 @@ describe('account cache', function () {
     release()
     const account2 = await loginPromise
     expect(sorted([...account2.activeWalletIds])).deep.equals(sorted(walletIds))
-    await snooze(SAVE_WAIT_MS)
+    await pollUntilAsync(
+      async () => (await readAccountCache(account2)).version === 2
+    )
     await account2.logout()
 
     // The rewritten file feeds the next gated login:

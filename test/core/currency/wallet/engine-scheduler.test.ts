@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, it } from 'mocha'
 
 import {
   ACCOUNT_CACHE_FILES,
-  accountCacheSaverConfig
+  accountCacheFile,
+  accountCacheSaverConfig,
+  loadAccountCache
 } from '../../../../src/core/account/account-cache-file'
 import {
   engineSchedulerConfig,
@@ -20,9 +22,6 @@ import { fakeUser } from '../../../fake/fake-user'
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
 
-// Generous wait for the throttled cache saver (50ms in tests) to write:
-const SAVE_WAIT_MS = 300
-
 // Short wait to prove something has *not* happened:
 const RACE_WAIT_MS = 150
 
@@ -33,7 +32,7 @@ interface MultiWalletWorld {
 
 /**
  * Logs in once, pads the account out to at least `count` fakecoin
- * wallets, waits for their cache files to persist, and logs out.
+ * wallets, waits until the account cache holds them all, and logs out.
  * The next login on the returned context is a warm start where every
  * wallet's engine startup enters the scheduler queue. The returned
  * ids cover EVERY wallet in the account (the fake user starts with
@@ -61,8 +60,11 @@ async function makeMultiWalletWorld(count: number): Promise<MultiWalletWorld> {
     walletIds.push(wallet.id)
   }
 
-  // Let the throttled saver persist each wallet's cache file:
-  await snooze(SAVE_WAIT_MS)
+  // Wait for the throttled saver to write every wallet:
+  await pollUntil(async () => {
+    const { cache } = await loadAccountCache(account.localDisklet)
+    return walletIds.every(walletId => cache?.wallets[walletId] != null)
+  })
   await account.logout()
 
   return { context, walletIds }
@@ -74,9 +76,11 @@ function sorted(list: string[]): string[] {
 }
 
 /** Polls until `condition` holds, or fails the test after ~5s. */
-async function pollUntil(condition: () => boolean): Promise<void> {
+async function pollUntil(
+  condition: () => boolean | Promise<boolean>
+): Promise<void> {
   for (let i = 0; i < 100; ++i) {
-    if (condition()) return
+    if (await condition()) return
     await snooze(50)
   }
   throw new Error('Timed out waiting for a test condition')
@@ -190,24 +194,18 @@ describe('engine scheduler', function () {
     const { context, walletIds } = await makeMultiWalletWorld(3)
 
     // Strip every wallet out of the account cache, so the account
-    // still boots warm but no wallet has anything cached. Let the
-    // login's own cache save settle first, so nothing rewrites the
-    // file afterwards:
+    // still boots warm but no wallet has anything cached. Log out
+    // first. That cancels the saver's pending save, and a save that is
+    // already running ends at once on the fake world's in-memory
+    // disklet, so nothing rewrites the files afterwards:
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
-    await account.waitForAllWallets()
-    await snooze(SAVE_WAIT_MS)
-    accountCacheSaverConfig.throttleMs = 5000
-    for (const path of ACCOUNT_CACHE_FILES) {
-      try {
-        const cache = JSON.parse(await account.localDisklet.getText(path))
-        await account.localDisklet.setText(
-          path,
-          JSON.stringify({ ...cache, wallets: {} })
-        )
-      } catch (error: unknown) {}
-    }
+    const { localDisklet } = account
     await account.logout()
-    accountCacheSaverConfig.throttleMs = 50
+    const { cache } = await loadAccountCache(localDisklet)
+    if (cache == null) throw new Error('No readable account cache')
+    for (const path of ACCOUNT_CACHE_FILES) {
+      await accountCacheFile.save(localDisklet, path, { ...cache, wallets: {} })
+    }
 
     engineSchedulerConfig.concurrency = 1
     const created: string[] = []

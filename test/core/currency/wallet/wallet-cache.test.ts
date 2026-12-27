@@ -719,14 +719,16 @@ describe('wallet cache', function () {
     this.timeout(15000)
     const { context, walletId } = await makeCachedWorld()
 
-    // Corrupt the cache file after the saver has settled:
+    // Corrupt the cache file after logout. Logging out cancels the
+    // saver's pending save, and a save that is already running ends at
+    // once on the fake world's in-memory disklet, so nothing rewrites
+    // the files:
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
-    await account.waitForCurrencyWallet(walletId)
-    await snooze(SAVE_WAIT_MS)
-    for (const path of ACCOUNT_CACHE_FILES) {
-      await account.localDisklet.setText(path, '{ "version": 99 }')
-    }
+    const { localDisklet } = account
     await account.logout()
+    for (const path of ACCOUNT_CACHE_FILES) {
+      await localDisklet.setText(path, '{ "version": 99 }')
+    }
 
     // A corrupt file means the cold path runs:
     const { gate, release } = createEngineGate()
