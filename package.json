@@ -71,6 +71,7 @@
     "prepare": "husky install && npm-run-all clean -p build.*",
     "start": "webpack serve",
     "test": "node -r sucrase/register --test Masonfile.test.ts && mocha",
+    "test.ios": "swiftc ios/ReloadScheduler.swift test/ios/main.swift -o \"${TMPDIR:-/tmp}/edge-core-test-ios\" && \"${TMPDIR:-/tmp}/edge-core-test-ios\"",
     "types": "tsc",
     "verify": "npm-run-all lint types prepare test"
   },
