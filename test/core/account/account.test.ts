@@ -547,7 +547,6 @@ describe('account', function () {
   })
 
   it('disable pin while in duress account should disable for main account', async function () {
-    this.timeout(15000)
     const world = await makeFakeEdgeWorld([fakeUser], quiet)
     const context = await world.makeEdgeContext(contextOptions)
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)

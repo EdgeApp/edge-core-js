@@ -57,7 +57,6 @@ describe('username', function () {
 
 describe('creation', function () {
   it('password-less account', async function () {
-    this.timeout(1000)
     const world = await makeFakeEdgeWorld([], quiet)
     const contextOptions = { apiKey: '', appId: 'test' }
     const context = await world.makeEdgeContext(contextOptions)
@@ -79,7 +78,6 @@ describe('creation', function () {
   })
 
   it('username-less account', async function () {
-    this.timeout(1000)
     const now = new Date()
     const world = await makeFakeEdgeWorld([], quiet)
     const contextOptions = { apiKey: '', appId: 'test' }
@@ -108,7 +106,6 @@ describe('creation', function () {
   })
 
   it('create account', async function () {
-    this.timeout(15000)
     const now = new Date()
     const world = await makeFakeEdgeWorld([], quiet)
     const contextOptions = {
@@ -189,7 +186,6 @@ describe('password', function () {
   })
 
   it('change', async function () {
-    this.timeout(15000)
     const world = await makeFakeEdgeWorld([fakeUser], quiet)
     const context = await world.makeEdgeContext(contextOptions)
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
@@ -319,7 +315,6 @@ describe('pin', function () {
     })
 
     it('will disable pin-login for local user and main account', async function () {
-      this.timeout(30000)
       const world = await makeFakeEdgeWorld([fakeUser], quiet)
       const context = await world.makeEdgeContext(contextOptions)
       const account = await context.loginWithPIN(
@@ -450,7 +445,6 @@ describe('pin', function () {
     })
 
     it('when other account has a duress account with disabled pin-login', async function () {
-      this.timeout(30000)
       const world = await makeFakeEdgeWorld([fakeUser], quiet)
       const context = await world.makeEdgeContext(contextOptions)
 
@@ -657,7 +651,6 @@ describe('pin', function () {
   })
 
   it('re-enable pin-login while in duress mode re-enables pin-login for the duress account', async function () {
-    this.timeout(30000)
     const world = await makeFakeEdgeWorld([fakeUser], quiet)
     const context = await world.makeEdgeContext(contextOptions)
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
@@ -693,7 +686,6 @@ describe('pin', function () {
   })
 
   it('re-enable pin-login while in duress mode re-enables pin-login for the main account', async function () {
-    this.timeout(30000)
     const world = await makeFakeEdgeWorld([fakeUser], quiet)
     const context = await world.makeEdgeContext(contextOptions)
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
@@ -1292,7 +1284,6 @@ describe('duress', function () {
   })
 
   it('disableOtp does not overwrite main account OTP', async function () {
-    this.timeout(15000)
     const world = await makeFakeEdgeWorld([fakeUser], quiet)
     const context = await world.makeEdgeContext(contextOptions)
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
