@@ -69,7 +69,7 @@ GitHub runs the workflow file in the tagged commit. A tag on a commit without
 2. If the branch does not have `.github/workflows/npm-publish.yml`, cherry-pick
    the commit that added it, "Publish to npm from a version tag". It needs no
    other commit, and the branch keeps its own `verify` script. If the account
-   or wallet cache tests fail now and then on a branch from v2.54.0 to v2.56.0,
+   or wallet cache tests fail now and then on a branch from v2.49.0 to v2.56.0,
    also cherry-pick "Fix a race in the account cache tests".
 3. Add the fixes, then commit the version, tag it and push the branch and the
    tag as above, with `--atomic`.
