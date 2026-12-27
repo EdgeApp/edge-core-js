@@ -1,8 +1,19 @@
 import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
-import { isSwapPluginQueryable, sortQuotes } from '../../src/core/swap/swap-api'
-import { EdgeSwapInfo, EdgeSwapQuote, EdgeSwapRequest } from '../../src/index'
+import {
+  isSwapPluginQueryable,
+  pickBestError,
+  sortQuotes
+} from '../../src/core/swap/swap-api'
+import {
+  EdgeSwapInfo,
+  EdgeSwapQuote,
+  EdgeSwapRequest,
+  SwapAboveLimitError,
+  SwapAddressError,
+  SwapBelowLimitError
+} from '../../src/index'
 
 const typeHack: any = {}
 
@@ -140,4 +151,73 @@ describe('swap plugin selection', function () {
       expect(isSwapPluginQueryable(flags)).equals(queryable)
     })
   }
+})
+
+describe('pick best swap error', function () {
+  const below = (
+    nativeMin?: string,
+    direction?: 'from' | 'to'
+  ): SwapBelowLimitError =>
+    new SwapBelowLimitError(dummySwapInfo, nativeMin, direction)
+  const above = (
+    nativeMax?: string,
+    direction?: 'from' | 'to'
+  ): SwapAboveLimitError =>
+    new SwapAboveLimitError(dummySwapInfo, nativeMax, direction)
+
+  /** The winner must not depend on which provider answered first. */
+  const expectBest = (best: unknown, other: unknown): void => {
+    expect(pickBestError([best, other])).equals(best)
+    expect(pickBestError([other, best])).equals(best)
+  }
+
+  it('picks the easiest limit to meet', function () {
+    expectBest(below('5000'), below('9000'))
+    expectBest(above('9000'), above('5000'))
+  })
+
+  it('does not compare limits in different assets', function () {
+    // The smaller number is not the smaller amount here, so the first one
+    // stands:
+    const wei = below('9000')
+    const sats = below('5000', 'to')
+    expect(pickBestError([wei, sats])).equals(wei)
+    expect(pickBestError([sats, wei])).equals(sats)
+    const maxWei = above('5000')
+    const maxSats = above('9000', 'to')
+    expect(pickBestError([maxWei, maxSats])).equals(maxWei)
+    expect(pickBestError([maxSats, maxWei])).equals(maxSats)
+  })
+
+  it('treats a limit that states no amount as unknown', function () {
+    for (const amount of ['', '0', 'NaN', 'null', '1,000', '-1']) {
+      for (const unknown of [below(amount), above(amount)]) {
+        // Even when the unknown limit is in the other direction:
+        for (const stated of ['5000', '5000.5']) {
+          expectBest(below(stated), unknown)
+          expectBest(above(stated), unknown)
+        }
+      }
+
+      // An unknown maximum does not outrank an unknown minimum either:
+      expectBest(below(), above(amount))
+
+      // Two unknown limits have no amounts to compare:
+      for (const makeLimit of [below, above]) {
+        const first = makeLimit(amount)
+        expect(pickBestError([first, makeLimit()])).equals(first)
+      }
+    }
+  })
+
+  it('prefers an unknown limit over an address problem', function () {
+    const address = new SwapAddressError(dummySwapInfo, { reason: 'mustMatch' })
+    for (const limit of [below(), above()]) expectBest(limit, address)
+  })
+
+  it('explains an empty list', function () {
+    expect(String(pickBestError([]))).equals(
+      'Error: No enabled swap provider can quote this request'
+    )
+  })
 })

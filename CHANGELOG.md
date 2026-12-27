@@ -4,6 +4,8 @@
 
 - fixed: Android native fetch returns HTTP error replies with their status and body instead of failing with the request URL.
 - fixed: Android native fetch times out after 60 seconds without data, as on iOS.
+- fixed: Failed swap quotes report a provider's stated limit ahead of one with no amount.
+- fixed: React Native native fetch can read error replies that are not valid UTF-8.
 
 ## 2.56.0 (2026-12-26)
 

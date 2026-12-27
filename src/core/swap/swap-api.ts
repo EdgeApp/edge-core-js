@@ -350,7 +350,11 @@ export function sortQuotes(
 /**
  * Picks the best error out of the available choices.
  */
-function pickBestError(errors: unknown[]): unknown {
+export function pickBestError(errors: unknown[]): unknown {
+  if (errors.length === 0) {
+    return new Error('No enabled swap provider can quote this request')
+  }
+
   return errors.reduce((a, b) => {
     // Return the highest-ranked error:
     const diff = rankError(a) - rankError(b)
@@ -358,14 +362,26 @@ function pickBestError(errors: unknown[]): unknown {
     if (diff < 0) return b
 
     // Same ranking, so use amounts to distinguish:
+    // Only stated limits on the same side are comparable, since the two sides
+    // are in the units of different assets.
     const aBelow = asMaybeSwapBelowLimitError(a)
     const bBelow = asMaybeSwapBelowLimitError(b)
-    if (aBelow != null && bBelow != null) {
+    if (
+      aBelow != null &&
+      bBelow != null &&
+      aBelow.direction === bBelow.direction &&
+      isStatedLimit(aBelow.nativeMin)
+    ) {
       return lt(aBelow.nativeMin, bBelow.nativeMin) ? aBelow : bBelow
     }
     const aAbove = asMaybeSwapAboveLimitError(a)
     const bAbove = asMaybeSwapAboveLimitError(b)
-    if (aAbove != null && bAbove != null) {
+    if (
+      aAbove != null &&
+      bAbove != null &&
+      aAbove.direction === bAbove.direction &&
+      isStatedLimit(aAbove.nativeMax)
+    ) {
       return gt(aAbove.nativeMax, bAbove.nativeMax) ? aAbove : bAbove
     }
 
@@ -381,12 +397,24 @@ function rankError(error: unknown): number {
   if (error == null) return 0
   if (asMaybeInsufficientFundsError(error) != null) return 6
   if (asMaybePendingFundsError(error) != null) return 6
-  if (asMaybeSwapBelowLimitError(error) != null) return 5
-  if (asMaybeSwapAboveLimitError(error) != null) return 4
+  // An unknown limit tells the user less than any stated one:
+  const below = asMaybeSwapBelowLimitError(error)
+  if (below != null) return isStatedLimit(below.nativeMin) ? 5 : 3.8
+  const above = asMaybeSwapAboveLimitError(error)
+  if (above != null) return isStatedLimit(above.nativeMax) ? 4 : 3.6
   if (asMaybeSwapAddressError(error) != null) return 3.5
   if (asMaybeSwapPermissionError(error) != null) return 3
   if (asMaybeSwapCurrencyError(error) != null) return 2
   return 1
+}
+
+/**
+ * A plugin that does not know its limit leaves the amount blank, and some pass
+ * along whatever the provider sent: a zero, which limits nothing, or text that
+ * is not a number.
+ */
+function isStatedLimit(nativeAmount: string): boolean {
+  return /^\d+(\.\d+)?$/.test(nativeAmount) && gt(nativeAmount, '0')
 }
 
 function isUnknownSwapError(error: unknown): boolean {
