@@ -124,6 +124,21 @@ describe('releaseInfo main', function () {
     expect(output.join('')).equals('dist-tag=latest\npublished=false\n')
   })
 
+  it('writes a backport npm already has', async function () {
+    const output: string[] = []
+    await main({
+      env: { ...env, GITHUB_REF_NAME: 'v2.8.0' },
+      fetch: async () => ({
+        json: async () => registry,
+        ok: true,
+        status: 200
+      }),
+      version: '2.8.0',
+      write: text => output.push(text)
+    })
+    expect(output.join('')).equals('dist-tag=backport\npublished=true\n')
+  })
+
   it('refuses a tag that does not match', async function () {
     await expectRejection(
       main({
