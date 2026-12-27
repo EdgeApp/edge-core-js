@@ -13,6 +13,11 @@ export interface LogBackend {
   onLog: EdgeOnLog
 }
 
+export const defaultLogSettings: EdgeLogSettings = {
+  sources: {},
+  defaultLogLevel: 'warn'
+}
+
 function makeLogMethod(
   onLog: EdgeOnLog,
   type: EdgeLogEvent['type'],

@@ -19,6 +19,10 @@ class EdgeCoreWebView: RCTView, WKNavigationDelegate, WKScriptMessageHandler {
   var native = EdgeNative()
   var webView: WKWebView?
 
+  lazy var reloadScheduler = ReloadScheduler(visitPage: { [weak self] in
+    self?.visitPage()
+  })
+
   // MARK: - React API
 
   @objc var onMessage: RCTDirectEventBlock?
@@ -93,12 +97,12 @@ class EdgeCoreWebView: RCTView, WKNavigationDelegate, WKScriptMessageHandler {
     withError: Error
   ) {
     // This makes webpack live-reload work correctly:
-    visitPage()
+    reloadScheduler.pageFailed()
   }
 
   func webViewWebContentProcessDidTerminate(_: WKWebView) {
     // Reload if we run out of memory:
-    visitPage()
+    reloadScheduler.pageFailed()
   }
 
   // MARK: - Script Message Handler
@@ -162,6 +166,8 @@ class EdgeCoreWebView: RCTView, WKNavigationDelegate, WKScriptMessageHandler {
   }
 
   func visitPage() {
+    reloadScheduler.pageStarted()
+
     // If source is set, use it directly (e.g., webpack dev server for debugging)
     // Otherwise, use the custom URL scheme handler
     let baseUrl: String

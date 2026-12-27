@@ -83,7 +83,11 @@ interface PendingList {
 
 function makePendingList(): PendingList {
   const dummyCall: PendingCall = { resolve() {}, reject() {} }
-  let lastId: number = 0
+
+  // If the WebView page dies, native code sends any replies it still owes
+  // to the next page. Each page starts from a random id, so that those late
+  // replies do not match its own calls. The ids must fit in a Java `int`:
+  let lastId: number = Math.floor(Math.random() * 0x40000000)
 
   if (typeof Map !== 'undefined') {
     // Better map-based version:

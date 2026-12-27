@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- added: Log a breadcrumb with the unanswered calls when the React Native WebView reloads.
+- changed: Wait longer between iOS WebView reloads when the page keeps dying.
+- fixed: Ignore native replies meant for a React Native WebView page that died.
+- fixed: Keep loading when the React Native WebView restarts during startup, instead of reporting a fatal error.
+
 ## 2.56.0 (2026-12-26)
 
 - changed: Fake-world `allowNetworkAccess` also fakes the login/info/sync hosts under `*.edgetest.co`.

@@ -6,6 +6,7 @@ import { RootAction } from './actions'
 import { ClientInfo } from './context/client-file'
 import { InfoCacheFile } from './context/info-cache-file'
 import { currency, CurrencyState } from './currency/currency-reducer'
+import { defaultLogSettings } from './log/log'
 import { login, LoginState } from './login/login-reducer'
 import { plugins, PluginsState } from './plugins/plugins-reducer'
 import { storageWallets, StorageWalletsState } from './storage/storage-reducer'
@@ -31,11 +32,6 @@ export interface RootState {
   readonly login: LoginState
   readonly plugins: PluginsState
   readonly storageWallets: StorageWalletsState
-}
-
-export const defaultLogSettings: EdgeLogSettings = {
-  sources: {},
-  defaultLogLevel: 'warn'
 }
 
 const dummyClientInfo: ClientInfo = {

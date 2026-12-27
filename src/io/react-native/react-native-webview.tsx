@@ -3,14 +3,19 @@ import '../../client-side'
 import * as React from 'react'
 import { requireNativeComponent } from 'react-native'
 
+import { LogBackend } from '../../core/log/log'
+import { EdgeLogSettings } from '../../types/types'
 import { EdgeCoreWebView, WorkerApi } from './react-native-types'
+import { makeReloadLogger } from './reload-logger'
 import { makeYaobCallbacks, YaobCallbacks } from './yaob-callbacks'
 
 interface Props {
   allowDebugging?: boolean
   debug?: boolean
+  logBackend: LogBackend
+  logSettings?: Partial<EdgeLogSettings>
   onError: (error: unknown) => void
-  onLoad: (root: WorkerApi) => Promise<void>
+  onLoad: (root: WorkerApi, onReady: () => void) => Promise<void>
 }
 
 /**
@@ -21,11 +26,13 @@ export class EdgeCoreBridge extends React.Component<Props> {
 
   constructor(props: Props) {
     super(props)
-    const { onError, onLoad } = props
+    const { logBackend, logSettings, onError, onLoad } = props
 
     // Set up the YAOB bridge:
-    this.callbacks = makeYaobCallbacks((root: WorkerApi) => {
-      onLoad(root).catch(onError)
+    this.callbacks = makeYaobCallbacks<WorkerApi>({
+      ...makeReloadLogger(logBackend, logSettings),
+      onError,
+      onRoot: onLoad
     })
   }
 

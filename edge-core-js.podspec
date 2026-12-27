@@ -31,7 +31,8 @@ Pod::Spec.new do |s|
     "ios/EdgeCoreWebViewManager.m",
     "ios/EdgeCoreWebViewManager.swift",
     "ios/EdgeNative.swift",
-    "ios/PendingCall.swift"
+    "ios/PendingCall.swift",
+    "ios/ReloadScheduler.swift"
 
   s.resource_bundles = {
     "edge-core-js" => "android/src/main/assets/edge-core-js/*"
