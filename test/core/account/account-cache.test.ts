@@ -21,6 +21,7 @@ import {
   fakePluginTestConfig
 } from '../../fake/fake-currency-plugin'
 import { fakeUser } from '../../fake/fake-user'
+import { logoutToEditCache } from '../../fake/logout-to-edit-cache'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
@@ -539,15 +540,12 @@ describe('account cache', function () {
     this.timeout(15000)
     const { context, walletIds } = await makeAccountCachedWorld()
 
-    // Corrupt the account cache after the saver has settled:
+    // Corrupt the account cache after logout:
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
-    await snooze(SAVE_WAIT_MS)
-    accountCacheSaverConfig.throttleMs = 5000
+    const localDisklet = await logoutToEditCache(account)
     for (const path of ACCOUNT_CACHE_FILES) {
-      await account.localDisklet.setText(path, '{ "version": 99 }')
+      await localDisklet.setText(path, '{ "version": 99 }')
     }
-    await account.logout()
-    accountCacheSaverConfig.throttleMs = 50
 
     // A corrupt file means the cold path runs: a gated login blocks,
     // exactly as with no cache at all:
@@ -567,7 +565,9 @@ describe('account cache', function () {
     release()
     const account2 = await loginPromise
     expect(sorted([...account2.activeWalletIds])).deep.equals(sorted(walletIds))
-    await snooze(SAVE_WAIT_MS)
+    await pollUntilAsync(
+      async () => (await readAccountCache(account2)).version === 2
+    )
     await account2.logout()
 
     // The rewritten file feeds the next gated login:
