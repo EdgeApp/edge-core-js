@@ -79,7 +79,7 @@ export function MakeEdgeContext(props: EdgeContextProps): JSX.Element {
       allowDebugging={allowDebugging}
       debug={debug}
       onError={onError}
-      onLoad={async root => {
+      onLoad={async (root, onReady) => {
         const context = await root.makeEdgeContext(
           bridgifyNativeIo(nativeIo),
           bridgifyLogBackend({ crashReporter, onLog }),
@@ -105,6 +105,7 @@ export function MakeEdgeContext(props: EdgeContextProps): JSX.Element {
           },
           apiSigner == null ? undefined : bridgifyObject(apiSigner)
         )
+        onReady()
         await onLoad(context)
       }}
     />
@@ -132,13 +133,14 @@ export function MakeFakeEdgeWorld(props: EdgeFakeWorldProps): JSX.Element {
       allowDebugging={allowDebugging}
       debug={debug}
       onError={onError}
-      onLoad={async root => {
+      onLoad={async (root, onReady) => {
         const fakeWorld = await root.makeFakeEdgeWorld(
           bridgifyNativeIo(nativeIo),
           bridgifyLogBackend({ crashReporter, onLog }),
           pluginUris.map(normalizePluginUri),
           props.users
         )
+        onReady()
         await onLoad(fakeWorld)
       }}
     />

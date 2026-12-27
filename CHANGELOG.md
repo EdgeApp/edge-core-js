@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: Keep loading when the React Native WebView restarts during startup, instead of reporting a fatal error.
+
 ## 2.56.0 (2026-12-26)
 
 - changed: Fake-world `allowNetworkAccess` also fakes the login/info/sync hosts under `*.edgetest.co`.

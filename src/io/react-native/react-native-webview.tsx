@@ -10,7 +10,7 @@ interface Props {
   allowDebugging?: boolean
   debug?: boolean
   onError: (error: unknown) => void
-  onLoad: (root: WorkerApi) => Promise<void>
+  onLoad: (root: WorkerApi, onReady: () => void) => Promise<void>
 }
 
 /**
