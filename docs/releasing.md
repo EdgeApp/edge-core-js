@@ -56,17 +56,21 @@ page. A manual run never publishes.
 
 Commit a prerelease version, such as `2.57.0-beta.0`, on any branch. Then tag
 it and push the branch and the tag the same way, with `--atomic`. `latest`
-does not move.
+does not move. `beta` always moves to the last prerelease published, even one
+lower than the current `beta`.
 
 ## Cut a backport
 
 GitHub runs the workflow file in the tagged commit. A tag on a commit without
 `npm-publish.yml` publishes nothing and reports nothing.
 
-1. Branch from the old release's tag.
+1. Branch from the old release's tag. These steps work from v2.45.0 on. An older
+   branch also needs a `package-lock.json`, which `npm ci` reads.
 2. If the branch does not have `.github/workflows/npm-publish.yml`, cherry-pick
-   the commit that added it, "Publish to npm from a version tag", and only that
-   commit. The branch keeps its own `verify` script.
+   the commit that added it, "Publish to npm from a version tag". It needs no
+   other commit, and the branch keeps its own `verify` script. If the account
+   or wallet cache tests fail now and then on a branch from v2.54.0 to v2.56.0,
+   also cherry-pick "Fix a race in the account cache tests".
 3. Add the fixes, then commit the version, tag it and push the branch and the
    tag as above, with `--atomic`.
 
@@ -110,8 +114,8 @@ On npmjs.com, as an owner of the package:
 3. Under Publishing access, choose "Require two-factor authentication and
    disallow tokens", and revoke any npm token used for this package.
 
-## Checks after a `/rebase` comment
+## Checks after a `/rebase`, `/autosquash` or `/fixup` comment
 
-A `/rebase` comment makes GitHub Actions push the rebased branch, and GitHub
+Each of these comments makes GitHub Actions push the rebased branch, and GitHub
 holds the checks on that push. Someone with write access has to approve them
 on the pull request before `verify` runs.
