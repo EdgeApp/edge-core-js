@@ -30,6 +30,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - id: info
         run: node -r sucrase/register scripts/releaseInfo.ts >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'push' && steps.info.outputs.published == 'true'
+        run: echo "::warning::npm already has $GITHUB_REF_NAME, so this run publishes nothing"
       - run: npm run verify
       - run: mkdir pack && npm pack --ignore-scripts --pack-destination pack
       - uses: actions/upload-artifact@v7

@@ -42,7 +42,8 @@ before it builds anything. The version picks the npm dist-tag:
 | Lower than npm's `latest`             | `backport` |
 | A prerelease, such as `2.57.0-beta.0` | `beta`     |
 
-If npm already has the version, the run passes and publishes nothing.
+If npm already has the version, the run passes with a warning and
+publishes nothing.
 
 Tags publish one at a time, so each run compares with npm's current `latest`.
 GitHub keeps only one run waiting, and a newer tag cancels it. If that happens,
@@ -81,6 +82,10 @@ to an older version.
 - **Publish failed**: check `npm view edge-core-js versions` first. If the
   version is missing, fix the cause and re-run. If the version is there, the
   publish worked and there is nothing to do.
+- **The tag is on the wrong commit**: cancel the run first, since deleting the
+  tag does not stop it. Then check `npm view edge-core-js versions`. If the
+  version is missing, delete the tag here and on GitHub, and tag the right
+  commit. If the version is there, treat it as a bad package.
 - **The package is bad**: npm versions cannot be replaced. Publish the next
   version, and mark the bad one with `npm deprecate`.
 
