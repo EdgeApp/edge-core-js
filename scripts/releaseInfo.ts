@@ -1,15 +1,15 @@
 // Tells the npm-publish workflow how to publish the version in package.json.
 // Prints `dist-tag=` and `published=` lines for $GITHUB_OUTPUT.
 
-import { asObject, asString, asUnknown } from 'cleaners'
+import { asJSON, asObject, asString, asUnknown } from 'cleaners'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 
 const REGISTRY_URL = 'https://registry.npmjs.org/edge-core-js'
 
-const asPackageJson = asObject({ version: asString })
+const asPackageJson = asJSON(asObject({ version: asString }))
 const packageJson = asPackageJson(
-  JSON.parse(readFileSync(join(__dirname, '../package.json'), 'utf8'))
+  readFileSync(join(__dirname, '../package.json'), 'utf8')
 )
 
 const asRegistryInfo = asObject({
@@ -108,8 +108,8 @@ if (require.main === module) {
     fetch,
     version: packageJson.version,
     write: text => process.stdout.write(text)
-  }).catch(error => {
-    console.error(String(error))
+  }).catch((error: unknown) => {
+    console.error(error)
     process.exitCode = 1
   })
 }
