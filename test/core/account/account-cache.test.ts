@@ -539,8 +539,10 @@ describe('account cache', function () {
     this.timeout(15000)
     const { context, walletIds } = await makeAccountCachedWorld()
 
-    // Corrupt the account cache after logout has stopped the saver,
-    // so nothing rewrites it:
+    // Corrupt the account cache after logout. Logging out cancels the
+    // saver's pending save, and a save that is already running ends at
+    // once on the fake world's in-memory disklet, so nothing rewrites
+    // the files:
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     const { localDisklet } = account
     await account.logout()
