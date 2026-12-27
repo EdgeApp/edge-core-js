@@ -71,8 +71,13 @@
     "prepare": "husky install && npm-run-all clean -p build.*",
     "start": "webpack serve",
     "test": "node -r sucrase/register --test Masonfile.test.ts && mocha",
+    "test.mason": "node -r sucrase/register --test Masonfile.test.ts",
     "types": "tsc",
-    "verify": "npm-run-all lint types prepare test"
+    "verify": "npm-run-all -c -l -p \"verify.*\"",
+    "verify.checks": "npm-run-all -c lint types prepare test.mason",
+    "verify.test-account-cache": "mocha --no-config --require sucrase/register --file test/setup.test.ts test/core/account/account-cache.test.ts test/core/currency/wallet/engine-scheduler.test.ts",
+    "verify.test-rest": "mocha --no-config --require sucrase/register --file test/setup.test.ts --ignore test/core/account/account-cache.test.ts --ignore test/core/currency/wallet/engine-scheduler.test.ts --ignore test/core/currency/wallet/wallet-cache.test.ts \"test/**/*.test.ts\"",
+    "verify.test-wallet-cache": "mocha --no-config --require sucrase/register --file test/setup.test.ts test/core/currency/wallet/wallet-cache.test.ts"
   },
   "lint-staged": {
     "*.{js,jsx,ts,tsx}": "eslint"
