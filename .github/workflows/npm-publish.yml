@@ -7,7 +7,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: npm-publish-${{ github.ref }}
+  # Tags publish one at a time, so each run compares with npm's current latest.
+  # Manual runs never publish, so they have their own group:
+  group: npm-publish-${{ github.event_name }}
   cancel-in-progress: false
 jobs:
   build:

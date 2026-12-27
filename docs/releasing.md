@@ -44,6 +44,10 @@ before it builds anything. The version picks the npm dist-tag:
 
 If npm already has the version, the run passes and publishes nothing.
 
+Tags publish one at a time, so each run compares with npm's current `latest`.
+GitHub keeps only one run waiting, and a newer tag cancels it. If that happens,
+choose "Re-run all jobs" on the cancelled run.
+
 To try the build without publishing, run the workflow by hand from the Actions
 page. A manual run never publishes.
 
@@ -67,12 +71,15 @@ GitHub runs the workflow file in the tagged commit. A tag on a commit without
 
 ## When a publish fails
 
+To try a run again, choose "Re-run all jobs", never "Re-run failed jobs". The
+second one reuses the dist-tag from the first try, which can move `latest` back
+to an older version.
+
 - **Build and verify failed**: npm has nothing. If the cause was temporary,
-  choose "Re-run failed jobs" on the run. If the code needs a fix, commit it,
-  delete the tag here and on GitHub, and tag the new commit.
+  re-run it. If the code needs a fix, commit it, delete the tag here and on
+  GitHub, and tag the new commit.
 - **Publish failed**: check `npm view edge-core-js versions` first. If the
-  version is missing, fix the cause and choose "Re-run failed jobs", which
-  publishes the package the first job built. If the version is there, the
+  version is missing, fix the cause and re-run. If the version is there, the
   publish worked and there is nothing to do.
 - **The package is bad**: npm versions cannot be replaced. Publish the next
   version, and mark the bad one with `npm deprecate`.
