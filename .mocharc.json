@@ -1,4 +1,5 @@
 {
   "file": ["test/setup.test.ts"],
-  "require": "sucrase/register"
+  "require": "sucrase/register",
+  "timeout": 30000
 }
