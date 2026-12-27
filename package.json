@@ -70,9 +70,14 @@
     "prepare.dev": "EDGE_MODE=development npm-run-all clean -p build.*",
     "prepare": "husky install && npm-run-all clean -p build.*",
     "start": "webpack serve",
-    "test": "node -r sucrase/register --test Masonfile.test.ts && mocha",
+    "test": "npm run test.mason && mocha \"test/**/*.test.ts\"",
+    "test.mason": "node -r sucrase/register --test Masonfile.test.ts",
     "types": "tsc",
-    "verify": "npm-run-all lint types prepare test"
+    "verify": "npm-run-all -c -l -p \"verify.*\"",
+    "verify.checks": "npm-run-all -c lint types prepare test.mason",
+    "verify.test-account-cache": "mocha test/core/account/account-cache.test.ts test/core/currency/wallet/engine-scheduler.test.ts",
+    "verify.test-rest": "mocha --ignore test/core/account/account-cache.test.ts --ignore test/core/currency/wallet/engine-scheduler.test.ts --ignore test/core/currency/wallet/wallet-cache.test.ts \"test/**/*.test.ts\"",
+    "verify.test-wallet-cache": "mocha test/core/currency/wallet/wallet-cache.test.ts"
   },
   "lint-staged": {
     "*.{js,jsx,ts,tsx}": "eslint"

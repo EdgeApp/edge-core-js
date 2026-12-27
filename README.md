@@ -2,7 +2,7 @@
 
 This library implements the Edge login system. It runs inside a client application, and provides zero-knowledge backup for cryptographic keys and other secrets via a familiar password-based login system.
 
-[![Build Status](https://travis-ci.com/EdgeApp/edge-core-js.svg?branch=master)](https://travis-ci.com/EdgeApp/edge-core-js)
+[![CI](https://github.com/EdgeApp/edge-core-js/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/EdgeApp/edge-core-js/actions/workflows/ci.yml)
 [![JavaScript Style Guide](https://img.shields.io/badge/code_style-standard-brightgreen.svg)](https://standardjs.com)
 [![code style: prettier](https://img.shields.io/badge/code_style-prettier-ff69b4.svg?style=flat-square)](https://github.com/prettier/prettier)
 
@@ -97,5 +97,7 @@ To debug the core, run `npm run start` inside the edge-core-js project, and then
 Run `npm install` to download dependencies, and then run `npm run prepare` to build the library.
 
 Use `npm run verify` to run all our code-quality tools. All sources are in the [JavaScript Standard Style](http://standardjs.com/) + [Prettier](https://prettier.io/). We check files prior to each commit, so if you have formatting issues, you can run `npm run fix` to fix them automatically.
+
+`verify` splits the mocha tests over three processes. To give a slow test file its own process, name it in a `verify.test-*` script, and add an `--ignore` for it to `verify.test-rest`. An `--ignore` without a matching script would drop that file from CI, so a test checks for one. Keep `spec` out of `.mocharc.json`, since it would add its files to every process.
 
 If you use Visual Studio Code, consider installing the [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) extension. This will give you nice error highlighting as you work, along with quick fixes for formatting issues.
