@@ -262,9 +262,17 @@ const currencyWalletInner = buildReducer<
         return toggled.length === 0 ? state : [...state, ...toggled]
       }
 
-      case 'CURRENCY_WALLET_SAVED_TOKEN_FILE':
-        // The toggles are on disk, so a future load will include them:
-        return state.length === 0 ? state : []
+      case 'CURRENCY_WALLET_SAVED_TOKEN_FILE': {
+        // These toggles are on disk, so a future load will include them.
+        // Keep the ones made while the file was being written:
+        const { enabledTokenIds } = action.payload
+        const unsaved = state.filter(
+          id =>
+            enabledTokenIds.includes(id) !==
+            next.self.enabledTokenIds.includes(id)
+        )
+        return unsaved.length === state.length ? state : unsaved
+      }
     }
     return state
   },
@@ -277,14 +285,23 @@ const currencyWalletInner = buildReducer<
         return state
 
       case 'CURRENCY_WALLET_SAVED_TOKEN_FILE':
-        // The file has been synced to disk, so it's not dirty:
-        return false
+        // The file is on disk, so it's only dirty if something changed
+        // while it was being written:
+        return (
+          !compare(
+            next.self.detectedTokenIds,
+            action.payload.detectedTokenIds
+          ) ||
+          !compare(next.self.enabledTokenIds, action.payload.enabledTokenIds)
+        )
 
       case 'CURRENCY_ENGINE_CLEARED':
       case 'CURRENCY_ENGINE_DETECTED_TOKENS':
       case 'CURRENCY_WALLET_ENABLED_TOKENS_CHANGED':
-        // These actions might update the file, so check for diffs:
+        // These actions might update the file, so check for diffs.
+        // Without one, an earlier change may still be waiting to save:
         return (
+          state ||
           next.self.detectedTokenIds !== prev.self.detectedTokenIds ||
           next.self.enabledTokenIds !== prev.self.enabledTokenIds
         )

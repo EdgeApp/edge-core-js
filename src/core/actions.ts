@@ -440,8 +440,12 @@ export type RootAction =
     }
   | {
       // Called once we write the enabled token file to disk:
+      // The lists are the ones that reached the disk, since the wallet's own
+      // lists may have changed during the write.
       type: 'CURRENCY_WALLET_SAVED_TOKEN_FILE'
       payload: {
+        detectedTokenIds: string[]
+        enabledTokenIds: string[]
         walletId: string
       }
     }

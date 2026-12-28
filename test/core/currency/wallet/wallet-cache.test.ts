@@ -91,6 +91,27 @@ async function readAccountCache(account: EdgeAccount): Promise<any> {
   return best
 }
 
+async function readTokensFile(wallet: EdgeCurrencyWallet): Promise<unknown> {
+  return JSON.parse(await wallet.disklet.getText('Tokens.json'))
+}
+
+/**
+ * Captures the callbacks of a wallet's newest engine.
+ * Call this before logging in.
+ */
+function captureEngineCallbacks(
+  walletId: string
+): () => EdgeCurrencyEngineCallbacks {
+  let out: EdgeCurrencyEngineCallbacks | undefined
+  fakePluginTestConfig.onEngineCallbacks = (id, callbacks) => {
+    if (id === walletId) out = callbacks
+  }
+  return () => {
+    if (out == null) throw new Error('No engine callbacks captured')
+    return out
+  }
+}
+
 describe('wallet cache', function () {
   beforeEach(function () {
     fakePluginTestConfig.engineGate = undefined
@@ -105,6 +126,8 @@ describe('wallet cache', function () {
     fakePluginTestConfig.onEngineCallbacks = undefined
     fakePluginTestConfig.stakingStatusHook = undefined
     fakeWorldTestConfig.readGate = undefined
+    fakeWorldTestConfig.failWritesTo = undefined
+    fakeWorldTestConfig.writeGate = undefined
     walletCacheLoaderHooks.fallbackSeedGate = undefined
     walletCacheLoaderHooks.onFallbackSeed = undefined
     accountCacheSaverConfig.throttleMs = 50
@@ -123,6 +146,8 @@ describe('wallet cache', function () {
     fakePluginTestConfig.onEngineCallbacks = undefined
     fakePluginTestConfig.stakingStatusHook = undefined
     fakeWorldTestConfig.readGate = undefined
+    fakeWorldTestConfig.failWritesTo = undefined
+    fakeWorldTestConfig.writeGate = undefined
     walletCacheLoaderHooks.fallbackSeedGate = undefined
     walletCacheLoaderHooks.onFallbackSeed = undefined
     accountCacheSaverConfig.throttleMs = 5000
@@ -502,6 +527,193 @@ describe('wallet cache', function () {
     await snooze(SAVE_WAIT_MS)
     const cache = await readAccountCache(account)
     expect(cache.wallets[walletId].name).equals('After Resync')
+    await account.logout()
+  })
+
+  it('saves a token change made while the token file is being written', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+
+    // Park the write this toggle starts, and undo the toggle meanwhile:
+    const { gate, release } = createEngineGate()
+    fakeWorldTestConfig.writeGate = gate
+    await wallet.changeEnabledTokenIds([])
+    await snooze(RACE_WAIT_MS)
+    fakeWorldTestConfig.writeGate = undefined
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: [],
+      enabledTokenIds: []
+    })
+    await wallet.changeEnabledTokenIds(['badf00d5'])
+    release()
+
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: [],
+      enabledTokenIds: ['badf00d5']
+    })
+    await account.logout()
+  })
+
+  it('saves a token change that a repeated detection follows', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const callbacks = captureEngineCallbacks(walletId)
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+
+    // Fail one write, so the change is still waiting to save when the
+    // engine reports the same token again:
+    fakeWorldTestConfig.failWritesTo = 'Tokens.json'
+    await wallet.changeEnabledTokenIds([])
+    await snooze(RACE_WAIT_MS)
+    fakeWorldTestConfig.failWritesTo = undefined
+    callbacks().onNewTokens(['badf00d5'])
+
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: ['badf00d5'],
+      enabledTokenIds: []
+    })
+    await account.logout()
+  })
+
+  it('saves a token change again after a failed write', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+
+    // The first write fails, and the disk works again afterwards:
+    const errors: string[] = []
+    context.on('error', error => {
+      errors.push(String(error))
+      fakeWorldTestConfig.failWritesTo = undefined
+    })
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    fakeWorldTestConfig.failWritesTo = 'Tokens.json'
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+    expect(errors).deep.equals(['Error: Disk full'])
+
+    // The change is still unsaved, so any later update writes it:
+    await wallet.renameWallet('After Failure')
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: [],
+      enabledTokenIds: []
+    })
+    await account.logout()
+  })
+
+  it('stops writing the token file after 3 failures until the next change', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const callbacks = captureEngineCallbacks(walletId)
+    const errors: string[] = []
+    context.on('error', error => {
+      errors.push(String(error))
+    })
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+
+    // Each new block runs the saver again:
+    let height = 0
+    async function addBlocks(): Promise<void> {
+      for (let i = 0; i < 6; ++i) {
+        await snooze(RACE_WAIT_MS)
+        callbacks().onBlockHeightChanged(++height)
+      }
+      await snooze(RACE_WAIT_MS)
+    }
+    fakeWorldTestConfig.failWritesTo = 'Tokens.json'
+    await wallet.changeEnabledTokenIds([])
+    await addBlocks()
+    expect(errors.length).equals(3)
+
+    // A change to the enabled list starts over:
+    await wallet.changeEnabledTokenIds(['badf00d5'])
+    await addBlocks()
+    expect(errors.length).equals(6)
+
+    // So does a change to the detected list:
+    fakeWorldTestConfig.failWritesTo = undefined
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: ['badf00d5'],
+      enabledTokenIds: ['badf00d5']
+    })
+    await account.logout()
+  })
+
+  it('saves a detection made while the token file is being written', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const callbacks = captureEngineCallbacks(walletId)
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+
+    // Park the write, then detect the token it just enabled. Only the
+    // detected list changes:
+    const { gate, release } = createEngineGate()
+    fakeWorldTestConfig.writeGate = gate
+    await wallet.changeEnabledTokenIds(['badf00d5'])
+    await snooze(RACE_WAIT_MS)
+    fakeWorldTestConfig.writeGate = undefined
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(RACE_WAIT_MS)
+    release()
+
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: ['badf00d5'],
+      enabledTokenIds: ['badf00d5']
+    })
+    await account.logout()
+  })
+
+  it('a token write that outlives its logout leaves the next session alone', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+
+    // Session A logs out while its write is parked:
+    const accountA = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const walletA = await accountA.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    const { gate, release } = createEngineGate()
+    fakeWorldTestConfig.writeGate = gate
+    await walletA.changeEnabledTokenIds([])
+    await snooze(RACE_WAIT_MS)
+    fakeWorldTestConfig.writeGate = undefined
+    await accountA.logout()
+
+    // Session B saves its own change, so it has nothing left to write:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await wallet.changeEnabledTokenIds(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    await wallet.disklet.delete('Tokens.json')
+
+    release()
+    await snooze(SAVE_WAIT_MS)
+    await expectRejection(wallet.disklet.getText('Tokens.json'))
     await account.logout()
   })
 

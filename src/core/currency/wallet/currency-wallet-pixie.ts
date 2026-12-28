@@ -621,18 +621,31 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
    * The pixie system ensures that multiple `update` calls will not occur
    * at once. This way, if the GUI makes dozens of quick token changes,
    * we will consolidate those down to a single write to disk.
+   *
+   * A failed write leaves the state dirty, so it tries again. After 3
+   * consecutive failures it waits for the next token change, to avoid
+   * log spam.
    */
   tokenSaver(input: CurrencyWalletInput) {
+    let destroyed = false
+    let failures = 0
+    let lastDetectedTokenIds: string[] = initialTokenIds
     let lastEnabledTokenIds: string[] = initialTokenIds
 
-    return async function update() {
+    async function update(): Promise<void> {
       const {
         detectedTokenIds,
         enabledTokenIds,
         tokenFileDirty,
         tokenFileLoaded
       } = input.props.walletState
-      if (tokenFileDirty && tokenFileLoaded) {
+      if (
+        detectedTokenIds !== lastDetectedTokenIds ||
+        enabledTokenIds !== lastEnabledTokenIds
+      ) {
+        failures = 0
+      }
+      if (tokenFileDirty && tokenFileLoaded && failures < 3) {
         const added = whatsNew(enabledTokenIds, lastEnabledTokenIds)
         const removed = whatsNew(lastEnabledTokenIds, enabledTokenIds)
         const shortId = input.props.walletId.slice(0, 2)
@@ -640,16 +653,36 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           `enabledTokenIds: ${shortId} write to disk, add [${added}], remove [${removed}]`
         )
 
-        await writeTokensFile(input, detectedTokenIds, enabledTokenIds).catch(
-          error => input.props.onError(error)
-        )
-        input.props.dispatch({
-          type: 'CURRENCY_WALLET_SAVED_TOKEN_FILE',
-          payload: { walletId: input.props.walletId }
-        })
+        try {
+          await writeTokensFile(input, detectedTokenIds, enabledTokenIds)
+          failures = 0
+
+          // The next login reuses this wallet id, so a write that
+          // outlives a logout must not touch the new session:
+          if (destroyed) return
+          input.props.dispatch({
+            type: 'CURRENCY_WALLET_SAVED_TOKEN_FILE',
+            payload: {
+              detectedTokenIds,
+              enabledTokenIds,
+              walletId: input.props.walletId
+            }
+          })
+        } catch (error: unknown) {
+          ++failures
+          input.props.onError(error)
+        }
         await snooze(100) // Rate limiting
       }
+      lastDetectedTokenIds = detectedTokenIds
       lastEnabledTokenIds = enabledTokenIds
+    }
+
+    return {
+      update,
+      destroy() {
+        destroyed = true
+      }
     }
   },
 

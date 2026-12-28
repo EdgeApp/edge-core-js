@@ -97,10 +97,12 @@ async function saveRepo(
  * the matching disklet call AFTER it has done its work and before it
  * returns, so a test can park a loader on the value it already read,
  * or a writer on the file it already wrote, and interleave something
- * else in that window.
+ * else in that window. `failWritesTo` names a file that cannot be
+ * written.
  */
 export const fakeWorldTestConfig: {
   readGate?: Promise<void>
+  failWritesTo?: string
   writeGate?: Promise<void>
 } = {}
 
@@ -115,6 +117,10 @@ function makeGatedDisklet(disklet: Disklet): Disklet {
       return out
     },
     async setText(path: string, text: string): Promise<unknown> {
+      const { failWritesTo } = fakeWorldTestConfig
+      if (failWritesTo != null && path.endsWith(failWritesTo)) {
+        throw new Error('Disk full')
+      }
       const out = await disklet.setText(path, text)
       if (fakeWorldTestConfig.writeGate != null) {
         await fakeWorldTestConfig.writeGate
