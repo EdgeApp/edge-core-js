@@ -77,6 +77,7 @@ export interface CurrencyWalletState {
   readonly detectedTokenIds: string[]
   readonly enabledTokenIds: string[]
   readonly enabledTokensDirtyIds: string[]
+  readonly tokenFile: TokensFileState
   readonly tokenFileDirty: boolean
   readonly tokenFileLoaded: boolean
   readonly walletSettings: JsonObject
@@ -134,6 +135,36 @@ export const initialAddresses: { [tokenIdKey: string]: EdgeAddress[] } = {}
 // Used for detectedTokenIds & enabledTokenIds:
 export const initialTokenIds: string[] = []
 
+/**
+ * `Tokens.json` as this session last loaded or saved it.
+ * The enabled list is undefined if this session has done neither.
+ */
+export interface TokensFileState {
+  detectedTokenIds: string[]
+  enabledTokenIds: string[] | undefined
+}
+
+export const initialTokenFile: TokensFileState = {
+  detectedTokenIds: initialTokenIds,
+  enabledTokenIds: undefined
+}
+
+/**
+ * Copies the lists in a fixed order, so `compare` can match them.
+ */
+export function makeTokensFileState(file: TokensFileState): TokensFileState {
+  const { detectedTokenIds, enabledTokenIds } = file
+  return {
+    detectedTokenIds: sortStrings(detectedTokenIds),
+    enabledTokenIds:
+      enabledTokenIds == null ? undefined : sortStrings(enabledTokenIds)
+  }
+}
+
+function sortStrings(list: string[]): string[] {
+  return [...list].sort((a, b) => (a === b ? 0 : a > b ? 1 : -1))
+}
+
 export const initialSyncStatus: EdgeSyncStatus = {
   totalRatio: 0
 }
@@ -187,9 +218,20 @@ const currencyWalletInner = buildReducer<
   },
 
   detectedTokenIds: sortStringsReducer(
-    (state = initialTokenIds, action): string[] => {
+    (state = initialTokenIds, action, next, prev): string[] => {
       if (action.type === 'CURRENCY_WALLET_LOADED_TOKEN_FILE') {
-        return action.payload.detectedTokenIds
+        // No readable file, so keep the list:
+        if (action.payload.detectedTokenIds == null) return state
+
+        // Keep the additions and removals that are not on disk yet:
+        const { tokenFile = initialTokenFile } = prev?.self ?? {}
+        const saved = tokenFile.detectedTokenIds
+        const added = state.filter(id => !saved.includes(id))
+        const removed = saved.filter(id => !state.includes(id))
+        return uniqueStrings(
+          [...action.payload.detectedTokenIds, ...added],
+          removed
+        )
       } else if (action.type === 'CURRENCY_ENGINE_DETECTED_TOKENS') {
         const { detectedTokenIds } = action.payload
         return uniqueStrings([...state, ...detectedTokenIds])
@@ -205,8 +247,17 @@ const currencyWalletInner = buildReducer<
       if (action.type === 'CURRENCY_WALLET_LOADED_TOKEN_FILE') {
         // No readable file, so keep the cache-seeded list and any
         // unsaved toggles already applied to it:
-        const { enabledTokenIds } = action.payload
+        const { detectedTokenIds, enabledTokenIds } = action.payload
         if (enabledTokenIds == null) return state
+
+        // Only the legacy file lacks a detected list. That file is out of
+        // date once this session has loaded or saved `Tokens.json`:
+        if (
+          detectedTokenIds == null &&
+          prev?.self.tokenFile.enabledTokenIds != null
+        ) {
+          return state
+        }
 
         // Unsaved user toggles win over the file we just loaded, but
         // only for the token ids the user actually touched - the
@@ -271,6 +322,23 @@ const currencyWalletInner = buildReducer<
             next.self.enabledTokenIds.includes(id)
         )
         return unsaved.length === state.length ? state : unsaved
+      }
+    }
+    return state
+  },
+
+  tokenFile(state = initialTokenFile, action): TokensFileState {
+    switch (action.type) {
+      case 'CURRENCY_WALLET_LOADED_TOKEN_FILE': {
+        const { detectedTokenIds, enabledTokenIds } = action.payload
+        if (detectedTokenIds == null) return state
+        const out = makeTokensFileState({ detectedTokenIds, enabledTokenIds })
+        return compare(out, state) ? state : out
+      }
+
+      case 'CURRENCY_WALLET_SAVED_TOKEN_FILE': {
+        const out = makeTokensFileState(action.payload)
+        return compare(out, state) ? state : out
       }
     }
     return state
@@ -785,10 +853,10 @@ type StringsReducer = (
 
 function sortStringsReducer(reducer: StringsReducer): StringsReducer {
   return (state, action, next, prev) => {
-    const out = reducer(state, action, next, prev)
-    if (out === state) return state
+    const list = reducer(state, action, next, prev)
+    if (list === state) return state
 
-    out.sort((a, b) => (a === b ? 0 : a > b ? 1 : -1))
+    const out = sortStrings(list)
     if (state == null || !compare(out, state)) return out
     return state
   }

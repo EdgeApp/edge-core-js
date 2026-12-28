@@ -654,20 +654,32 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         )
 
         try {
-          await writeTokensFile(input, detectedTokenIds, enabledTokenIds)
-          failures = 0
+          const latest = await writeTokensFile(
+            input,
+            detectedTokenIds,
+            enabledTokenIds
+          )
 
           // The next login reuses this wallet id, so a write that
           // outlives a logout must not touch the new session:
           if (destroyed) return
-          input.props.dispatch({
-            type: 'CURRENCY_WALLET_SAVED_TOKEN_FILE',
-            payload: {
-              detectedTokenIds,
-              enabledTokenIds,
-              walletId: input.props.walletId
-            }
-          })
+          if (latest != null) {
+            // Merge the synced changes. The state stays dirty, so the
+            // next update writes the result:
+            input.props.dispatch({
+              type: 'CURRENCY_WALLET_LOADED_TOKEN_FILE',
+              payload: { ...latest, walletId: input.props.walletId }
+            })
+          } else {
+            input.props.dispatch({
+              type: 'CURRENCY_WALLET_SAVED_TOKEN_FILE',
+              payload: {
+                detectedTokenIds,
+                enabledTokenIds,
+                walletId: input.props.walletId
+              }
+            })
+          }
         } catch (error: unknown) {
           ++failures
           input.props.onError(error)

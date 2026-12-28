@@ -11,6 +11,7 @@ import {
   EdgeTxAction,
   JsonObject
 } from '../../../types/types'
+import { compare } from '../../../util/compare'
 import { makeJsonFile } from '../../../util/file-helpers'
 import { fetchAppIdInfo } from '../../account/lobby-api'
 import { toApiInput } from '../../root-pixie'
@@ -33,11 +34,16 @@ import {
   asWalletNameFile,
   asWalletSettingsFile,
   LegacyTransactionFile,
+  TokensFile,
   TransactionAsset,
   TransactionFile
 } from './currency-wallet-cleaners'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
-import { TxFileNames } from './currency-wallet-reducer'
+import {
+  makeTokensFileState,
+  TokensFileState,
+  TxFileNames
+} from './currency-wallet-reducer'
 import { currencyCodesToTokenIds } from './enabled-tokens'
 import { mergeMetadata } from './metadata'
 
@@ -62,14 +68,42 @@ const walletSettingsFile = makeJsonFile(asWalletSettingsFile)
 
 /**
  * Updates the enabled tokens on a wallet.
+ *
+ * If a sync has replaced the file since this session last loaded or
+ * saved it, this returns the new contents instead of overwriting them.
  */
 export async function writeTokensFile(
   input: CurrencyWalletInput,
   detectedTokenIds: string[],
   enabledTokenIds: string[]
-): Promise<void> {
-  const { state, walletId } = input.props
+): Promise<TokensFile | undefined> {
+  const { state, walletId, walletState } = input.props
   const disklet = getStorageWalletDisklet(state, walletId)
+
+  const latest = await tokensFile.load(disklet, TOKENS_FILE)
+  if (
+    latest != null &&
+    !compare(makeTokensFileState(latest), walletState.tokenFile)
+  ) {
+    return latest
+  }
+
+  // A file that was fine earlier but not now may hold another device's
+  // changes, so report the problem instead of overwriting them:
+  if (latest == null && walletState.tokenFile.enabledTokenIds != null) {
+    const listing = await disklet.list(TOKENS_FILE)
+    if (listing[TOKENS_FILE] === 'file') {
+      // `load` hides the reason, so read the file again to find it:
+      let reason = 'it was unreadable once'
+      try {
+        asTokensFile(JSON.parse(await disklet.getText(TOKENS_FILE)))
+      } catch (error: unknown) {
+        reason = String(error)
+      }
+      const shortId = walletId.slice(0, 2)
+      throw new Error(`Cannot read ${TOKENS_FILE} in ${shortId}: ${reason}`)
+    }
+  }
 
   await tokensFile.save(disklet, TOKENS_FILE, {
     detectedTokenIds,
@@ -244,7 +278,14 @@ export async function loadTokensFile(
   const { dispatch, state, walletId } = input.props
   const disklet = getStorageWalletDisklet(state, walletId)
 
-  const clean = await tokensFile.load(disklet, TOKENS_FILE)
+  // If the file changes hands during the read, the text we got may
+  // predate a save, so read it again:
+  let clean: TokensFile | undefined
+  let tokenFile: TokensFileState
+  do {
+    tokenFile = input.props.walletState.tokenFile
+    clean = await tokensFile.load(disklet, TOKENS_FILE)
+  } while (tokenFile !== input.props.walletState.tokenFile)
   if (clean != null) {
     const shortId = walletId.slice(0, 2)
     input.props.log.warn(`enabledTokenIds: ${shortId} loaded modern file`)
@@ -292,7 +333,7 @@ export async function loadTokensFile(
       type: 'CURRENCY_WALLET_LOADED_TOKEN_FILE',
       payload: {
         walletId: input.props.walletId,
-        detectedTokenIds: [],
+        detectedTokenIds: undefined,
         enabledTokenIds: tokenIds
       }
     })
@@ -300,15 +341,15 @@ export async function loadTokensFile(
   }
 
   // Both the new and old files are missing or unreadable, so the disk
-  // has no list to offer. Leave the enabled list as it is, since it may
-  // hold the cache-seeded tokens:
+  // has no lists to offer. Leave the ones in memory as they are, since
+  // they may hold cache-seeded tokens or an earlier load:
   const shortId = walletId.slice(0, 2)
   input.props.log.warn(`enabledTokenIds: ${shortId} loaded neither file`)
   dispatch({
     type: 'CURRENCY_WALLET_LOADED_TOKEN_FILE',
     payload: {
       walletId: input.props.walletId,
-      detectedTokenIds: [],
+      detectedTokenIds: undefined,
       enabledTokenIds: undefined
     }
   })

@@ -402,7 +402,8 @@ export type RootAction =
   | {
       type: 'CURRENCY_WALLET_LOADED_TOKEN_FILE'
       payload: {
-        detectedTokenIds: string[]
+        // Undefined unless `Tokens.json` could be read:
+        detectedTokenIds: string[] | undefined
         // Undefined when neither token file could be read:
         enabledTokenIds: string[] | undefined
         walletId: string

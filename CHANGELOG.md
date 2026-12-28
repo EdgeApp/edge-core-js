@@ -5,6 +5,7 @@
 - added: `EdgeCurrencyInfo.hasTokenDetection`, for engines that detect known tokens the user has not enabled.
 - fixed: Changes to a wallet's enabled tokens are saved after a resync.
 - fixed: Changes to a wallet's enabled tokens made during a save are no longer lost.
+- fixed: Saving a wallet's enabled tokens keeps changes already synced from another device.
 
 ## 2.55.1 (2026-11-14)
 

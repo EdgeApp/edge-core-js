@@ -323,6 +323,7 @@ export const asTokensFile = asObject({
   // The user can still remove them from the enabled tokens list.
   detectedTokenIds: asArray(asString)
 })
+export type TokensFile = ReturnType<typeof asTokensFile>
 
 export const asWalletSettingsFile = asObject({
   walletSettings: asOptional(asJsonObject, () => ({}))

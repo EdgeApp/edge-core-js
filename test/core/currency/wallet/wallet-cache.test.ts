@@ -771,6 +771,330 @@ describe('wallet cache', function () {
     await account.logout()
   })
 
+  it('merges a synced token file with a change made during a write', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+
+    // Park a write, undo its change, and let another device's file
+    // arrive before the undo is saved:
+    const { gate, release } = createEngineGate()
+    fakeWorldTestConfig.writeGate = gate
+    await wallet.changeEnabledTokenIds([])
+    await snooze(RACE_WAIT_MS)
+    fakeWorldTestConfig.writeGate = undefined
+    await wallet.changeEnabledTokenIds(['badf00d5'])
+    await wallet.disklet.setText(
+      'Tokens.json',
+      JSON.stringify({ detectedTokenIds: [], enabledTokenIds: ['remote'] })
+    )
+    release()
+
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: [],
+      enabledTokenIds: ['badf00d5', 'remote']
+    })
+    await account.logout()
+  })
+
+  it('merges a synced token file into a wallet that had none', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+
+    // Break the file, so the next startup has only the cached list:
+    const accountA = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const walletA = await accountA.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await walletA.disklet.setText('Tokens.json', 'not json')
+    await accountA.logout()
+
+    // Another device's file arrives before this one saves a change:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await wallet.disklet.setText(
+      'Tokens.json',
+      JSON.stringify({
+        detectedTokenIds: [],
+        enabledTokenIds: ['badf00d5', 'remote']
+      })
+    )
+    await wallet.changeEnabledTokenIds([])
+
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: [],
+      enabledTokenIds: ['remote']
+    })
+    await account.logout()
+  })
+
+  it('merges a synced token file with a new detection', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const callbacks = captureEngineCallbacks(walletId)
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+
+    // The unsorted lists must not look like a new change every time:
+    await wallet.disklet.setText(
+      'Tokens.json',
+      JSON.stringify({
+        detectedTokenIds: ['remote', 'other'],
+        enabledTokenIds: ['remote', 'badf00d5']
+      })
+    )
+    callbacks().onNewTokens(['badf00d5'])
+
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: ['badf00d5', 'other', 'remote'],
+      enabledTokenIds: ['badf00d5', 'remote']
+    })
+    await account.logout()
+  })
+
+  it('merges a synced token file with a resync', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const callbacks = captureEngineCallbacks(walletId)
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+
+    // The resync forgets this session's detection, and keeps the one
+    // it has not seen yet:
+    await wallet.disklet.setText(
+      'Tokens.json',
+      JSON.stringify({
+        detectedTokenIds: ['badf00d5', 'remote'],
+        enabledTokenIds: ['badf00d5']
+      })
+    )
+    await wallet.resyncBlockchain()
+
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: ['remote'],
+      enabledTokenIds: ['badf00d5']
+    })
+    await account.logout()
+  })
+
+  it('replaces a token file that was never readable', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const accountA = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const walletA = await accountA.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await walletA.disklet.setText('Tokens.json', 'not json')
+    await accountA.logout()
+
+    // Otherwise, no change could ever be saved again:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: [],
+      enabledTokenIds: []
+    })
+    await account.logout()
+  })
+
+  it('does not overwrite a token file that stops being readable', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const callbacks = captureEngineCallbacks(walletId)
+    const errors: string[] = []
+    context.on('error', error => {
+      errors.push(String(error))
+    })
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await wallet.disklet.setText('Tokens.json', 'not json')
+    await wallet.changeEnabledTokenIds([])
+
+    await snooze(SAVE_WAIT_MS)
+    expect(await wallet.disklet.getText('Tokens.json')).equals('not json')
+    expect(errors[0]).match(
+      /^Error: Cannot read Tokens.json in ..: SyntaxError/
+    )
+
+    // Once the file is readable, the next save keeps both changes:
+    await wallet.disklet.setText(
+      'Tokens.json',
+      JSON.stringify({
+        detectedTokenIds: [],
+        enabledTokenIds: ['badf00d5', 'remote']
+      })
+    )
+    callbacks().onNewTokens(['other'])
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: ['other'],
+      enabledTokenIds: ['other', 'remote']
+    })
+    await account.logout()
+  })
+
+  it('a hidden token stays hidden after an unreadable token file syncs', async function () {
+    this.timeout(15000)
+    const { context, walletId, world } = await makeCachedWorld()
+    const getCallbacks = captureEngineCallbacks(walletId)
+
+    // The user hides a detected token:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    const callbacks = getCallbacks()
+    callbacks.onNewTokens(['badf00d5'])
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+    await wallet.sync()
+
+    // Another device pushes a file this one cannot read:
+    const contextB = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true }
+    })
+    const accountB = await contextB.loginWithPIN(
+      fakeUser.username,
+      fakeUser.pin
+    )
+    const walletB = await accountB.waitForCurrencyWallet(walletId)
+    await walletB.disklet.setText('Tokens.json', 'not json')
+    await walletB.sync()
+    await accountB.logout()
+    await wallet.sync()
+    await snooze(SAVE_WAIT_MS)
+    expect(await wallet.disklet.getText('Tokens.json')).equals('not json')
+
+    // The token is still a known one, so finding it does not show it:
+    callbacks.onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    expect(wallet.enabledTokenIds).deep.equals([])
+
+    // A change does not overwrite the other device's file:
+    await wallet.changeEnabledTokenIds(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    expect(await wallet.disklet.getText('Tokens.json')).equals('not json')
+    await account.logout()
+  })
+
+  it('writes a token file again after it goes missing', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await wallet.disklet.delete('Tokens.json')
+    expect(await wallet.disklet.list('Tokens.json')).deep.equals({})
+
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+    expect(await readTokensFile(wallet)).deep.equals({
+      detectedTokenIds: [],
+      enabledTokenIds: []
+    })
+    await account.logout()
+  })
+
+  it('an unreadable token file does not bring back the legacy list', async function () {
+    this.timeout(15000)
+    const { context, walletId, world } = await makeCachedWorld()
+    const getCallbacks = captureEngineCallbacks(walletId)
+
+    // The user hides a detected token that the legacy file still lists:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    const callbacks = getCallbacks()
+    callbacks.onNewTokens(['badf00d5'])
+    await wallet.disklet.setText('EnabledTokens.json', '["TOKEN"]')
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+    await wallet.sync()
+
+    // Another device pushes a file this one cannot read:
+    const contextB = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true }
+    })
+    const accountB = await contextB.loginWithPIN(
+      fakeUser.username,
+      fakeUser.pin
+    )
+    const walletB = await accountB.waitForCurrencyWallet(walletId)
+    await walletB.disklet.setText('Tokens.json', 'not json')
+    await walletB.sync()
+    await accountB.logout()
+    await wallet.sync()
+    await snooze(SAVE_WAIT_MS)
+    expect(await wallet.disklet.getText('Tokens.json')).equals('not json')
+    expect(wallet.enabledTokenIds).deep.equals([])
+
+    // The token is still a known one, so finding it does not show it:
+    callbacks.onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    expect(wallet.enabledTokenIds).deep.equals([])
+    await account.logout()
+  })
+
+  it('a token file load that a save overtakes reads the file again', async function () {
+    this.timeout(15000)
+    const { context, walletId, world } = await makeCachedWorld()
+
+    // Device B pushes a new token file:
+    const contextB = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { fakecoin: true }
+    })
+    const accountB = await contextB.loginWithPIN(
+      fakeUser.username,
+      fakeUser.pin
+    )
+    const walletB = await accountB.waitForCurrencyWallet(walletId)
+    await walletB.disklet.setText(
+      'Tokens.json',
+      JSON.stringify({
+        detectedTokenIds: [],
+        enabledTokenIds: ['badf00d5', 'remote']
+      })
+    )
+    await walletB.sync()
+    await accountB.logout()
+
+    // Device A pulls it, but the load is parked on the text it read.
+    // Meanwhile, the user disables a token and the saver writes that:
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    const { gate, release } = createEngineGate()
+    fakeWorldTestConfig.readGate = gate
+    await wallet.sync()
+    await snooze(RACE_WAIT_MS)
+    fakeWorldTestConfig.readGate = undefined
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+
+    release()
+    await snooze(SAVE_WAIT_MS)
+    expect(wallet.enabledTokenIds).deep.equals([])
+    await account.logout()
+  })
+
   it('keeps the cached token list when no token file is readable', async function () {
     this.timeout(15000)
     const { context, walletId } = await makeCachedWorld()
