@@ -519,15 +519,69 @@ describe('wallet cache', function () {
     const wallet = await account.waitForCurrencyWallet(walletId)
     await snooze(SAVE_WAIT_MS)
 
-    // A resync clears the engine state, including `tokenFileLoaded`,
-    // but the wallet's enabled list and files are still loaded. A
-    // change made afterwards must still reach the cache:
+    // A resync clears the engine state, but the wallet's enabled list
+    // and files are still loaded. A change made afterwards must still
+    // reach the cache:
     await wallet.resyncBlockchain()
     await wallet.renameWallet('After Resync')
     await snooze(SAVE_WAIT_MS)
     const cache = await readAccountCache(account)
     expect(cache.wallets[walletId].name).equals('After Resync')
     await account.logout()
+  })
+
+  it('keeps a token enabled that is detected again after a resync', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const callbacks = captureEngineCallbacks(walletId)
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+
+    // The resync forgets the detection, so the token comes back:
+    await wallet.resyncBlockchain()
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    expect(wallet.enabledTokenIds).deep.equals(['badf00d5'])
+    await account.logout()
+
+    // The next login agrees, even once its engine reports the token:
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet2 = await account2.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    expect(wallet2.enabledTokenIds).deep.equals(['badf00d5'])
+    await account2.logout()
+  })
+
+  it('keeps a token hidden that the user disables after a resync', async function () {
+    this.timeout(15000)
+    const { context, walletId } = await makeCachedWorld()
+    const callbacks = captureEngineCallbacks(walletId)
+
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    await wallet.resyncBlockchain()
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    await wallet.changeEnabledTokenIds([])
+    await snooze(SAVE_WAIT_MS)
+    await account.logout()
+
+    const account2 = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet2 = await account2.waitForCurrencyWallet(walletId)
+    await snooze(SAVE_WAIT_MS)
+    callbacks().onNewTokens(['badf00d5'])
+    await snooze(SAVE_WAIT_MS)
+    expect(wallet2.enabledTokenIds).deep.equals([])
+    await account2.logout()
   })
 
   it('saves a token change made while the token file is being written', async function () {

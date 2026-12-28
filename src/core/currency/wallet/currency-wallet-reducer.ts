@@ -79,7 +79,6 @@ export interface CurrencyWalletState {
   readonly enabledTokensDirtyIds: string[]
   readonly tokenFileDirty: boolean
   readonly tokenFileLoaded: boolean
-  readonly tokenFileEverLoaded: boolean
   readonly walletSettings: JsonObject
   readonly walletSettingsGen: number
   readonly engineFailure: Error | null
@@ -312,21 +311,8 @@ const currencyWalletInner = buildReducer<
   },
 
   tokenFileLoaded(state = false, action): boolean {
-    switch (action.type) {
-      case 'CURRENCY_WALLET_LOADED_TOKEN_FILE':
-        return true
-
-      case 'CURRENCY_ENGINE_CLEARED':
-        return false
-      default:
-        return state
-    }
-  },
-
-  tokenFileEverLoaded(state = false, action): boolean {
-    // Unlike `tokenFileLoaded`, a resync does not clear this: the
-    // enabled-token list survives the engine clear, so the account
-    // cache saver can keep writing the wallet afterwards:
+    // A resync does not clear this. It does not reload the file, so
+    // clearing this would stop the savers until the next login:
     return action.type === 'CURRENCY_WALLET_LOADED_TOKEN_FILE' ? true : state
   },
 

@@ -447,8 +447,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         // yet: a toggle made in that window would otherwise be
         // stamped without being written, and a load that merges to
         // the same list would never trigger the write that carries it:
-        const { fiatLoaded, nameLoaded, tokenFileEverLoaded } = walletState
-        if (!fiatLoaded || !nameLoaded || !tokenFileEverLoaded) {
+        const { fiatLoaded, nameLoaded, tokenFileLoaded } = walletState
+        if (!fiatLoaded || !nameLoaded || !tokenFileLoaded) {
           stamp.push(null)
           continue
         }
@@ -497,17 +497,10 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
         // Skip a wallet that has not finished loading its
         // authoritative files, so a cold start never caches
-        // placeholder values (the per-wallet saver's old guard). The
-        // token-file flag is the sticky one, so a resync, which clears
-        // `tokenFileLoaded` but keeps the enabled list, does not
-        // freeze this wallet's entry for the rest of the session:
-        const {
-          fiatLoaded,
-          nameLoaded,
-          publicWalletInfo,
-          tokenFileEverLoaded
-        } = walletState
-        if (!fiatLoaded || !nameLoaded || !tokenFileEverLoaded) continue
+        // placeholder values (the per-wallet saver's old guard):
+        const { fiatLoaded, nameLoaded, publicWalletInfo, tokenFileLoaded } =
+          walletState
+        if (!fiatLoaded || !nameLoaded || !tokenFileLoaded) continue
         if (publicWalletInfo == null) continue
 
         const balances: { [tokenId: string]: string } = {}
