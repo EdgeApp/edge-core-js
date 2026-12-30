@@ -1230,6 +1230,28 @@ export interface EdgeCurrencyEngine {
 
 // currency plugin -----------------------------------------------------
 
+/**
+ * One piece of a wallet's displayable key.
+ *
+ * The `docs/key-formats.md` file lists the part names.
+ */
+export interface EdgeDisplayKeyPart {
+  /** Plugin-defined role, unique in the list, such as 'bip84Xpub'. */
+  readonly name: string
+
+  /**
+   * The text to show and copy. This is one bare key with no label,
+   * except in the core's `unstructured` part, which holds free-form text.
+   */
+  readonly value: string
+
+  /**
+   * True if the value must stay private, as with a private view key.
+   * An address, an account's public key, or an xpub is not secret.
+   */
+  readonly secret: boolean
+}
+
 export interface EdgeCurrencyTools {
   // Keys:
   readonly checkPublicKey?: (publicKey: JsonObject) => Promise<boolean>
@@ -1246,9 +1268,12 @@ export interface EdgeCurrencyTools {
   readonly getDisplayPublicKey?: (
     publicWalletInfo: EdgeWalletInfo
   ) => Promise<string>
-  readonly getDisplayPublicKeys?: (publicWalletInfo: EdgeWalletInfo) => {
-    [key: string]: string
-  }
+
+  /** Lists the key's parts in display order, with the primary part first. */
+  readonly getDisplayPublicKeyParts?: (
+    publicWalletInfo: EdgeWalletInfo
+  ) => Promise<EdgeDisplayKeyPart[]>
+
   readonly getSplittableTypes?: (
     publicWalletInfo: EdgeWalletInfo
   ) => string[] | Promise<string[]>
@@ -1273,6 +1298,13 @@ export interface EdgeCurrencyTools {
     obj: EdgeEncodeUri,
     customTokens?: EdgeMetaToken[]
   ) => Promise<string>
+
+  // Deprecated:
+
+  /** @deprecated Provide getDisplayPublicKeyParts instead: */
+  readonly getDisplayPublicKeys?: (publicWalletInfo: EdgeWalletInfo) => {
+    [key: string]: string
+  }
 }
 
 export interface EdgeCurrencyPlugin {
@@ -2024,6 +2056,17 @@ export interface EdgeAccount {
   // Key access:
   readonly getDisplayPrivateKey: (walletId: string) => Promise<string>
   readonly getDisplayPublicKey: (walletId: string) => Promise<string>
+
+  /**
+   * Lists the display public key's parts in display order,
+   * with the primary part first. Names the app does not know can appear.
+   * If the plugin does not provide parts, this returns the
+   * `getDisplayPublicKey` text as a single part named `unstructured`.
+   */
+  readonly getDisplayPublicKeyParts: (
+    walletId: string
+  ) => Promise<EdgeDisplayKeyPart[]>
+
   readonly getRawPrivateKey: (walletId: string) => Promise<JsonObject>
   readonly getRawPublicKey: (walletId: string) => Promise<JsonObject>
 

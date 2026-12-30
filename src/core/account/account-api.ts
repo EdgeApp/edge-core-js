@@ -12,8 +12,10 @@ import {
   EdgeCreateCurrencyWallet,
   EdgeCreateCurrencyWalletOptions,
   EdgeCurrencyConfig,
+  EdgeCurrencyTools,
   EdgeCurrencyWallet,
   EdgeDataStore,
+  EdgeDisplayKeyPart,
   EdgeGetActivationAssetsOptions,
   EdgeGetActivationAssetsResults,
   EdgeLobby,
@@ -589,45 +591,67 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
     // ----------------------------------------------------------------
 
     async getDisplayPrivateKey(walletId: string): Promise<string> {
-      const info = getRawPrivateKey(ai, accountId, walletId)
-      const pluginId = findCurrencyPluginId(
-        ai.props.state.plugins.currency,
-        info.type
+      const { privateInfo, tools } = await getPrivateInfoAndTools(
+        ai,
+        accountId,
+        walletId
       )
-      const tools = await getCurrencyTools(ai, pluginId)
       if (tools.getDisplayPrivateKey != null) {
-        return await tools.getDisplayPrivateKey(info)
+        return await tools.getDisplayPrivateKey(privateInfo)
       }
 
       const engine = await waitForCurrencyEngine(ai, walletId)
       if (engine.getDisplayPrivateSeed == null) {
-        throw new Error(`getDisplayPrivateKey unsupported by ${info.type}`)
+        throw new Error(
+          `getDisplayPrivateKey unsupported by ${privateInfo.type}`
+        )
       }
-      const out = await engine.getDisplayPrivateSeed(info.keys)
+      const out = await engine.getDisplayPrivateSeed(privateInfo.keys)
       if (out == null) throw new Error('The engine failed to return a key')
       return out
     },
 
     async getDisplayPublicKey(walletId: string): Promise<string> {
-      const info = getRawPrivateKey(ai, accountId, walletId)
-      const pluginId = findCurrencyPluginId(
-        ai.props.state.plugins.currency,
-        info.type
+      const { privateInfo, tools } = await getPrivateInfoAndTools(
+        ai,
+        accountId,
+        walletId
       )
-      const tools = await getCurrencyTools(ai, pluginId)
       if (tools.getDisplayPublicKey != null) {
-        const disklet = makeLocalDisklet(ai.props.io, walletId)
-        const publicInfo = await getPublicWalletInfo(info, disklet, tools)
-        return await tools.getDisplayPublicKey(publicInfo)
+        return await tools.getDisplayPublicKey(
+          await loadPublicInfo(ai, privateInfo, tools)
+        )
       }
 
       const engine = await waitForCurrencyEngine(ai, walletId)
       if (engine.getDisplayPublicSeed == null) {
-        throw new Error(`getDisplayPublicKey unsupported by ${info.type}`)
+        throw new Error(
+          `getDisplayPublicKey unsupported by ${privateInfo.type}`
+        )
       }
       const out = await engine.getDisplayPublicSeed()
       if (out == null) throw new Error('The engine failed to return a key')
       return out
+    },
+
+    async getDisplayPublicKeyParts(
+      walletId: string
+    ): Promise<EdgeDisplayKeyPart[]> {
+      const { privateInfo, tools } = await getPrivateInfoAndTools(
+        ai,
+        accountId,
+        walletId
+      )
+      if (tools.getDisplayPublicKeyParts == null) {
+        // Some plugins return a private view key here,
+        // and the core cannot tell which ones do:
+        const value = await out.getDisplayPublicKey(walletId)
+        return [{ name: 'unstructured', value, secret: true }]
+      }
+
+      return await tools.getDisplayPublicKeyParts(
+        await loadPublicInfo(ai, privateInfo, tools)
+      )
     },
 
     async getRawPrivateKey(walletId: string): Promise<object> {
@@ -635,14 +659,12 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
     },
 
     async getRawPublicKey(walletId: string): Promise<object> {
-      const info = getRawPrivateKey(ai, accountId, walletId)
-      const pluginId = findCurrencyPluginId(
-        ai.props.state.plugins.currency,
-        info.type
+      const { privateInfo, tools } = await getPrivateInfoAndTools(
+        ai,
+        accountId,
+        walletId
       )
-      const tools = await getCurrencyTools(ai, pluginId)
-      const disklet = makeLocalDisklet(ai.props.io, walletId)
-      const publicInfo = await getPublicWalletInfo(info, disklet, tools)
+      const publicInfo = await loadPublicInfo(ai, privateInfo, tools)
 
       return publicInfo.keys
     },
@@ -915,4 +937,35 @@ function getRawPrivateKey(
     throw new Error(`Invalid wallet: ${walletId} not found`)
   }
   return info
+}
+
+/**
+ * Finds a wallet's private keys, and the tools for its currency plugin.
+ */
+async function getPrivateInfoAndTools(
+  ai: ApiInput,
+  accountId: string,
+  walletId: string
+): Promise<{ privateInfo: EdgeWalletInfoFull; tools: EdgeCurrencyTools }> {
+  const privateInfo = getRawPrivateKey(ai, accountId, walletId)
+  const tools = await getCurrencyTools(
+    ai,
+    findCurrencyPluginId(ai.props.state.plugins.currency, privateInfo.type)
+  )
+  return { privateInfo, tools }
+}
+
+/**
+ * Loads a wallet's public keys, deriving them if they are not on disk.
+ */
+async function loadPublicInfo(
+  ai: ApiInput,
+  privateInfo: EdgeWalletInfo,
+  tools: EdgeCurrencyTools
+): Promise<EdgeWalletInfo> {
+  return await getPublicWalletInfo(
+    privateInfo,
+    makeLocalDisklet(ai.props.io, privateInfo.id),
+    tools
+  )
 }
