@@ -497,6 +497,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
    * state costs one cheap query. While some amounts stay blank, passes that
    * fill nothing get further apart, until a transaction changes. So do passes
    * that fail, and only the first failure in a row is reported as an error.
+   * What a failure puts off is asking the server: a transaction that changes in
+   * the meantime still gets a pass, over the rates already in the cache.
    *
    * A periodic task runs its first pass the moment it starts, so it starts
    * only once the database is open. An open that fails is the login task's
@@ -533,14 +535,30 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
     let lastCause: string | undefined
     let idlePasses = 0
 
-    function updateDelay(): void {
+    // After a failure, when the server may be asked again:
+    let retryAt = 0
+    // Whether something changed that no pass since has looked at:
+    let changed = false
+    let running = false
+
+    /** The usual delay, longer the more passes have come to nothing. */
+    function backoff(): number {
       const { interval, maxInterval } = fiatFillConfig
       const waits = Math.max(failures, idlePasses)
-      task.setDelay(Math.min(interval * 2 ** waits, maxInterval))
+      return Math.min(interval * 2 ** waits, maxInterval)
+    }
+
+    function updateDelay(): void {
+      if (failures === 0) return task.setDelay(backoff())
+      const wait = Math.max(0, retryAt - Date.now())
+      task.setDelay(changed ? Math.min(fiatFillConfig.interval, wait) : wait)
     }
 
     /** Fills until there is no progress to make, and says if there was any. */
-    async function fill(onError: (error: unknown) => void): Promise<boolean> {
+    async function fill(
+      cacheOnly: boolean,
+      onError: (error: unknown) => void
+    ): Promise<boolean> {
       let progress = false
       // Passes run back to back while there is progress to make, so a long
       // history does not wait out the interval between one and the next. One
@@ -558,6 +576,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           rateDriver: database.rateDriver,
           fetch: io.fetch,
           server: state.ratesServer,
+          cacheOnly,
           lookupToken,
           missing,
           onError(error) {
@@ -580,15 +599,21 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
     const task = makePeriodicTask(async () => {
       const errors: unknown[] = []
-      const progress = await fill(error => errors.push(error)).catch(
+      const cacheOnly = failures > 0 && Date.now() < retryAt
+      running = true
+      changed = false
+      const progress = await fill(cacheOnly, error => errors.push(error)).catch(
         (error: unknown) => {
           errors.push(error)
           return false
         }
       )
+      running = false
       if (destroyed) return
 
-      if (errors.length === 0) {
+      if (errors.length === 0 && cacheOnly) {
+        // This says nothing about whether the server works again.
+      } else if (errors.length === 0) {
         if (failures > 0) {
           input.props.log.warn(
             `Fiat rates: working again after ${failures} failures`
@@ -596,7 +621,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         }
         failures = 0
         lastCause = undefined
-        idlePasses = progress ? 0 : idlePasses + 1
+        idlePasses = progress || changed ? 0 : idlePasses + 1
       } else {
         const cause = String(errors[0])
         if (failures === 0) input.props.onError(errors[0])
@@ -604,14 +629,24 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           input.props.log.warn(`Fiat rates: ${cause}`)
         lastCause = cause
         ++failures
+        retryAt = Date.now() + backoff()
       }
       updateDelay()
     }, fiatFillConfig.interval)
 
     /** Goes back to the short interval, since there may be amounts to fill. */
     function wake(): void {
-      if (destroyed || idlePasses === 0 || failures > 0) return
-      idlePasses = 0
+      if (destroyed) return
+      if (failures > 0 || running) {
+        // One pass covers every change before it, and one that is running sets
+        // the delay itself once it is done:
+        if (changed) return
+        changed = true
+        if (running) return
+      } else {
+        if (idlePasses === 0) return
+        idlePasses = 0
+      }
       updateDelay()
       task.stop()
       task.start({ wait: true })
