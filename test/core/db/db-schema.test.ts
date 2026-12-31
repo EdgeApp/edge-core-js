@@ -355,6 +355,23 @@ describe('transaction schema', function () {
     }
   })
 
+  it('finds unsettled transactions without reading the rest', function () {
+    const db = makeDb()
+    try {
+      const plan = db
+        .all<{ detail: string }>(
+          `EXPLAIN QUERY PLAN SELECT doc FROM tx_chain
+            WHERE wallet_id = 'W1' AND (block_height <= 0 OR block_height >= 9)`
+        )
+        .map(row => row.detail)
+        .join(' | ')
+      expect(plan).includes('tx_chain_height_idx (wallet_id=? AND block_height')
+      expect(plan).not.includes('SCAN')
+    } finally {
+      db.close()
+    }
+  })
+
   it('leaves fiat amounts empty', function () {
     const db = makeDb()
     try {
