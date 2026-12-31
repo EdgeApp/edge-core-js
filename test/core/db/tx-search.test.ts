@@ -438,4 +438,50 @@ describe('transaction search', function () {
       await driver.close()
     }
   })
+
+  it('reads only its own wallets for a search no index answers', async function () {
+    const driver = await makeDb({ a: { name: 'Rent' } })
+    try {
+      await saveTxs(
+        driver,
+        ['W2', 'W3'].map(walletId => ({ ...makeTx('b'), walletId }))
+      )
+      const plans: string[] = []
+      const spy: EdgeSqlDriver = {
+        ...driver,
+        async query(sql: string, params?: any): Promise<any> {
+          const rows = await driver.query<any>(sql, params)
+          if (sql.startsWith('EXPLAIN')) {
+            plans.push(rows.map(row => row.detail).join('\n'))
+          }
+          return rows
+        }
+      }
+      const find = async (
+        searchString: string,
+        walletIds: string[]
+      ): Promise<string[]> => {
+        const page = await queryTxPage(spy, { searchString, walletIds })
+        return page.transactions
+          .map(tx => tx.walletId)
+          .sort((a, b) => a.localeCompare(b))
+      }
+
+      expect(await find('1', ['W2', 'W3'])).deep.equals(['W2', 'W3'])
+      expect(await find('re', ['W2'])).deep.equals([])
+      expect(await find('re', ['W1'])).deep.equals(['W1'])
+      for (const plan of plans) {
+        expect(plan).matches(/SEARCH tx_search_idx USING INDEX .*wallet_id=/)
+        expect(plan).does.not.include('SCAN tx_search_idx')
+      }
+      expect(plans.length).greaterThan(0)
+
+      // A longer one goes straight to its matches:
+      plans.length = 0
+      expect(await find('Rent', ['W1'])).deep.equals(['W1'])
+      expect(plans[0]).includes('SEARCH tx_search_idx USING INTEGER PRIMARY')
+    } finally {
+      await driver.close()
+    }
+  })
 })
