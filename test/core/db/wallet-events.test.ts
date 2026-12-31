@@ -17,6 +17,7 @@ import {
 } from '../../../src/index'
 import {
   createEngineGate,
+  fakeCurrencyPlugin,
   fakePluginTestConfig
 } from '../../fake/fake-currency-plugin'
 import { fakeUser } from '../../fake/fake-user'
@@ -208,6 +209,44 @@ describe('wallet events', function () {
       )
       expect(lastEventFor(events, 'h')?.metadata?.name).equals('Height')
     } finally {
+      await fixture.account.logout()
+    }
+  })
+
+  it('reports a new confirmation count once per block', async function () {
+    const { currencyInfo } = fakeCurrencyPlugin
+    currencyInfo.requiredConfirmations = 10
+    const fixture = await setup()
+    const { wallet, events } = fixture
+    const makeTx = (confirmations: number): object => ({
+      nativeAmount: '1',
+      blockHeight: 96,
+      confirmations
+    })
+    try {
+      await fixture.changeSettings({ blockHeight: 100, txs: { a: makeTx(5) } })
+      await waitFor(
+        async () => (await waitForTx(wallet, 'a')).confirmations === 5,
+        'the first count'
+      )
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      // The engine announces the block and the transaction together:
+      events.length = 0
+      await fixture.changeSettings({ blockHeight: 101, txs: { a: makeTx(6) } })
+      await waitFor(() => events.length > 0, 'the event')
+      await new Promise(resolve => setTimeout(resolve, 100))
+      expect(events.map(tx => tx.confirmations)).deep.equals([6])
+
+      // Anything else that changes is still reported:
+      events.length = 0
+      await fixture.changeSettings({
+        txs: { a: { ...makeTx(6), networkFee: '7' } }
+      })
+      await waitFor(() => events.length > 0, 'the fee')
+      expect(events.map(tx => tx.networkFee)).deep.equals(['7'])
+    } finally {
+      currencyInfo.requiredConfirmations = undefined
       await fixture.account.logout()
     }
   })

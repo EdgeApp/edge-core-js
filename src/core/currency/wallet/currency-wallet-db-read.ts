@@ -203,6 +203,26 @@ export function findStaleConfirmations(
 }
 
 /**
+ * True if a reader already holds the confirmations this transaction has at the
+ * wallet's height. A later height makes them stale, and announces them then.
+ */
+export function isConfirmationShown(
+  input: CurrencyWalletInput,
+  driver: EdgeSqlDriver,
+  txid: string,
+  tokenId: EdgeTokenId
+): boolean {
+  const { walletId, walletState } = input.props
+  const shown = shownForWallet(driver, walletId).get(shownKey(txid, tokenId))
+  if (shown == null) return false
+  const { requiredConfirmations } = walletState.currencyInfo
+  return (
+    determineConfirmations(shown, walletState.height, requiredConfirmations) ===
+    shown.confirmations
+  )
+}
+
+/**
  * One asset's view of a stored transaction, as a reader still expects it.
  *
  * `confirmations` is worked out here rather than stored, because it follows
