@@ -102,6 +102,32 @@ describe('plugin rows', function () {
     }
   })
 
+  it('finds rows inside a range, ends included', async function () {
+    const { driver, prefix } = await setup()
+    try {
+      const rows = [0, 1, 2, 3].map(i => address(`a${i}`, i))
+      await putRows(driver, prefix, spec, [{ table: 'address', rows }])
+
+      const find = async (range: {
+        min?: number
+        max?: number
+      }): Promise<string[]> => {
+        const found: any[] = await findRows(driver, prefix, spec, 'address', {
+          equals: { '$.path.format': 'bip84' },
+          range: { path: '$.path.changeIndex', ...range },
+          orderBy: [{ path: '$.path.changeIndex' }]
+        })
+        return found.map(row => row.scriptPubkey)
+      }
+      expect(await find({ min: 2 })).deep.equals(['a2', 'a3'])
+      expect(await find({ max: 1 })).deep.equals(['a0', 'a1'])
+      expect(await find({ min: 1, max: 2 })).deep.equals(['a1', 'a2'])
+      expect(await find({})).deep.equals(['a0', 'a1', 'a2', 'a3'])
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('aligns answers to the keys that asked for them', async function () {
     const { driver, prefix } = await setup()
     try {
