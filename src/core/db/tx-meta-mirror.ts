@@ -1,6 +1,10 @@
 import { asArray, asJSON, asMaybe, asString } from 'cleaners'
 
 import {
+  findEarlyReads,
+  stopEarlyReads
+} from '../currency/wallet/currency-wallet-db-read'
+import {
   findTxFileError,
   legacyAssetKeys,
   loadTxFiles,
@@ -166,6 +170,7 @@ export async function mirrorAllTxMeta(
     throw error
   } finally {
     finishPlan()
+    stopEarlyReads(driver, walletId)
   }
 }
 
@@ -265,9 +270,13 @@ async function copyFiles(
         writes
       )
 
-      // A reader that streamed these with no metadata learns they have some:
-      database.changed(writes.map(write => ({ walletId, txid: write.txid })))
-      reportMetadata(writes.map(write => write.txid))
+      const txids = writes.map(write => write.txid)
+      database.changed(txids.map(txid => ({ walletId, txid })))
+
+      // A reader that streamed these with no metadata learns they have some.
+      // The event carries whole transactions, and a wallet can have thousands
+      // that nobody has looked at:
+      reportMetadata(await findEarlyReads(database.driver, walletId, txids))
     })
   }
   logTxFileErrors(input, fileErrors)

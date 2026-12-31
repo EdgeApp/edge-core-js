@@ -30,6 +30,75 @@ import { mergeMetadata } from './metadata'
  * Both halves of a transaction come back from one read; see `tx-meta-merge`.
  */
 
+/**
+ * What a wallet's readers were given while its metadata files were still
+ * being copied, and so may have to be told again with its metadata.
+ */
+interface EarlyReads {
+  /** Reads under way, whose transactions are not in `txids` yet. */
+  pending: Set<Promise<unknown>>
+  /** Someone searched, and any name that arrives can change what that finds. */
+  searched: boolean
+  txids: Set<string>
+}
+
+/** Per connection, and then per wallet. `null` once the copy is over. */
+const earlyReads = new WeakMap<EdgeSqlDriver, Map<string, EarlyReads | null>>()
+
+function getEarlyReads(
+  driver: EdgeSqlDriver,
+  walletId: string
+): EarlyReads | null {
+  const wallets = earlyReads.get(driver) ?? new Map<string, EarlyReads | null>()
+  earlyReads.set(driver, wallets)
+  let out = wallets.get(walletId)
+  if (out === undefined) {
+    out = { pending: new Set(), searched: false, txids: new Set() }
+    wallets.set(walletId, out)
+  }
+  return out
+}
+
+/** Runs a read that ends by noting what it hands out. */
+async function trackRead<T>(
+  driver: EdgeSqlDriver,
+  walletId: string,
+  read: () => Promise<T>
+): Promise<T> {
+  const early = getEarlyReads(driver, walletId)
+  const out = read()
+  early?.pending.add(out)
+  try {
+    return await out
+  } finally {
+    early?.pending.delete(out)
+  }
+}
+
+/**
+ * Picks the transactions a reader may hold without the metadata that was just
+ * written for them. Everyone else finds it when they read.
+ */
+export async function findEarlyReads(
+  driver: EdgeSqlDriver,
+  walletId: string,
+  txids: string[]
+): Promise<string[]> {
+  const early = getEarlyReads(driver, walletId)
+  if (early == null) return txids
+
+  // One of these can have read its rows before the write, and not have said
+  // which they were:
+  await Promise.all([...early.pending].map(read => read.catch(() => {})))
+  return early.searched ? txids : txids.filter(txid => early.txids.has(txid))
+}
+
+/** Forgets the reads, once every metadata file has been copied. */
+export function stopEarlyReads(driver: EdgeSqlDriver, walletId: string): void {
+  getEarlyReads(driver, walletId)
+  earlyReads.get(driver)?.set(walletId, null)
+}
+
 /** The database is the whole state, so there is nothing to load first. */
 export function streamTxsFromDatabase(
   input: CurrencyWalletInput,
@@ -48,6 +117,10 @@ export function streamTxsFromDatabase(
   } = opts
 
   const { walletId } = input.props
+  if (searchString != null && searchString !== '') {
+    const early = getEarlyReads(driver, walletId)
+    if (early != null) early.searched = true
+  }
 
   let after: string | undefined
   let exhausted = false
@@ -90,8 +163,10 @@ export function streamTxsFromDatabase(
         // Full pages get past a long run of hidden rows quickly. One that
         // shows more than still fits is read again at a size that cannot:
         const room = wanted - out.length
-        let page = await readPage(wanted)
-        if (page.shown.length > room) page = await readPage(room)
+        let page = await trackRead(driver, walletId, () => readPage(wanted))
+        if (page.shown.length > room) {
+          page = await trackRead(driver, walletId, () => readPage(room))
+        }
 
         out.push(...page.shown)
         after = page.cursor
@@ -253,6 +328,7 @@ function toEdgeTransaction(
   }
 
   const { txid } = tx
+  getEarlyReads(driver, walletId)?.txids.add(txid)
   const shown = shownForWallet(driver, walletId)
   shown.delete(shownKey(txid, tokenId))
   if (shouldCoreDetermineConfirmations(out.confirmations)) {
@@ -302,6 +378,17 @@ export interface TxEventKey {
  * initial sync or a height change reports thousands.
  */
 export async function readTxEvents(
+  input: CurrencyWalletInput,
+  driver: EdgeSqlDriver,
+  keys: TxEventKey[],
+  height?: number
+): Promise<{ created: EdgeTransaction[]; changed: EdgeTransaction[] }> {
+  return await trackRead(driver, input.props.walletId, () =>
+    readEvents(input, driver, keys, height)
+  )
+}
+
+async function readEvents(
   input: CurrencyWalletInput,
   driver: EdgeSqlDriver,
   keys: TxEventKey[],

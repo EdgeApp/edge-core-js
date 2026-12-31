@@ -2,6 +2,7 @@ import { expect } from 'chai'
 import { afterEach, describe, it } from 'mocha'
 
 import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-saver'
+import { EdgeSqlValue } from '../../../src/core/db/db-driver'
 import { txMetaMirrorConfig } from '../../../src/core/db/tx-meta-mirror'
 import { MAX_LIMIT } from '../../../src/core/db/tx-query'
 import { txWriteQueueConfig } from '../../../src/core/db/tx-write-queue'
@@ -1589,6 +1590,94 @@ describe('one-shot metadata mirror', function () {
         expect(tx?.metadata?.notes).equals(`Notes ${txid}`)
         expect(tx?.tokenId).equals(null)
       }
+    } finally {
+      engineGate.release()
+      await next.account.logout()
+    }
+  })
+
+  it('reports the names only for what was read before them', async function () {
+    this.timeout(15000)
+    accountCacheSaverConfig.throttleMs = 50
+    const { world, walletId } = await makeDeviceWithFiles()
+
+    const engineGate = createEngineGate()
+    fakePluginTestConfig.engineGate = engineGate.gate
+    const next = await setup(world, 'phone')
+    try {
+      // Only the first row of the list is read, and the copy starts while the
+      // query for it is still running:
+      const { driver } = await findTestDatabase(next.account)
+      const { query } = driver
+      let release = (): void => {}
+      const gate = new Promise<void>(resolve => {
+        release = resolve
+      })
+      let held = false
+      driver.query = async <T>(sql: string, params?: EdgeSqlValue[]) => {
+        const rows = await query<T>(sql, params)
+        if (!held && /^\s*SELECT\s+page/.test(sql)) {
+          held = true
+          await gate
+        }
+        return rows
+      }
+      const stream = next.wallet.streamTransactions({
+        tokenId: null,
+        batchSize: 1,
+        firstBatchSize: 1
+      })
+      const first = stream[Symbol.asyncIterator]().next()
+      await waitFor(() => held, 'the read')
+      engineGate.release()
+      const rowCount = async (): Promise<number> => {
+        const [row] = await query<{ n: number }>(
+          'SELECT count(*) AS n FROM tx_meta WHERE wallet_id = ?',
+          [walletId]
+        )
+        return row.n
+      }
+      await waitFor(async () => (await rowCount()) === 3, 'the rows')
+      release()
+      const { value } = await first
+      expect(value.length).equals(1)
+      const [{ txid, metadata }] = value
+      expect(metadata?.name).equals(undefined)
+
+      await waitFor(
+        async () => (await mirrored(next.account, walletId)) === 1,
+        'the mirror'
+      )
+      await waitFor(() => next.events.length > 0, 'the event')
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(next.events.map(tx => tx.txid)).deep.equals([txid])
+      expect(next.events[0].metadata?.name).equals(`Name ${String(txid)}`)
+    } finally {
+      engineGate.release()
+      await next.account.logout()
+    }
+  })
+
+  it('tells a search about every name that arrives', async function () {
+    this.timeout(15000)
+    accountCacheSaverConfig.throttleMs = 50
+    const { world } = await makeDeviceWithFiles()
+
+    const engineGate = createEngineGate()
+    fakePluginTestConfig.engineGate = engineGate.gate
+    const next = await setup(world, 'phone')
+    try {
+      const page = await next.wallet.getTransactions({
+        tokenId: null,
+        searchString: 'Name m2'
+      })
+      expect(page).deep.equals([])
+
+      engineGate.release()
+      await waitFor(
+        () => lastEventFor(next.events, 'm2') != null,
+        'the wallet event'
+      )
     } finally {
       engineGate.release()
       await next.account.logout()
