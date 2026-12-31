@@ -39,6 +39,7 @@ import { asIntegerString } from './currency-wallet-cleaners'
 import {
   findShownAssets,
   findStaleConfirmations,
+  isConfirmationShown,
   readTxEvents,
   TxEventKey
 } from './currency-wallet-db-read'
@@ -55,6 +56,7 @@ import {
 } from './currency-wallet-pixie'
 import {
   ChangeServiceSubscription,
+  MergedTransaction,
   mergeTx,
   TxidHashes
 } from './currency-wallet-reducer'
@@ -490,6 +492,7 @@ export function makeCurrencyWalletCallbacks(
       // Grab stuff from redux:
       const { state } = input.props
       const { txs: reduxTxs } = input.props.walletState
+      const readerDatabase = findAccountDatabase(input, accountId)
 
       const txidHashes: TxidHashes = {}
       const keys: TxEventKey[] = []
@@ -500,6 +503,18 @@ export function makeCurrencyWalletCallbacks(
         // Verify that something has changed:
         const reduxTx = mergeTx(tx, reduxTxs[txid])
         if (compare(reduxTx, reduxTxs[txid]) && tx.metadata == null) continue
+
+        // Engines that count confirmations report every recent transaction at
+        // each block. The core works its own count out from the height, which
+        // changes in a moment, so an event now would only repeat the old one:
+        if (
+          tx.metadata == null &&
+          isCountChange(reduxTx, reduxTxs[txid]) &&
+          readerDatabase != null &&
+          isConfirmationShown(input, readerDatabase.driver, txid, tx.tokenId)
+        ) {
+          continue
+        }
 
         // Ensure the transaction has metadata:
         const txidHash = hashStorageWalletFilename(state, walletId, txid)
@@ -644,6 +659,20 @@ export const shouldCoreDetermineConfirmations = (
     confirmations !== 'confirmed' &&
     confirmations !== 'dropped' &&
     confirmations !== 'failed'
+  )
+}
+
+/** True if two reports differ only in how many confirmations they count. */
+function isCountChange(
+  tx: MergedTransaction,
+  oldTx: MergedTransaction | undefined
+): boolean {
+  if (oldTx == null || typeof tx.confirmations !== 'number') return false
+  const { confirmations } = oldTx
+  return (
+    (typeof confirmations === 'number' ||
+      shouldCoreDetermineConfirmations(confirmations)) &&
+    compare({ ...tx, confirmations }, oldTx)
   )
 }
 
