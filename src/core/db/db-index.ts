@@ -1,5 +1,5 @@
 import { EdgeSqlDriver } from './db-driver'
-import { reindexAssets, reindexSearch } from './db-schema'
+import { reindexAssets, reindexSearch, replaceTriggers } from './db-schema'
 
 /**
  * Rebuilding the derived tables.
@@ -7,7 +7,8 @@ import { reindexAssets, reindexSearch } from './db-schema'
  * Everything named `_idx` is derived from the document tables and can be
  * rebuilt offline, from local data, in seconds. That is what makes it safe to
  * change how an index is computed: bump its version here, and the next login
- * rebuilds it. Nothing resyncs, and no document is touched.
+ * rebuilds it, along with the triggers that maintain it from the same SQL.
+ * Nothing resyncs, and no document is touched.
  *
  * The alternative -- bumping `SCHEMA_VERSION` -- drops the documents too, and
  * `tx_chain` only comes back from the network. An index change should never
@@ -21,8 +22,9 @@ export interface EdgeDerivedTable {
    * Bumped when the rebuild SQL below changes meaning.
    *
    * This is the whole mechanism: a stored version that does not match sends
-   * the table through `rebuild` at open. Forgetting to bump it leaves every
-   * existing device with rows computed the old way, which is invisible.
+   * the table through `rebuild` at open, and replaces the triggers. Forgetting
+   * to bump it leaves every existing device computing rows the old way, which
+   * is invisible.
    */
   version: number
 
@@ -71,6 +73,8 @@ async function rebuildTable(
   // One transaction, so a rebuild interrupted half way leaves the old rows
   // rather than a partly-rebuilt table that nothing would know to finish.
   await driver.batch([
+    // All of them, since each one maintains every derived table:
+    ...replaceTriggers.map(sql => ({ sql })),
     ...table.rebuild.map(sql => ({ sql })),
     {
       sql: `INSERT INTO index_version (name, version) VALUES (?, ?)

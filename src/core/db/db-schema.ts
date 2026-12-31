@@ -26,9 +26,8 @@
  *
  * A change to how a derived table is computed, in `reindexAssets` or
  * `reindexSearch`, has versions of its own in `db-index.ts`. Those rebuild the
- * rows from local data, where bumping this costs every wallet a network
- * resync. They do not replace the triggers, though: a device keeps the ones
- * its schema was created with, and they hold a copy of the same SQL.
+ * rows and replace the triggers from local data, where bumping this costs every
+ * wallet a network resync.
  */
 export const SCHEMA_VERSION = 7
 
@@ -735,20 +734,30 @@ CREATE TRIGGER ${name} AFTER ${event} ON ${table} BEGIN
 END;`
 }
 
-const triggers = [
-  makeTrigger('tx_chain_ins_idx', 'INSERT', 'tx_chain'),
-  makeTrigger('tx_chain_upd_idx', 'UPDATE', 'tx_chain'),
-  makeTrigger('tx_chain_del_idx', 'DELETE', 'tx_chain'),
-  makeTrigger('tx_meta_ins_idx', 'INSERT', 'tx_meta'),
-  makeTrigger('tx_meta_upd_idx', 'UPDATE', 'tx_meta'),
-  makeTrigger('tx_meta_del_idx', 'DELETE', 'tx_meta')
-].join('\n')
+const triggers = {
+  tx_chain_ins_idx: makeTrigger('tx_chain_ins_idx', 'INSERT', 'tx_chain'),
+  tx_chain_upd_idx: makeTrigger('tx_chain_upd_idx', 'UPDATE', 'tx_chain'),
+  tx_chain_del_idx: makeTrigger('tx_chain_del_idx', 'DELETE', 'tx_chain'),
+  tx_meta_ins_idx: makeTrigger('tx_meta_ins_idx', 'INSERT', 'tx_meta'),
+  tx_meta_upd_idx: makeTrigger('tx_meta_upd_idx', 'UPDATE', 'tx_meta'),
+  tx_meta_del_idx: makeTrigger('tx_meta_del_idx', 'DELETE', 'tx_meta')
+}
+
+/**
+ * Replaces the triggers that keep the derived tables current.
+ *
+ * They hold a copy of the reindex SQL, so a database whose rows are rebuilt
+ * with a newer version of it needs newer triggers too.
+ */
+export const replaceTriggers: string[] = Object.entries(triggers).flatMap(
+  ([name, sql]) => [`DROP TRIGGER IF EXISTS ${name}`, sql]
+)
 
 /** The statements that build a fresh database, in order. */
 export const schemaStatements: string[] = [
   documentTables,
   assetIndex,
   searchIndex,
-  triggers,
+  Object.values(triggers).join('\n'),
   scopedView
 ]
