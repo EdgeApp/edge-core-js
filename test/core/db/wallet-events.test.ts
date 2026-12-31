@@ -739,6 +739,56 @@ describe('wallet events', function () {
     }
   })
 
+  it('keeps an unsaved edit whose list of changes it cannot read', async function () {
+    this.timeout(15000)
+    const fixture = await setup()
+    const { account, wallet } = fixture
+    const edit = async (name: string): Promise<string> =>
+      await wallet
+        .saveTxMetadata({ txid: 'a', tokenId: null, metadata: { name } })
+        .then(() => 'saved', String)
+    try {
+      await fixture.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      await waitForTx(wallet, 'a')
+      expect(await edit('Synced')).equals('saved')
+      await wallet.sync()
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      expect(await edit('Unsaved')).includes('refuses to write')
+      fakeWorldTestConfig.failWrite = undefined
+
+      const { driver } = await findTestDatabase(account)
+      await driver.exec([
+        {
+          sql: `UPDATE tx_meta SET doc = jsonb_set(doc, '$.edits', 7)
+                 WHERE txid = 'a' AND wallet_id = ?`,
+          params: [wallet.id]
+        }
+      ])
+      const writes: string[] = []
+      fakeWorldTestConfig.onWrite = path => {
+        if (path.includes('transaction/')) writes.push(path)
+      }
+      logs.length = 0
+      await wallet.sync()
+      await waitFor(
+        () =>
+          logs.some(line => line.includes('cannot read the unsaved metadata')),
+        'the warning'
+      )
+      // Without the list, there is no telling which fields are newer:
+      expect(await edit('Newer')).includes('an earlier edit cannot be read')
+      expect(writes).deep.equals([])
+      expect(await metaRow(account, wallet.id, 'a')).deep.equals({
+        name: 'Unsaved',
+        fileDirty: 1
+      })
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onWrite = undefined
+      await account.logout()
+    }
+  })
+
   it('never saves an unsaved edit over a synced file it cannot read', async function () {
     this.timeout(15000)
     const fixture = await setup(undefined, 'phone')
