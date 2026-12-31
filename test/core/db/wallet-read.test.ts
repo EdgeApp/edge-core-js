@@ -139,6 +139,47 @@ describe('wallet transaction reads', function () {
     }
   })
 
+  it('reads past any number of token fees in one page', async function () {
+    const fixture = await setup()
+    try {
+      const txs: { [txid: string]: object } = {
+        old: { nativeAmount: '1', date: 1000000 },
+        zero: { nativeAmount: '0', date: 1000001 }
+      }
+      for (let i = 0; i < 40; ++i) {
+        txs[`t${i}`] = {
+          date: 2000000 + i,
+          nativeAmount: '-5',
+          parentNetworkFee: '3',
+          tokenId: 'badf00d5'
+        }
+      }
+      await fixture.changeTxs(txs)
+      await waitForTxs(fixture.wallet, 2)
+
+      const { driver } = fixture
+      const { query } = driver
+      let pages = 0
+      driver.query = async (sql, params) => {
+        if (/^\s*SELECT\s+page\./.test(sql)) ++pages
+        return await query(sql, params)
+      }
+      const stream = fixture.wallet.streamTransactions({
+        tokenId: null,
+        batchSize: 5
+      })
+      const { value } = await stream.next()
+      driver.query = query
+      expect(value.map((tx: { txid: string }) => tx.txid)).deep.equals([
+        'zero',
+        'old'
+      ])
+      expect(pages).equals(1)
+    } finally {
+      await fixture.logout()
+    }
+  })
+
   it('works out the confirmation state from the heights', async function () {
     const fixture = await setup()
     try {

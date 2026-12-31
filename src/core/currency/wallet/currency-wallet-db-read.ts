@@ -63,6 +63,10 @@ export function streamTxsFromDatabase(
       tokenIds: [tokenId],
       afterDate,
       beforeDate,
+      // A token transfer pays its fee in the chain's own asset, which does
+      // not make it one of that asset's transactions. Those rows have no
+      // amount, so any bound at all leaves them out:
+      minNativeAmount: '0',
       searchString,
       limit,
       after
@@ -70,10 +74,6 @@ export function streamTxsFromDatabase(
 
     const shown: EdgeTransaction[] = []
     for (const tx of transactions) {
-      // A token transfer pays its fee in the chain's own asset, which
-      // does not make it one of that asset's transactions:
-      if (!tx.nativeAmounts.has(tokenId)) continue
-
       const edgeTx = toEdgeTransaction(input, driver, tx, tokenId, currencyCode)
       if (!isSpam(edgeTx, spamThreshold)) shown.push(edgeTx)
     }
