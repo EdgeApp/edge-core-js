@@ -20,6 +20,8 @@ import {
   EdgeWalletStates,
   JsonObject
 } from '../../types/types'
+import { getMaxEncryptedSize } from '../../util/crypto/crypto'
+import { utf8 } from '../../util/encoding'
 import { changeWalletStates } from '../account/account-files'
 import { walletCanSign } from '../currency/wallet/currency-wallet-api'
 import { getPublicWalletInfo } from '../currency/wallet/currency-wallet-pixie'
@@ -134,6 +136,11 @@ export const asWalletShareHandshake = asObject<WalletShareHandshake>({
 const wasWalletSharePayload = uncleaner(asWalletSharePayload)
 const wasWalletShareHandshake = uncleaner(asWalletShareHandshake)
 
+// The login server only takes a lobby reply if its ciphertext and 16-byte IV
+// add up to less than this, once decoded from base64 and hex:
+const MAX_REPLY_SIZE = 65536
+const IV_SIZE = 16
+
 const VIEW_ONLY_KEY_FIELDS = new Set([
   'syncKey',
   'dataKey',
@@ -241,6 +248,11 @@ async function buildSharedWalletInfo(
   }
 
   if (mode === 'spend') {
+    if (!walletCanSign(info.keys)) {
+      throw new Error(
+        `Cannot share wallet ${walletId} in spend mode: this account only has view-only keys`
+      )
+    }
     return {
       id: info.id,
       type: info.type,
@@ -290,11 +302,19 @@ async function buildSharePayload(
   for (const { walletId, mode } of specs) {
     wallets.push(await buildSharedWalletInfo(ai, accountId, walletId, mode))
   }
-  return {
+  const payload: WalletSharePayload = {
     version: 1,
     senderName: displayName,
     wallets
   }
+
+  // Check the size before any link exists or any key leaves the device:
+  const text = JSON.stringify(wasWalletSharePayload(payload))
+  const replySize = getMaxEncryptedSize(utf8.parse(text).length) + IV_SIZE
+  if (replySize >= MAX_REPLY_SIZE) {
+    throw new Error('Too many wallets to share at once')
+  }
+  return payload
 }
 
 /**
@@ -666,6 +686,9 @@ export async function acceptWalletShare(
     opts.counterpartyName
   )
 
+  // The reply can arrive as soon as the handshake is out:
+  bridgifyObject(out)
+
   // Handshake: tell the offer lobby where to send the encrypted payload.
   try {
     const offerRequest = await fetchLobbyRequest(ai, offerLobbyId)
@@ -680,10 +703,11 @@ export async function acceptWalletShare(
       })
     )
   } catch (error: unknown) {
-    handleError(error)
+    for (const cleanup of cleanups) cleanup()
+    throw error
   }
 
-  return bridgifyObject(out)
+  return out
 }
 
 /**

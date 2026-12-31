@@ -468,6 +468,10 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     return Promise.resolve(transaction)
   }
 
+  async signBytes(bytes: Uint8Array, privateKeys: JsonObject): Promise<string> {
+    return `${String(privateKeys.fakeKey)} signed ${bytes.length} bytes`
+  }
+
   broadcastTx(transaction: EdgeTransaction): Promise<EdgeTransaction> {
     if (fakePluginTestConfig.onBroadcast != null) {
       fakePluginTestConfig.onBroadcast(transaction)
