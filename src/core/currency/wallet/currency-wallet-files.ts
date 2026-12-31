@@ -1265,7 +1265,9 @@ async function writeTxMetadataFile(
  * when the disk is most likely to be working again.
  */
 export async function flushDirtyTxMeta(
-  input: CurrencyWalletInput
+  input: CurrencyWalletInput,
+  /** Called with the transactions that took changes from a synced file. */
+  reportMetadata: (txids: string[]) => void
 ): Promise<void> {
   const { walletId } = input.props
   const { accountId } = input.props.walletState
@@ -1283,7 +1285,9 @@ export async function flushDirtyTxMeta(
   // Marked first, so an edit that fails in the meantime unmarks it again:
   flushed.add(walletId)
   try {
-    if (!(await flushTxMetaFiles(input, database))) flushed.delete(walletId)
+    if (!(await flushTxMetaFiles(input, database, reportMetadata))) {
+      flushed.delete(walletId)
+    }
   } catch (error: unknown) {
     flushed.delete(walletId)
     throw error
@@ -1293,7 +1297,8 @@ export async function flushDirtyTxMeta(
 /** Returns false if an edit is still waiting for its file. */
 async function flushTxMetaFiles(
   input: CurrencyWalletInput,
-  database: EdgeAccountDatabase
+  database: EdgeAccountDatabase,
+  reportMetadata: (txids: string[]) => void
 ): Promise<boolean> {
   const { state, walletId } = input.props
   const disklet = getStorageWalletDisklet(state, walletId)
@@ -1341,6 +1346,8 @@ async function flushTxMetaFiles(
         { txid, file }
       ])
       database.changed([{ walletId, txid }])
+      // Readers were told of the edit, but not of what the file adds to it:
+      if (synced.file != null) reportMetadata([txid])
     })
   }
   return saved
@@ -1521,7 +1528,9 @@ export async function reloadWalletFiles(
   if (fileErrors.length > 0) copied = false
 
   await loadAddressFiles(input)
-  await flushDirtyTxMeta(input).catch(error => input.props.onError(error))
+  await flushDirtyTxMeta(input, txids => {
+    changedTxids.push(...txids)
+  }).catch(error => input.props.onError(error))
   reportMetadata(changedTxids)
   return copied
 }

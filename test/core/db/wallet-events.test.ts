@@ -1088,6 +1088,70 @@ describe('wallet events', function () {
     }
   })
 
+  it('reports what a late file write takes from another device', async function () {
+    this.timeout(15000)
+    const fixture = await setup(undefined, 'phone')
+    const { account, events, wallet } = fixture
+    const settings = { txs: { a: { nativeAmount: '1' } } }
+    try {
+      await fixture.changeSettings(settings)
+      await waitForTx(wallet, 'a')
+      await wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Old' }
+      })
+      await wallet.sync()
+
+      // The edit cannot reach the file, and still cannot once the other
+      // device's change has arrived:
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      await wallet
+        .saveTxMetadata({
+          txid: 'a',
+          tokenId: null,
+          metadata: { name: 'Mine' }
+        })
+        .catch(() => {})
+      fakeWorldTestConfig.failWrite = undefined
+      const other = await setup(fixture.world, 'tablet')
+      await other.changeSettings(settings)
+      await waitForTx(other.wallet, 'a')
+      await other.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { category: 'Expense:Theirs' }
+      })
+      await other.wallet.sync()
+      await other.account.logout()
+      let failures = 0
+      fakeWorldTestConfig.failWrite = path => {
+        // Not the sync's own copy, which goes in the `data` folder:
+        if (!path.includes('changes/transaction/')) return false
+        ++failures
+        return true
+      }
+      await wallet.sync()
+      await waitFor(() => failures > 0, 'the failed flush')
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect((await waitForTx(wallet, 'a')).metadata?.category).equals(
+        undefined
+      )
+
+      // The disk works again, and the next sync brings nothing new:
+      fakeWorldTestConfig.failWrite = undefined
+      events.length = 0
+      await wallet.sync()
+      await waitFor(() => lastEventFor(events, 'a') != null, 'the event')
+      const { metadata } = lastEventFor(events, 'a') ?? {}
+      expect(metadata?.name).equals('Mine')
+      expect(metadata?.category).equals('Expense:Theirs')
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      await account.logout()
+    }
+  })
+
   it('shows older metadata once its token is added', async function () {
     this.timeout(15000)
     const { account, wallet } = await setup()
