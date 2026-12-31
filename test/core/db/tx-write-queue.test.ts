@@ -500,6 +500,37 @@ describe('transaction write queue', function () {
     queue.stop()
   })
 
+  it('undoes a reset while a write is under way', async function () {
+    const { driver, queue } = await setup()
+    await queue.push([makeTx('old')])
+    const reset = await queue.reset(async () => {
+      await driver.batch(moveTxsAside('wallet'))
+    })
+
+    // The engine reports something, and refuses before that is written:
+    const { batch } = driver
+    let release = (): void => {}
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    let writing = false
+    driver.batch = async statements => {
+      writing = true
+      await gate
+      return await batch.call(driver, statements)
+    }
+    const pushed = queue.push([makeTx('new')])
+    await waitFor(() => writing, 'the write')
+    const undone = reset.undo(async () => {
+      await driver.batch(putTxsBackUnder('wallet'))
+    })
+    release()
+    await pushed
+    await undone
+    expect(await storedTxids(driver)).members(['new', 'old'])
+    queue.stop()
+  })
+
   it('keeps what the engine wrote itself when a reset is undone', async function () {
     const { driver, queue } = await setup()
     await queue.push([{ ...makeTx('a'), blockHeight: 800000 }, makeTx('b')])
