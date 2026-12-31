@@ -24,7 +24,11 @@ import {
   rateRequestDate,
   RATES_BATCH_SIZE
 } from '../../../src/core/db/rate-client'
-import { fillFiatAmounts, findRateGaps } from '../../../src/core/db/rate-fill'
+import {
+  fillFiatAmounts,
+  FillResult,
+  findRateGaps
+} from '../../../src/core/db/rate-fill'
 import { saveTxs } from '../../../src/core/db/tx-writer'
 import { makeNodeIo } from '../../../src/index'
 import { EdgeFetchFunction, EdgeTx } from '../../../src/types/types'
@@ -622,6 +626,45 @@ describe('rate fill', function () {
         const next = await fill(fixture, server, opts)
         expect(next.changed).deep.equals([])
       }
+    })
+  })
+
+  it('reports what it changed before a write that fails', async function () {
+    await withFixture(async fixture => {
+      const server = makeFakeServer()
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+      await fill(fixture, server)
+      await saveTxs(fixture.driver, [
+        makeTx('tx2', NOON),
+        makeTx('tx3', NOON - 300 * DAY)
+      ])
+
+      // The cache covers one, and the rate for the other cannot be saved:
+      let failures = 1
+      const rateDriver: EdgeSqlDriver = {
+        ...fixture.rateDriver,
+        async batch(statements) {
+          if (failures-- > 0) throw new Error('Disk full')
+          return await fixture.rateDriver.batch(statements)
+        }
+      }
+      const errors: string[] = []
+      const pass = async (): Promise<FillResult> =>
+        await fill({ ...fixture, rateDriver }, server, {
+          onError: error => errors.push(String(error))
+        })
+      const result = await pass()
+      expect(errors).deep.equals(['Error: Disk full'])
+      expect(result).deep.equals({
+        rates: 0,
+        changed: [{ walletId: 'W1', txid: 'tx2' }],
+        complete: false
+      })
+
+      const next = await pass()
+      expect(errors.length).equals(1)
+      expect(next.changed).deep.equals([{ walletId: 'W1', txid: 'tx3' }])
+      expect(next.complete).equals(true)
     })
   })
 

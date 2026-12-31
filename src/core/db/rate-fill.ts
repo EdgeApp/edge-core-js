@@ -348,63 +348,84 @@ export async function fillFiatAmounts(opts: {
     addChanged((await correctTokens(driver, lookupToken)).blanked)
   }
 
-  // Which rows are blank, so the event carries only what changed.
-  let before = await readBlankAssets(driver)
-  if (before.length === 0) {
-    return { rates: 0, changed: [...changed.values()], complete: true }
-  }
-
-  if (lookupToken != null) {
-    const { blanked, saved } = await registerTokens(driver, lookupToken)
-    addChanged(blanked)
-    if (saved) before = await readBlankAssets(driver)
-  }
-  let filled = (await materializeFiat(driver, { now })).fromRates
-
+  // From here on a failure ends the pass early rather than rejecting, since
+  // the next pass cannot tell which amounts this one has already changed:
   let complete = true
-  let rateCount = 0
-  const requests = await findRateGaps(driver, { now, limit, missing })
-  if (requests.length > 0 && cacheOnly) {
+  let failed = false
+  function onFailure(error: unknown): void {
     complete = false
-  } else if (requests.length > 0) {
-    opts.onFetch?.()
-    if (requests.length >= limit) complete = false
-
-    const rates = await fetchRates(fetch, {
-      server,
-      targetFiat: fiatCode,
-      requests,
-      now,
-      onError(error) {
-        complete = false
-        opts.onError?.(error)
-      },
-      onMissing(request) {
-        // A recent rate may only be late, so that one is worth asking again:
-        if (now - request.date > DAY) {
-          missing?.add(missingKey(fiatCode, request))
-        }
-      }
-    })
-    rateCount = rates.length
-
-    // The rate cache is a separate file on purpose, so this write and the
-    // materialization below are independently retryable rather than atomic.
-    if (rateCount > 0) {
-      await saveRates(rateDriver, rates)
-      // Whatever arrived during the fetch gets an amount too:
-      before = [...before, ...(await readBlankAssets(driver))]
-      filled += (await materializeFiat(driver, { now })).fromRates
-    }
+    failed = true
+    opts.onError?.(error)
   }
 
-  // By asset, since a transaction can have another that stays blank:
-  const after = filled === 0 ? before : await readBlankAssets(driver)
+  // Which rows are blank, so the event carries only what changed.
+  let before: BlankAsset[] = []
+  let filled = 0
+  let rateCount = 0
+  try {
+    before = await readBlankAssets(driver)
+    if (before.length === 0) {
+      return { rates: 0, changed: [...changed.values()], complete: true }
+    }
 
-  // The last read of the pass, so a currency change at any point before it
-  // counts as unfinished:
-  if ((await readDefaultIsoFiat(driver)) !== fiatCode) complete = false
-  if (filled > 0) {
+    if (lookupToken != null) {
+      const { blanked, saved } = await registerTokens(driver, lookupToken)
+      addChanged(blanked)
+      if (saved) before = await readBlankAssets(driver)
+    }
+    filled = (await materializeFiat(driver, { now })).fromRates
+
+    const requests = await findRateGaps(driver, { now, limit, missing })
+    if (requests.length > 0 && cacheOnly) {
+      complete = false
+    } else if (requests.length > 0) {
+      opts.onFetch?.()
+      if (requests.length >= limit) complete = false
+
+      const rates = await fetchRates(fetch, {
+        server,
+        targetFiat: fiatCode,
+        requests,
+        now,
+        onError(error) {
+          complete = false
+          opts.onError?.(error)
+        },
+        onMissing(request) {
+          // A recent rate may only be late, so that one is worth asking again:
+          if (now - request.date > DAY) {
+            missing?.add(missingKey(fiatCode, request))
+          }
+        }
+      })
+
+      // The rate cache is a separate file on purpose, so this write and the
+      // materialization below are independently retryable rather than atomic.
+      if (rates.length > 0) {
+        await saveRates(rateDriver, rates)
+        rateCount = rates.length
+        // Whatever arrived during the fetch gets an amount too:
+        before = [...before, ...(await readBlankAssets(driver))]
+        filled += (await materializeFiat(driver, { now })).fromRates
+      }
+    }
+  } catch (error: unknown) {
+    onFailure(error)
+  }
+
+  // By asset, since a transaction can have another that stays blank. If this
+  // cannot be read after a fill, any of them may have changed:
+  let after = filled === 0 ? before : []
+  try {
+    if (filled > 0 || failed) after = await readBlankAssets(driver)
+
+    // The last read of the pass, so a currency change at any point before it
+    // counts as unfinished:
+    if ((await readDefaultIsoFiat(driver)) !== fiatCode) complete = false
+  } catch (error: unknown) {
+    onFailure(error)
+  }
+  if (filled > 0 || failed) {
     const stillBlank = new Set(after.map(blankAssetKey))
     addChanged(
       before
