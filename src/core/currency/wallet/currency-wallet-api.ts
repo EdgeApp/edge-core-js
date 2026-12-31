@@ -92,7 +92,7 @@ import {
 } from './currency-wallet-files'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
 import { uniqueStrings } from './enabled-tokens'
-import { isHistoryStored, noteResync } from './engine-history'
+import { isAssetImported, isHistoryStored, noteResync } from './engine-history'
 import { getMaxSpendableInner } from './max-spend'
 import { upgradeMemos } from './upgrade-memos'
 
@@ -170,18 +170,25 @@ export function makeCurrencyWalletApi(
 
   /**
    * Waits for the database to have what the engine already knew. That is
-   * once per wallet, so every later login reads without waiting.
+   * once per asset, so every later login reads without waiting.
    */
   async function waitForHistory(tokenId: EdgeTokenId): Promise<void> {
-    if (await isHistoryStored(walletDatabase(), walletId)) return
+    // The engine is only asked about enabled tokens, so for any other there
+    // is just the wallet's own import to wait for:
+    const findAsset = (): EdgeTokenId => {
+      const { allEnabledTokenIds } = input.props.walletState
+      return tokenId != null && allEnabledTokenIds.includes(tokenId)
+        ? tokenId
+        : null
+    }
+    if (await isHistoryStored(walletDatabase(), walletId, findAsset())) return
     await getEngine()
     await ai.waitFor((props: RootProps): true | undefined => {
       const output = props.output.currency.wallets[walletId]
       const history = output?.engineHistory
       if (history != null) {
-        if (history.imported) return true
-        if (history.storedTokenIds?.includes(tokenId) === true) return true
-        throw history.error
+        if (isAssetImported(history, findAsset())) return true
+        if (!history.imported) throw history.error
       }
       checkCurrencyWallet(props, walletId)
     })

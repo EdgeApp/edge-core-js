@@ -76,7 +76,8 @@ import { tokenIdsToCurrencyCodes, uniqueStrings } from './enabled-tokens'
 import {
   engineHistoryConfig,
   EngineHistoryStatus,
-  importEngineHistory
+  importEngineHistory,
+  mergeHistoryStatus
 } from './engine-history'
 import { getEngineScheduler } from './engine-scheduler'
 import { getPublicWalletInfo } from './wallet-cache-keys'
@@ -448,9 +449,10 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
 
   // Copies in the history the engine already has. Some engines load it as
   // they are created and others as they start, and an asset is only asked
-  // about once it is enabled, so each of those asks again. History reads wait
-  // for the first output. A failure reaches the assets it affects as an error,
-  // and is tried again, so none shows a partial history as a whole one:
+  // about once it is enabled, so each of those asks again. A history read waits
+  // for an output that covers its asset. A failure reaches the assets it
+  // affects as an error, and is tried again, so none shows a partial history
+  // as a whole one:
   engineHistory(input: CurrencyWalletInput) {
     let destroyed = false
     let cancelSleep: (() => void) | undefined
@@ -459,6 +461,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
     let lastTokenIds: string[] | undefined
     let lastStarted: boolean | undefined
     let retryMs = engineHistoryConfig.firstRetryMs
+    let history: EngineHistoryStatus | undefined
 
     return {
       async update() {
@@ -498,16 +501,17 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
             })
           )
           if (destroyed) return
+          history = mergeHistoryStatus(history, status)
           if (status.imported) {
             lastTokenIds = allEnabledTokenIds
             lastStarted = engineStarted
             retryMs = engineHistoryConfig.firstRetryMs
-            input.onOutput(status)
+            input.onOutput(history)
           } else {
             if (retryMs === engineHistoryConfig.firstRetryMs) {
               input.props.onError(status.error)
             }
-            input.onOutput(status)
+            input.onOutput(history)
             await new Promise<void>(resolve => {
               const timer = setTimeout(resolve, retryMs)
               cancelSleep = () => {
