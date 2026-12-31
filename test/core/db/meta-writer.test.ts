@@ -198,6 +198,44 @@ describe('metadata mirror', function () {
     }
   })
 
+  it('reads the metadata again only when the assets change', async function () {
+    const driver = await makeDb()
+    try {
+      const file = makeFile({
+        currencies: {
+          'A"B': { metadata: { name: 'Odd code' } },
+          REP: { metadata: { name: 'Token note' } }
+        }
+      })
+      await saveTxMetas(driver, 'W1', {}, [{ txid: 'tx1', file }])
+
+      const { query } = driver
+      let reads = 0
+      driver.query = async (sql, params) => {
+        if (sql.includes('tx_meta')) ++reads
+        return await query(sql, params)
+      }
+      const known = { BTC: '', REP: 'rep-id' }
+      expect(await fileLegacyAssets(driver, 'W1', known)).deep.equals(['tx1'])
+      expect(reads).equals(1)
+
+      // The same assets in another order, as the next login may have them:
+      const again = { REP: 'rep-id', BTC: '' }
+      expect(await fileLegacyAssets(driver, 'W1', again)).deep.equals([])
+      expect(reads).equals(1)
+
+      const more = { ...known, 'A"B': 'odd-id' }
+      expect(await fileLegacyAssets(driver, 'W1', more)).deep.equals(['tx1'])
+      expect(reads).equals(2)
+      const [row] = await query<{ name: string }>(
+        `SELECT doc ->> '$.tokens."odd-id".metadata.name' AS name FROM tx_meta`
+      )
+      expect(row.name).equals('Odd code')
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('replaces rather than merging', async function () {
     const driver = await makeDb()
     try {

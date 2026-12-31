@@ -6,7 +6,10 @@ import {
   asString,
   uncleaner
 } from 'cleaners'
+import { base64 } from 'rfc4648'
 
+import { sha256 } from '../../util/crypto/hashes'
+import { utf8 } from '../../util/encoding'
 import {
   asTransactionFile,
   TransactionFile
@@ -177,37 +180,63 @@ export async function saveSyncedTxMetas(
   )
 }
 
+/** Identifies a set of asset keys, whatever order they are in. */
+function hashAssetKeys(assetKeys: LegacyAssetKeys): string {
+  const entries = Object.keys(assetKeys)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(currencyCode => [currencyCode, assetKeys[currencyCode]])
+  return base64.stringify(sha256(utf8.parse(JSON.stringify(entries))))
+}
+
 /**
  * Files legacy metadata under tokens that were unknown when it was copied.
  *
  * The document keeps the file's `currencies`, so no file is read. Returns the
  * transactions it changed.
+ *
+ * Every row is written under the assets known at the time, so there is only
+ * something to file when those change. The database remembers the last ones it
+ * filed under, which saves reading a wallet's whole metadata at every login.
  */
 export async function fileLegacyAssets(
   driver: EdgeSqlDriver,
   walletId: string,
   assetKeys: LegacyAssetKeys
 ): Promise<string[]> {
+  const settingKey = `filedAssets:${walletId}`
+  const assetsHash = hashAssetKeys(assetKeys)
+  const [filed] = await driver.query<{ value: string }>(
+    'SELECT value FROM setting WHERE key = ?',
+    [settingKey]
+  )
+  if (filed?.value === assetsHash) return []
+
+  // A lookup by key, since a wallet can have thousands of these and its plugin
+  // hundreds of tokens:
   const rows = await driver.query<{
     txid: string
     currency_code: string
     asset_key: string
   }>(
-    `SELECT tx_meta.txid AS txid, asset.key AS currency_code,
-            known.value AS asset_key
-       FROM tx_meta
-       JOIN json_each(tx_meta.doc, '$.currencies') asset
-       JOIN json_each(?) known ON known.key = asset.key
-      WHERE tx_meta.wallet_id = ?
+    `WITH asset AS (
+       SELECT tx_meta.txid AS txid, tx_meta.doc AS doc,
+              entry.key AS currency_code,
+              ? ->> ('$.' || json_quote(entry.key)) AS asset_key
+         FROM tx_meta
+         JOIN json_each(tx_meta.doc, '$.currencies') entry
+        WHERE tx_meta.wallet_id = ?
+     )
+     SELECT txid, currency_code, asset_key
+       FROM asset
+      WHERE asset_key IS NOT NULL
         AND NOT EXISTS (
-          SELECT 1 FROM json_each(tx_meta.doc, '$.tokens') filed
-           WHERE filed.key = known.value
+          SELECT 1 FROM json_each(asset.doc, '$.tokens') filed
+           WHERE filed.key = asset_key
         )`,
     [JSON.stringify(assetKeys), walletId]
   )
-  if (rows.length === 0) return []
-  await driver.batch(
-    rows.map(row => ({
+  await driver.batch([
+    ...rows.map(row => ({
       sql: `UPDATE tx_meta SET doc = jsonb_insert(doc, ?, doc -> ?)
              WHERE wallet_id = ? AND txid = ?`,
       params: [
@@ -216,8 +245,13 @@ export async function fileLegacyAssets(
         walletId,
         row.txid
       ]
-    }))
-  )
+    })),
+    {
+      sql: `INSERT INTO setting (key, value) VALUES (?, ?)
+            ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      params: [settingKey, assetsHash]
+    }
+  ])
   return rows.map(row => row.txid)
 }
 
