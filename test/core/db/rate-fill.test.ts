@@ -670,4 +670,19 @@ describe('rate fill', function () {
       )
     })
   })
+
+  it('reports a transaction that arrives during the fetch', async function () {
+    await withFixture(async fixture => {
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+      const server = makeFakeServer()
+      const result = await fill(fixture, server, {
+        async fetch(uri, opts) {
+          await saveTxs(fixture.driver, [makeTx('tx2', NOON + 60)])
+          return await server.fetch(uri, opts)
+        }
+      })
+      expect(await readAmounts(fixture)).deep.equals([68000, 68000])
+      expect(result.changed.map(row => row.txid)).deep.equals(['tx1', 'tx2'])
+    })
+  })
 })
