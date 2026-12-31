@@ -308,28 +308,39 @@ export function closeAccountDatabase(ai: LogInput, accountId: string): void {
 const logCloseError =
   (ai: LogInput) =>
   (error: unknown): void => {
-    ai.props.log.error(`Cannot close an account database: ${String(error)}`)
+    ai.props.log.error(
+      `Cannot close or delete an account database: ${String(error)}`
+    )
   }
 
 /**
  * Makes logout remove the account's file, for an account deleted from the
- * server. The file is still in use until then.
+ * server. The file is still in use until then. If the account has logged out
+ * already, the file goes now.
  */
 export function deleteAccountDatabaseOnLogout(
-  ai: IoInput,
+  ai: LogInput,
   accountId: string,
   accountWalletInfo: EdgeWalletInfo
 ): void {
   const { io } = ai.props
-  const handle = findAccountDatabase(ai, accountId)
-  if (handle == null) return
-  const { close } = handle
-  handle.close = async () => {
-    await close()
+
+  async function deleteFile(): Promise<void> {
     // By name, since a login on a temporary database still has this file:
     const name = accountDatabaseName(accountWalletInfo.id)
     await io.deleteSqlDatabase?.(name)
     await clearDamageMark(io, name)
+  }
+
+  const handle = findAccountDatabase(ai, accountId)
+  if (handle == null) {
+    deleteFile().catch(logCloseError(ai))
+    return
+  }
+  const { close } = handle
+  handle.close = async () => {
+    await close()
+    await deleteFile()
   }
 }
 

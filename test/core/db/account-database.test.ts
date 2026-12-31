@@ -347,6 +347,27 @@ describe('account database open policy', function () {
     }
   })
 
+  it('removes that file at once if the account has logged out', async function () {
+    const { io, deleted } = makeIo({ error: '', failures: 0 })
+    const { log, errors } = fakeLog()
+    const ai = { props: { io, log } }
+    await openAccountDatabaseOnce(ai, walletInfo, 'login0')
+
+    // The server takes a moment to delete the login, and the user leaves:
+    closeAccountDatabase(ai, 'login0')
+    deleteAccountDatabaseOnLogout(ai, 'login0', walletInfo)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(deleted).deep.equals([name])
+    expect(errors).deep.equals([])
+
+    io.deleteSqlDatabase = async () => {
+      throw new Error('Operation not permitted')
+    }
+    deleteAccountDatabaseOnLogout(ai, 'login0', walletInfo)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(errors.join()).includes('Operation not permitted')
+  })
+
   it('logs a file it could not remove at logout', async function () {
     const { io } = makeIo({ error: '', failures: 0 })
     io.deleteSqlDatabase = async () => {
