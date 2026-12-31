@@ -1,3 +1,5 @@
+import { asArray, asJSON, asMaybe, asString } from 'cleaners'
+
 import {
   findTxFileError,
   legacyAssetKeys,
@@ -19,6 +21,9 @@ import { upsertWalletRow } from './wallet-store'
  * whose changes were not copied -- would stay that way. The wallet row holds
  * the repo hash its metadata matches, and a login that finds another hash
  * copies every file.
+ *
+ * A file the disk will not read may never read again, so it does not hold the
+ * hash back. It goes on a list, and each login tries only the files on that.
  */
 
 export const txMetaMirrorConfig = {
@@ -93,6 +98,13 @@ export async function saveSyncedHash(
   if (progress.mirrored) await storeHash(input, database.driver, hash)
 }
 
+/** The setting that lists the files a wallet's copy could not read. */
+function unreadFilesKey(walletId: string): string {
+  return `unreadTxFiles:${walletId}`
+}
+
+const asUnreadFiles = asJSON(asArray(asString))
+
 /** Copies every file, unless the rows already match `hash`. */
 export async function mirrorAllTxMeta(
   input: CurrencyWalletInput,
@@ -106,37 +118,57 @@ export async function mirrorAllTxMeta(
   const { driver } = getAccountDatabase(input, accountId)
 
   // A wallet with no row yet has never been mirrored either:
-  const rows = await driver.query<{ meta_hash: string | null }>(
-    'SELECT meta_hash FROM wallet WHERE wallet_id = ?',
-    [walletId]
+  const [row] = await driver.query<{
+    meta_hash: string | null
+    unread_files: string | null
+  }>(
+    `SELECT meta_hash,
+            (SELECT value FROM setting WHERE key = ?) AS unread_files
+       FROM wallet WHERE wallet_id = ?`,
+    [unreadFilesKey(walletId), walletId]
   )
   const progress = getMirrorProgress(driver, walletId)
-  progress.storedHash = rows[0]?.meta_hash
-  if (
-    progress.storedHash !== hash &&
-    !(await copyFiles(input, reportMetadata))
-  ) {
-    return
-  }
+  progress.storedHash = row?.meta_hash
+
+  const oldUnread = asMaybe(asUnreadFiles)(row?.unread_files) ?? []
+  const unread = await copyFiles(
+    input,
+    progress.storedHash === hash
+      ? oldUnread
+      : Object.keys(input.props.walletState.fileNames),
+    reportMetadata
+  )
 
   // Syncs that finished in the meantime have been copied too:
   if (progress.missed) return
   progress.mirrored = true
+
+  // Before the hash, which says that only these are left to copy:
+  if (unread.join() !== oldUnread.join()) {
+    await driver.exec([
+      {
+        sql: `INSERT INTO setting (key, value) VALUES (?, ?)
+              ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+        params: [unreadFilesKey(walletId), JSON.stringify(unread)]
+      }
+    ])
+  }
   await storeHash(input, driver, progress.hash ?? hash)
 }
 
-/** Returns true if every file reached its row. */
+/** Copies some files, and returns the ones the disk would not read. */
 async function copyFiles(
   input: CurrencyWalletInput,
+  txidHashes: string[],
   reportMetadata: (txids: string[]) => void
-): Promise<boolean> {
+): Promise<string[]> {
   const { walletId } = input.props
   const database = getAccountDatabase(input, input.props.walletState.accountId)
 
-  const txidHashes = Object.keys(input.props.walletState.fileNames)
   const { chunkSize } = txMetaMirrorConfig
   let index = 0
   const fileErrors: string[] = []
+  const unread: string[] = []
   for (let start = 0; start < txidHashes.length; start += chunkSize) {
     txMetaMirrorConfig.beforeChunk?.(index++)
     const chunk = txidHashes.slice(start, start + chunkSize)
@@ -152,7 +184,9 @@ async function copyFiles(
       for (const txidHash of chunk) {
         if (files[txidHash] != null) continue
         const fileError = await findTxFileError(input, txidHash)
-        if (fileError != null) fileErrors.push(fileError)
+        if (fileError == null) continue
+        fileErrors.push(fileError)
+        unread.push(txidHash)
       }
       if (writes.length === 0) return
       await saveSyncedTxMetas(
@@ -168,5 +202,5 @@ async function copyFiles(
     })
   }
   logTxFileErrors(input, fileErrors)
-  return fileErrors.length === 0
+  return unread
 }
