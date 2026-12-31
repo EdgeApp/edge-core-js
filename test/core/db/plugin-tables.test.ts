@@ -396,6 +396,28 @@ describe('defineTables', function () {
     }
   })
 
+  it('takes the same declaration twice at once', async function () {
+    const driver = await makeDb()
+    try {
+      const define = async (): Promise<string> => {
+        const { prefix } = await defineTables(driver, {
+          walletId: walletId(0x11),
+          pluginId: 'bitcoin',
+          spec: utxoSpec
+        })
+        return prefix
+      }
+      const [first, second] = await Promise.all([define(), define()])
+      expect(second).equals(first)
+      expect(await tableNames(driver)).deep.equals([
+        `${first}address`,
+        `${first}utxo`
+      ])
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('reads the catalog once, however many wallets there are', async function () {
     const memory = await makeDb()
     try {
