@@ -506,6 +506,38 @@ describe('wallet cache import', function () {
     await warm.logout()
   })
 
+  it('opens a wallet whose keys fail to derive, and keeps the reason quiet', async function () {
+    this.timeout(15000)
+    const events: string[] = []
+    const world = await makeFakeEdgeWorld([fakeUser], {
+      onLog: event => events.push(JSON.stringify(event))
+    })
+    const context = await world.makeEdgeContext(contextOptions)
+    const errors: string[] = []
+    context.on('error', error => errors.push(String(error)))
+
+    // A plugin can quote the key it was given:
+    fakePluginTestConfig.onDerivePublicKey = () => {
+      throw new TypeError('Bad key: marker-for-a-private-key')
+    }
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    try {
+      const walletInfo = account.getFirstWalletInfo('wallet:fakecoin')
+      if (walletInfo == null) throw new Error('Broken test account')
+      const wallet = await account.waitForCurrencyWallet(walletInfo.id)
+      expect(wallet.publicWalletInfo.keys).deep.equals({})
+
+      const warnings = events.filter(text =>
+        text.includes('Cannot derive public keys')
+      )
+      expect(warnings.length).greaterThan(0)
+      expect(warnings[0]).includes('wallet:fakecoin wallet: TypeError')
+      expect([...events, ...errors].join()).not.includes('marker-for')
+    } finally {
+      await account.logout()
+    }
+  })
+
   it('never writes a cache file, even for a wallet made after boot', async function () {
     this.timeout(15000)
     const { world } = await discover()
