@@ -3,18 +3,19 @@ import { asNumber, asObject, asOptional, asString, Cleaner } from 'cleaners'
 import { EdgeMetadata, EdgeMetadataChange } from '../../../types/types'
 
 export const asEdgeMetadata: Cleaner<EdgeMetadata> = raw => {
-  const clean = asDiskMetadata(raw)
-  const { exchangeAmount = {} } = clean
+  const { exchangeAmount, ...clean } = asDiskMetadata(raw)
+  if (exchangeAmount == null) return clean
 
-  // Delete corrupt amounts that exceed the Javascript number range:
+  // Leave out corrupt amounts. Some exceed the Javascript number range, and
+  // JSON turns `NaN` into `null`, which must not cost the rest of the file:
+  const amounts: { [fiatCode: string]: number } = {}
   for (const fiat of Object.keys(exchangeAmount)) {
-    if (String(exchangeAmount[fiat]).includes('e')) {
-      // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
-      delete exchangeAmount[fiat]
-    }
+    const amount = exchangeAmount[fiat]
+    if (amount == null || !Number.isFinite(amount)) continue
+    if (String(amount).includes('e')) continue
+    amounts[fiat] = amount
   }
-
-  return clean
+  return { ...clean, exchangeAmount: amounts }
 }
 
 export function mergeMetadata(
@@ -63,7 +64,7 @@ export function listMetadataFields(change: EdgeMetadataChange = {}): string[] {
 const asDiskMetadata = asObject({
   bizId: asOptional(asNumber),
   category: asOptional(asString),
-  exchangeAmount: asOptional(asObject(asNumber)),
+  exchangeAmount: asOptional(asObject(asOptional(asNumber))),
   name: asOptional(asString),
   notes: asOptional(asString)
 })
