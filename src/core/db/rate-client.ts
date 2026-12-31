@@ -1,10 +1,15 @@
 import {
   asArray,
   asDate,
+  asEither,
+  asJSON,
+  asNull,
   asNumber,
   asObject,
   asOptional,
-  asString
+  asString,
+  asUnknown,
+  uncleaner
 } from 'cleaners'
 
 import { EdgeFetchFunction } from '../../types/types'
@@ -74,6 +79,29 @@ export function rateRequestDate(date: number, now: number): number {
 }
 
 /**
+ * What `/v3/rates` is asked.
+ *
+ * A chain's own asset is spelled as a `null` token id, which has to be there.
+ * The core never asks how two fiat currencies compare, so `fiat` stays empty.
+ */
+export const asRatesRequest = asJSON(
+  asObject({
+    targetFiat: asString,
+    crypto: asArray(
+      asObject({
+        isoDate: asDate,
+        asset: asObject({
+          pluginId: asString,
+          tokenId: asEither(asString, asNull)
+        })
+      })
+    ),
+    fiat: asArray(asUnknown)
+  })
+)
+const wasRatesRequest = uncleaner(asRatesRequest)
+
+/**
  * What `/v3/rates` answers with.
  *
  * Each entry echoes the question. `tokenId` is left out for a chain's own
@@ -105,14 +133,14 @@ function toServerFiat(fiatCode: string): string {
 async function askServer(
   fetch: EdgeFetchFunction,
   server: string,
-  body: string,
+  body: ReturnType<typeof asRatesRequest>,
   /** Names the batch in an error. */
   batchName: string
 ): Promise<ReturnType<typeof asRatesReply>> {
   const response = await fetch(`${server}/v3/rates`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body
+    body: wasRatesRequest(body)
   })
   if (!response.ok) {
     const text = await response.text().catch((error: unknown) => String(error))
@@ -164,14 +192,14 @@ export async function fetchRates(
         askServer(
           fetch,
           server,
-          JSON.stringify({
+          {
             targetFiat: toServerFiat(targetFiat),
             crypto: batch.map(request => ({
-              isoDate: new Date(request.date * 1000).toISOString(),
+              isoDate: new Date(request.date * 1000),
               asset: { pluginId: request.pluginId, tokenId: request.tokenId }
             })),
             fiat: []
-          }),
+          },
           `requests ${i + 1} to ${i + batch.length} of ${requests.length}`
         ),
         timeoutMs

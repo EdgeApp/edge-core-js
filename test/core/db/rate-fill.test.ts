@@ -1,5 +1,4 @@
 import { expect } from 'chai'
-import { asArray, asJSON, asObject, asOptional, asString } from 'cleaners'
 import { rmSync } from 'fs'
 import { describe, it } from 'mocha'
 import { tmpdir } from 'os'
@@ -19,6 +18,7 @@ import {
   saveRates
 } from '../../../src/core/db/rate-cache'
 import {
+  asRatesRequest,
   fetchRates,
   rateBucket,
   rateRequestDate,
@@ -98,21 +98,6 @@ async function setup(): Promise<Fixture> {
   }
 }
 
-const asRatesRequest = asJSON(
-  asObject({
-    targetFiat: asString,
-    crypto: asArray(
-      asObject({
-        isoDate: asString,
-        asset: asObject({
-          pluginId: asString,
-          tokenId: asOptional(asString)
-        })
-      })
-    )
-  })
-)
-
 /**
  * Answers the way the live `/v3/rates` does: under `crypto`, echoing each
  * question, with the `rate` left out when there is none. A currency spelled
@@ -148,7 +133,7 @@ function makeFakeServer(opts: { unpriced?: string[] } = {}): FakeServer {
     state.requests++
     const body = asRatesRequest(String(fetchOpts?.body))
     state.assets += body.crypto.length
-    state.dates.push(...body.crypto.map(entry => entry.isoDate))
+    state.dates.push(...body.crypto.map(entry => entry.isoDate.toISOString()))
     return {
       ok: true,
       status: 200,
@@ -684,5 +669,34 @@ describe('rate fill', function () {
       expect(await readAmounts(fixture)).deep.equals([68000, 68000])
       expect(result.changed.map(row => row.txid)).deep.equals(['tx1', 'tx2'])
     })
+  })
+
+  it('sends the request the way the server spells it', async function () {
+    const bodies: unknown[] = []
+    await fetchRates(
+      (async (_uri: string, opts: any) => {
+        bodies.push(JSON.parse(opts.body))
+        return { ok: true, status: 200, json: async () => ({ crypto: [] }) }
+      }) as any,
+      {
+        server: 'https://rates.example',
+        targetFiat: 'iso:USD',
+        requests: [
+          { pluginId: 'bitcoin', tokenId: null, date: NOON },
+          { pluginId: 'ethereum', tokenId: 'a0b8', date: NOON }
+        ]
+      }
+    )
+    const isoDate = new Date(NOON * 1000).toISOString()
+    expect(bodies).deep.equals([
+      {
+        targetFiat: 'USD',
+        crypto: [
+          { isoDate, asset: { pluginId: 'bitcoin', tokenId: null } },
+          { isoDate, asset: { pluginId: 'ethereum', tokenId: 'a0b8' } }
+        ],
+        fiat: []
+      }
+    ])
   })
 })
