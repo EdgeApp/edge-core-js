@@ -19,7 +19,7 @@ import { asTokenIdMap } from '../../util/asMap'
 import { EdgeSqlDriver, EdgeSqlValue } from './db-driver'
 import { DEFAULT_FIAT_SQL } from './db-schema'
 import { assertNoScan } from './query-plan'
-import { asEdgeTx } from './tx-cleaners'
+import { asEdgeTxText } from './tx-cleaners'
 import { mergeTxMeta } from './tx-meta-merge'
 
 /**
@@ -518,7 +518,7 @@ function toTransactions(driver: EdgeSqlDriver, rows: PageRow[]): EdgeTx[] {
     if (row.chain_doc == null) continue
 
     try {
-      const tx = asEdgeTx(JSON.parse(row.chain_doc))
+      const tx = asEdgeTxText(row.chain_doc)
       // What the user wrote, which is stored apart and belongs on the way
       // out -- a reader wants one transaction, not two halves of one.
       if (row.meta_doc != null) mergeTxMeta(tx, row.meta_doc)
@@ -634,7 +634,7 @@ export async function readTx(
     [walletId, txid]
   )
   if (rows.length === 0) return undefined
-  const out = asEdgeTx(JSON.parse(rows[0].doc))
+  const out = asEdgeTxText(rows[0].doc)
   if (rows[0].meta_doc != null) mergeTxMeta(out, rows[0].meta_doc)
   addFiatAmounts(out, rows[0])
   return out
