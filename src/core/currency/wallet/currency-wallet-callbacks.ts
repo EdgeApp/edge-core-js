@@ -59,13 +59,27 @@ import {
   TxidHashes
 } from './currency-wallet-reducer'
 import { uniqueStrings } from './enabled-tokens'
+import {
+  makeTxReportQueue,
+  sliceTxs,
+  takeReport,
+  TX_SLICE_SIZE
+} from './tx-report-queue'
 
 let throttleRateLimitMs = 5000
 
 /**
+ * The time between the parts of a large event. The bridge to the app joins
+ * whatever it is given within 50 ms into one message, so this is longer.
+ */
+const EVENT_SLICE_GAP_MS = 100
+
+/**
  * Wraps a callback that takes transactions, or their ids, with throttling.
  * Returns a function that can be called at high frequency, and batches its
- * inputs to only call the real callback every 5 seconds.
+ * inputs to only call the real callback every 5 seconds. A large batch goes
+ * out as several calls, a moment apart, so the app never has to parse one
+ * huge message.
  */
 export function makeThrottledTxCallback<T = EdgeTransaction>(
   input: { props: { log: (message: string) => void; walletId: string } },
@@ -75,28 +89,28 @@ export function makeThrottledTxCallback<T = EdgeTransaction>(
 
   let delayCallback = false
   let lastCallbackTime = 0
-  let pendingTxs: T[] = []
+  const pendingTxs: T[] = []
+
+  function flush(): void {
+    const txs = pendingTxs.splice(0, TX_SLICE_SIZE)
+    lastCallbackTime = Date.now()
+    if (pendingTxs.length > 0) setTimeout(flush, EVENT_SLICE_GAP_MS)
+    else delayCallback = false
+    callback(txs)
+  }
 
   return (txArray: T[]) => {
+    pendingTxs.push(...txArray)
     if (delayCallback) {
       log(`throttledTxCallback delay, walletId: ${walletId}`)
-      pendingTxs.push(...txArray)
+      return
+    }
+    delayCallback = true
+    if (Date.now() - lastCallbackTime > throttleRateLimitMs) {
+      flush()
     } else {
-      const now = Date.now()
-      if (now - lastCallbackTime > throttleRateLimitMs) {
-        lastCallbackTime = now
-        callback(txArray)
-      } else {
-        log(`throttledTxCallback delay, walletId: ${walletId}`)
-        delayCallback = true
-        pendingTxs = txArray
-        setTimeout(() => {
-          lastCallbackTime = Date.now()
-          callback(pendingTxs)
-          delayCallback = false
-          pendingTxs = []
-        }, throttleRateLimitMs)
-      }
+      log(`throttledTxCallback delay, walletId: ${walletId}`)
+      setTimeout(flush, throttleRateLimitMs)
     }
   }
 }
@@ -132,13 +146,16 @@ export function walletQueue(input: CurrencyWalletInput): TxWriteQueue {
   const { accountId } = input.props.walletState
   return walletTxWriteQueue(io, walletId, () => {
     const database = getAccountDatabase(input, accountId)
-    return makeTxWriteQueue({
-      driver: database.driver,
-      changed: database.changed,
-      onError: error => input.props.onError(error),
-      warn: message => input.props.log.warn(message),
+    const opts = {
+      onError: (error: unknown) => input.props.onError(error),
+      warn: (message: string) => input.props.log.warn(message),
       walletId
-    })
+    }
+    const { changed, driver } = database
+    return makeTxReportQueue(
+      makeTxWriteQueue({ ...opts, changed, driver }),
+      opts
+    )
   })
 }
 
@@ -237,6 +254,115 @@ export function makeCurrencyWalletCallbacks(
   function onReadError(error: unknown): void {
     if (findAccountDatabase(input, accountId) == null) return
     input.props.onError(error)
+  }
+
+  /** Handles one slice of what an engine reported, from Redux to events. */
+  function takeTxEvents(txEvents: EdgeTransactionEvent[]): void {
+    const { currencyInfo, pluginId } = input.props.walletState
+    const allTokens = input.props.state.accounts[accountId].allTokens[pluginId]
+
+    // Grab stuff from redux:
+    const { state } = input.props
+    const { txs: reduxTxs } = input.props.walletState
+    const readerDatabase = findAccountDatabase(input, accountId)
+
+    const txidHashes: TxidHashes = {}
+    const txFileNames: TxFileNames = {}
+    const keys: TxEventKey[] = []
+    const reportedTxs: EdgeTransaction[] = []
+    for (const txEvent of txEvents) {
+      const { isNew, transaction: tx } = txEvent
+      const { txid } = tx
+
+      // Verify that something has changed:
+      const reduxTx = mergeTx(tx, reduxTxs[txid])
+      if (compare(reduxTx, reduxTxs[txid]) && tx.metadata == null) {
+        reportedTxs.push(tx)
+        continue
+      }
+
+      // Engines that count confirmations report every recent transaction at
+      // each block. The core works its own count out from the height, which
+      // changes in a moment, so an event now would only repeat the old one.
+      // The count is not stored either, so there is nothing to write:
+      if (
+        tx.metadata == null &&
+        isCountChange(reduxTx, reduxTxs[txid]) &&
+        readerDatabase != null &&
+        isConfirmationShown(input, readerDatabase.driver, txid, tx.tokenId)
+      ) {
+        continue
+      }
+      reportedTxs.push(tx)
+
+      // Ensure the transaction has metadata:
+      const { creationDate, fileName, txidHash } = deriveFileNameFields(
+        state,
+        walletId,
+        txid,
+        tx.date
+      )
+
+      // Setup the metadata in memory only if we don't have if for the
+      // transaction. Transaction metadata share a single file with the core,
+      // so we only need to do this once (regardless of whether the
+      // transaction is new).
+      // TODO: Remove this once the core is refactored to no longer depend on
+      // this state being in memory to get its job done for transaction
+      // related routines.
+      if (
+        input.props.walletState.fileNames[txidHash] == null &&
+        txFileNames[txidHash] == null
+      ) {
+        txFileNames[txidHash] = { creationDate, fileName }
+      }
+
+      keys.push({
+        txid,
+        tokenId: tx.tokenId,
+        currencyCode:
+          tx.tokenId == null
+            ? currencyInfo.currencyCode
+            : allTokens[tx.tokenId]?.currencyCode ?? tx.currencyCode,
+        isNew
+      })
+      txidHashes[txidHash] = { date: reduxTx.date, txid }
+    }
+
+    if (reportedTxs.length === 0) return
+
+    // One action for all of them, since every wallet in the account runs its
+    // reducers and pixies for each:
+    if (Object.keys(txFileNames).length > 0) {
+      input.props.dispatch({
+        type: 'CURRENCY_WALLET_FILES_NAMED',
+        payload: { txFileNames, walletId }
+      })
+    }
+
+    // Redux first, since `saveTx` looks the transaction up there:
+    input.props.dispatch({
+      type: 'CURRENCY_ENGINE_CHANGED_TXS',
+      payload: { txs: reportedTxs, walletId, txidHashes }
+    })
+
+    // Then the database, and only then the events, which carry what was
+    // written read back with its metadata. A batch still retrying emits
+    // when it lands:
+    writeToDatabase(queue, pluginId, reportedTxs)
+      .then(async () => {
+        if (keys.length === 0) return
+        const database = findAccountDatabase(input, accountId)
+        if (database == null) return
+        const { created, changed } = await readTxEvents(
+          input,
+          database.driver,
+          keys
+        )
+        if (changed.length > 0) throttledOnTxChanged(changed)
+        if (created.length > 0) throttledOnNewTx(created)
+      })
+      .catch(onReadError)
   }
 
   const out: EdgeCurrencyEngineCallbacks = {
@@ -484,110 +610,13 @@ export function makeCurrencyWalletCallbacks(
         }
         goodEvents.push(txEvent)
       }
-      if (goodEvents.length === 0) return
-
-      // Grab stuff from redux:
-      const { state } = input.props
-      const { txs: reduxTxs } = input.props.walletState
-      const readerDatabase = findAccountDatabase(input, accountId)
-
-      const txidHashes: TxidHashes = {}
-      const txFileNames: TxFileNames = {}
-      const keys: TxEventKey[] = []
-      const reportedTxs: EdgeTransaction[] = []
-      for (const txEvent of goodEvents) {
-        const { isNew, transaction: tx } = txEvent
-        const { txid } = tx
-
-        // Verify that something has changed:
-        const reduxTx = mergeTx(tx, reduxTxs[txid])
-        if (compare(reduxTx, reduxTxs[txid]) && tx.metadata == null) {
-          reportedTxs.push(tx)
-          continue
-        }
-
-        // Engines that count confirmations report every recent transaction at
-        // each block. The core works its own count out from the height, which
-        // changes in a moment, so an event now would only repeat the old one.
-        // The count is not stored either, so there is nothing to write:
-        if (
-          tx.metadata == null &&
-          isCountChange(reduxTx, reduxTxs[txid]) &&
-          readerDatabase != null &&
-          isConfirmationShown(input, readerDatabase.driver, txid, tx.tokenId)
-        ) {
-          continue
-        }
-        reportedTxs.push(tx)
-
-        // Ensure the transaction has metadata:
-        const { creationDate, fileName, txidHash } = deriveFileNameFields(
-          state,
-          walletId,
-          txid,
-          tx.date
-        )
-
-        // Setup the metadata in memory only if we don't have if for the
-        // transaction. Transaction metadata share a single file with the core,
-        // so we only need to do this once (regardless of whether the
-        // transaction is new).
-        // TODO: Remove this once the core is refactored to no longer depend on
-        // this state being in memory to get its job done for transaction
-        // related routines.
-        if (
-          input.props.walletState.fileNames[txidHash] == null &&
-          txFileNames[txidHash] == null
-        ) {
-          txFileNames[txidHash] = { creationDate, fileName }
-        }
-
-        keys.push({
-          txid,
-          tokenId: tx.tokenId,
-          currencyCode:
-            tx.tokenId == null
-              ? currencyInfo.currencyCode
-              : allTokens[tx.tokenId]?.currencyCode ?? tx.currencyCode,
-          isNew
-        })
-        txidHashes[txidHash] = { date: reduxTx.date, txid }
-      }
-
-      if (reportedTxs.length === 0) return
-
-      // One action for all of them, since every wallet in the account runs its
-      // reducers and pixies for each:
-      if (Object.keys(txFileNames).length > 0) {
-        input.props.dispatch({
-          type: 'CURRENCY_WALLET_FILES_NAMED',
-          payload: { txFileNames, walletId }
-        })
-      }
-
-      // Redux first, since `saveTx` looks the transaction up there:
-      input.props.dispatch({
-        type: 'CURRENCY_ENGINE_CHANGED_TXS',
-        payload: { txs: reportedTxs, walletId, txidHashes }
-      })
-
-      // Then the database, and only then the events, which carry what was
-      // written read back with its metadata. A batch still retrying emits
-      // when it lands:
-      writeToDatabase(queue, pluginId, reportedTxs)
-        .then(async () => {
-          if (keys.length === 0) return
-          const database = findAccountDatabase(input, accountId)
-          if (database == null) return
-          const { created, changed } = await readTxEvents(
-            input,
-            database.driver,
-            keys
-          )
-          if (changed.length > 0) throttledOnTxChanged(changed)
-          if (created.length > 0) throttledOnNewTx(created)
-        })
-        .catch(onReadError)
+      takeReport(
+        queue,
+        sliceTxs(goodEvents).map(events => ({
+          count: events.length,
+          run: () => takeTxEvents(events)
+        }))
+      )
     },
     onTransactionsChanged(txs: EdgeTransaction[]) {
       out.onTransactions(

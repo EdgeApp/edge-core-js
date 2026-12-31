@@ -3,12 +3,19 @@ import { afterEach, beforeEach, describe, it } from 'mocha'
 import { buildReducer } from 'redux-keto'
 
 import { RootAction } from '../../../../src/core/actions'
-import { makeCurrencyWalletCallbacks } from '../../../../src/core/currency/wallet/currency-wallet-callbacks'
+import {
+  makeCurrencyWalletCallbacks,
+  walletQueue
+} from '../../../../src/core/currency/wallet/currency-wallet-callbacks'
 import {
   currencyWalletReducer,
   CurrencyWalletState,
   TxFileNames
 } from '../../../../src/core/currency/wallet/currency-wallet-reducer'
+import {
+  isTakingReports,
+  TX_SLICE_SIZE
+} from '../../../../src/core/currency/wallet/tx-report-queue'
 import {
   closeAccountDatabase,
   openAccountDatabaseOnce
@@ -16,6 +23,7 @@ import {
 import { stopWalletTxWriteQueue } from '../../../../src/core/db/tx-write-queue'
 import { hashStorageWalletFilename } from '../../../../src/core/storage/storage-selectors'
 import { EdgeTransactionEvent } from '../../../../src/types/types'
+import { snooze } from '../../../../src/util/snooze'
 import { fakeCurrencyPlugin } from '../../../fake/fake-currency-plugin'
 
 /**
@@ -156,6 +164,39 @@ describe('engine reports', function () {
     callbacks.onTransactions([makeEvent('a', 1500000000)])
     expect(actions.map(action => action.type)).deep.equals([
       'CURRENCY_ENGINE_CHANGED_TXS'
+    ])
+  })
+
+  it('takes in a long report in slices, and a newer one after it', async function () {
+    const callbacks = makeCurrencyWalletCallbacks(input)
+    const count = 2 * TX_SLICE_SIZE + 1
+    const events: EdgeTransactionEvent[] = []
+    for (let i = 0; i < count; ++i) events.push(makeEvent(`t${i}`, 1500000000))
+    callbacks.onTransactions(events)
+    expect(Object.keys(input.props.walletState.txs).length).equals(
+      TX_SLICE_SIZE
+    )
+
+    // The first report still has an older word on this one:
+    const newer = makeEvent(`t${count - 1}`, 1500000000)
+    newer.transaction.blockHeight = 100
+    callbacks.onTransactions([newer])
+
+    const queue = walletQueue(input)
+    while (isTakingReports(queue)) await snooze(0)
+    const { txs } = input.props.walletState
+    expect(Object.keys(txs).length).equals(count)
+    expect(txs[newer.transaction.txid].blockHeight).equals(100)
+    const sizes = actions.map(action =>
+      action.type === 'CURRENCY_ENGINE_CHANGED_TXS'
+        ? action.payload.txs.length
+        : 0
+    )
+    expect(sizes.filter(size => size > 0)).deep.equals([
+      TX_SLICE_SIZE,
+      TX_SLICE_SIZE,
+      1,
+      1
     ])
   })
 

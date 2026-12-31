@@ -6,6 +6,7 @@ import {
   EdgeTokenId,
   EdgeTransaction
 } from '../../../types/types'
+import { snooze } from '../../../util/snooze'
 import { findAccountDatabase } from '../../db/account-database'
 import { EdgeSqlDriver } from '../../db/db-driver'
 import { settingStatement } from '../../db/db-schema'
@@ -13,6 +14,7 @@ import { TxWriteQueue } from '../../db/tx-write-queue'
 import { upsertWalletRow } from '../../db/wallet-store'
 import { walletQueue } from './currency-wallet-callbacks'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
+import { isTakingReports } from './tx-report-queue'
 
 /** What history reads wait for. */
 export interface EngineHistoryStatus {
@@ -160,6 +162,9 @@ export async function importEngineHistory(
       reported.length > 0
         ? await readStoredTxs(driver, walletId)
         : new Map<string, StoredTx>()
+
+    // Part of a long report may not have reached Redux yet:
+    while (isTakingReports(queue)) await snooze(0)
 
     // These lists are older than anything the engine has reported since, and
     // a resync makes all of them out of date:

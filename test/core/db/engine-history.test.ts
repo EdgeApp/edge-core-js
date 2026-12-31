@@ -8,11 +8,14 @@ import {
   isAssetImported,
   mergeHistoryStatus
 } from '../../../src/core/currency/wallet/engine-history'
+import { TX_SLICE_SIZE } from '../../../src/core/currency/wallet/tx-report-queue'
 import { txWriteQueueConfig } from '../../../src/core/db/tx-write-queue'
 import {
   EdgeAccount,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyWallet,
   EdgeFakeWorld,
+  EdgeTransaction,
   makeFakeEdgeWorld
 } from '../../../src/index'
 import {
@@ -139,6 +142,7 @@ describe('engine history', function () {
     fakePluginTestConfig.failEngineFor = undefined
     fakePluginTestConfig.failGetTransactions = undefined
     fakePluginTestConfig.getTransactionsGate = undefined
+    fakePluginTestConfig.onEngineCallbacks = undefined
     fakePluginTestConfig.onEngineOptions = undefined
     fakePluginTestConfig.onResync = undefined
     engineHistoryConfig.firstRetryMs = 1000
@@ -548,6 +552,59 @@ describe('engine history', function () {
       const [tx] = await wallet.getTransactions({ tokenId: null })
       expect(tx.nativeAmount).equals('25')
       expect(tx.blockHeight).equals(0)
+    } finally {
+      list.release()
+      await account.logout()
+    }
+  })
+
+  it('keeps the end of a long report over the older list', async function () {
+    this.timeout(60000)
+    const list = createEngineGate()
+    fakePluginTestConfig.getTransactionsGate = list.gate
+    fakePluginTestConfig.engineHistory = [
+      { txid: 'old1', nativeAmount: '10', blockHeight: 100 }
+    ]
+    const engines = new Map<string, EdgeCurrencyEngineCallbacks>()
+    fakePluginTestConfig.onEngineCallbacks = (walletId, callbacks) => {
+      engines.set(walletId, callbacks)
+    }
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, wallet } = await login(world, 'phone')
+    try {
+      expect(await peek(wallet)).equals('waiting')
+
+      // The news about the transaction is still on its way to Redux when the
+      // list arrives:
+      const makeTx = (txid: string, nativeAmount: string): EdgeTransaction => ({
+        blockHeight: 0,
+        currencyCode: 'FAKE',
+        date: 1600000000,
+        isSend: false,
+        memos: [],
+        nativeAmount,
+        networkFee: '0',
+        networkFees: [],
+        ourReceiveAddresses: [],
+        signedTx: '',
+        tokenId: null,
+        txid,
+        walletId: wallet.id
+      })
+      const txs: EdgeTransaction[] = []
+      for (let i = 0; i < 5 * TX_SLICE_SIZE; ++i) txs.push(makeTx(`t${i}`, '1'))
+      txs.push(makeTx('old1', '25'))
+      engines.get(wallet.id)?.onTransactionsChanged(txs)
+      list.release()
+      for (let i = 0; i < 3000; ++i) {
+        if (await historyImported(account, wallet.id)) break
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      const found = await wallet.getTransactions({ tokenId: null })
+      const tx = found.find(tx => tx.txid === 'old1')
+      expect(found.length).equals(txs.length)
+      expect(tx?.nativeAmount).equals('25')
+      expect(tx?.blockHeight).equals(0)
     } finally {
       list.release()
       await account.logout()
