@@ -12,6 +12,7 @@ import { TX_SLICE_SIZE } from '../../../src/core/currency/wallet/tx-report-queue
 import { txWriteQueueConfig } from '../../../src/core/db/tx-write-queue'
 import {
   EdgeAccount,
+  EdgeContext,
   EdgeCurrencyEngineCallbacks,
   EdgeCurrencyWallet,
   EdgeFakeWorld,
@@ -37,7 +38,11 @@ const quiet = { onLog() {} }
 async function login(
   world: EdgeFakeWorld,
   device: string
-): Promise<{ account: EdgeAccount; wallet: EdgeCurrencyWallet }> {
+): Promise<{
+  account: EdgeAccount
+  context: EdgeContext
+  wallet: EdgeCurrencyWallet
+}> {
   const context = await world.makeEdgeContext({
     apiKey: '',
     appId: '',
@@ -48,7 +53,7 @@ async function login(
   const walletInfo = account.getFirstWalletInfo('wallet:fakecoin')
   if (walletInfo == null) throw new Error('Broken test account')
   const wallet = await account.waitForCurrencyWallet(walletInfo.id)
-  return { account, wallet }
+  return { account, context, wallet }
 }
 
 async function waitForTxids(
@@ -137,6 +142,7 @@ describe('engine history', function () {
 
   afterEach(function () {
     accountCacheSaverConfig.throttleMs = 5000
+    fakePluginTestConfig.changeCustomTokensGate = undefined
     fakePluginTestConfig.engineGate = undefined
     fakePluginTestConfig.engineHistory = undefined
     fakePluginTestConfig.failEngineFor = undefined
@@ -957,6 +963,156 @@ describe('engine history', function () {
     } finally {
       engineGate.release()
       await next.account.logout()
+    }
+  })
+
+  it('asks about a token again once it has a definition', async function () {
+    this.timeout(15000)
+    fakePluginTestConfig.engineHistory = [
+      { txid: 'old1', nativeAmount: '10' },
+      { txid: 'old2', nativeAmount: '5', tokenId: 'c0ffee' }
+    ]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, wallet } = await login(world, 'phone')
+    const config = account.currencyConfig.fakecoin
+    const coffee = {
+      currencyCode: 'COFFEE',
+      denominations: [{ multiplier: '1000', name: 'COFFEE' }],
+      displayName: 'Coffee Token',
+      networkLocation: { contractAddress: '0xC0FFEE' }
+    }
+    try {
+      await waitForTxids(wallet, ['old1'])
+
+      // Enabled from another device, whose definition has yet to arrive:
+      await config.changeAlwaysEnabledTokenIds(['c0ffee'])
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      // The engine only has an answer once it has the definition as well:
+      const tokens = createEngineGate()
+      fakePluginTestConfig.changeCustomTokensGate = tokens.gate
+      await config.addCustomToken(coffee)
+      expect(await peek(wallet, 'c0ffee')).equals('waiting')
+      expect(await peek(wallet)).equals('old1')
+
+      // A read stops waiting if the definition goes away again:
+      const stopped = wallet.getNumTransactions({ tokenId: 'c0ffee' })
+      await config.removeCustomToken('c0ffee')
+      expect(await stopped).equals(0)
+
+      await config.addCustomToken(coffee)
+      tokens.release()
+      await waitFor(
+        async () => (await peek(wallet, 'c0ffee')) === 'old2',
+        'the token history'
+      )
+    } finally {
+      await account.logout()
+    }
+  })
+
+  for (const isRefused of [false, true]) {
+    const outcome = isRefused ? 'is refused' : 'lands'
+    it(`asks again about a token with no definition as a resync ${outcome}`, async function () {
+      this.timeout(15000)
+      fakePluginTestConfig.engineHistory = [
+        { txid: 'old1', nativeAmount: '10' },
+        { txid: 'old2', nativeAmount: '5', tokenId: 'c0ffee' }
+      ]
+      fakePluginTestConfig.resyncHistory = fakePluginTestConfig.engineHistory
+      const world = await makeFakeEdgeWorld([fakeUser], quiet)
+      const { account, wallet } = await login(world, 'phone')
+      const config = account.currencyConfig.fakecoin
+      const coffee = {
+        currencyCode: 'COFFEE',
+        denominations: [{ multiplier: '1000', name: 'COFFEE' }],
+        displayName: 'Coffee Token',
+        networkLocation: { contractAddress: '0xC0FFEE' }
+      }
+      const list = createEngineGate()
+      const resync = createEngineGate()
+      try {
+        await waitForTxids(wallet, ['old1'])
+        await waitFor(async () => await historyImported(account, wallet.id))
+        fakePluginTestConfig.getTransactionsGate = list.gate
+        await config.addCustomToken(coffee)
+        // The import ends one way with a new answer to store, and another
+        // way without:
+        await wallet.changeEnabledTokenIds(
+          isRefused ? ['c0ffee'] : ['badf00d5', 'c0ffee']
+        )
+        expect(await peek(wallet, 'c0ffee')).equals('waiting')
+
+        // A resync makes the import start over, just as the definition goes:
+        let isStarted = false
+        fakePluginTestConfig.onResync = async () => {
+          isStarted = true
+          await resync.gate
+          if (isRefused) throw new Error('Cannot resync')
+        }
+        const done = wallet.resyncBlockchain().then(() => 'done', String)
+        await waitFor(() => isStarted, 'the resync')
+        await config.removeCustomToken('c0ffee')
+        fakePluginTestConfig.getTransactionsGate = undefined
+        list.release()
+        await new Promise(resolve => setTimeout(resolve, 100))
+
+        // It is back before the import has ended:
+        await config.addCustomToken(coffee)
+        resync.release()
+        expect(await done).equals(isRefused ? 'Error: Cannot resync' : 'done')
+        await waitFor(
+          async () => (await peek(wallet, 'c0ffee')) === 'old2',
+          'the token history'
+        )
+      } finally {
+        list.release()
+        resync.release()
+        await account.logout()
+      }
+    })
+  }
+
+  it('forgets the error of a token that is disabled', async function () {
+    this.timeout(15000)
+    engineHistoryConfig.firstRetryMs = 20
+    fakePluginTestConfig.engineHistory = [
+      { txid: 'old1', nativeAmount: '10' },
+      { txid: 'old2', nativeAmount: '5', tokenId: 'badf00d5' }
+    ]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, context, wallet } = await login(world, 'phone')
+    const errors: unknown[] = []
+    context.on('error', error => errors.push(error))
+    const list = createEngineGate()
+    try {
+      await waitForTxids(wallet, ['old1'])
+      fakePluginTestConfig.failGetTransactions = { tokenId: 'badf00d5' }
+
+      // The retries start over each time, so each first failure is reported:
+      for (const count of [1, 2]) {
+        await wallet.changeEnabledTokenIds(['badf00d5'])
+        expect(await peek(wallet, 'badf00d5')).includes(
+          'cannot list its transactions'
+        )
+        expect(errors).has.lengthOf(count)
+        await wallet.changeEnabledTokenIds([])
+        await new Promise(resolve => setTimeout(resolve, 200))
+      }
+
+      // The next token waits for an answer of its own:
+      fakePluginTestConfig.failGetTransactions = undefined
+      fakePluginTestConfig.getTransactionsGate = list.gate
+      await wallet.changeEnabledTokenIds(['badf00d5'])
+      expect(await peek(wallet, 'badf00d5')).equals('waiting')
+      list.release()
+      await waitFor(
+        async () => (await peek(wallet, 'badf00d5')) === 'old2',
+        'the token history'
+      )
+    } finally {
+      list.release()
+      await account.logout()
     }
   })
 

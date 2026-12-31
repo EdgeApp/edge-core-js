@@ -4,6 +4,7 @@ import {
   EdgeCurrencyEngine,
   EdgeCurrencyEngineCallbacks,
   EdgeTokenId,
+  EdgeTokenMap,
   EdgeTransaction
 } from '../../../types/types'
 import { snooze } from '../../../util/snooze'
@@ -71,6 +72,40 @@ export const engineHistoryConfig = {
   maxRetryMs: 30000
 }
 
+/** The custom tokens each engine has been given. */
+const engineTokens = new WeakMap<EdgeCurrencyEngine, EdgeTokenMap>()
+
+/** Remembers what an engine was given, and returns the tokens it lacked. */
+export function noteEngineTokens(
+  engine: EdgeCurrencyEngine,
+  customTokens: EdgeTokenMap
+): string[] {
+  const last = engineTokens.get(engine) ?? {}
+  if (last === customTokens) return []
+  engineTokens.set(engine, customTokens)
+  return Object.keys(customTokens).filter(tokenId => last[tokenId] == null)
+}
+
+/**
+ * The enabled tokens an engine can answer for.
+ *
+ * A token enabled on another device can arrive before its definition does.
+ * Until the engine has that too, it could only answer that there is nothing.
+ */
+export function findAskableTokenIds(
+  input: CurrencyWalletInput,
+  engine: EdgeCurrencyEngine
+): string[] {
+  const { accountId, allEnabledTokenIds, pluginId } = input.props.walletState
+  const { allTokens, builtinTokens } = input.props.state.accounts[accountId]
+  return allEnabledTokenIds.filter(
+    tokenId =>
+      allTokens[pluginId]?.[tokenId] != null &&
+      (builtinTokens[pluginId]?.[tokenId] != null ||
+        engineTokens.get(engine)?.[tokenId] != null)
+  )
+}
+
 /** The last resync of each wallet, by its queue. They run one at a time. */
 const lastResyncs = new WeakMap<TxWriteQueue, Promise<unknown>>()
 
@@ -133,10 +168,10 @@ export async function importEngineHistory(
     await importEngineHistory(input, engine, callbacks, tokenIds)
 
   const row = await readHistoryRow(driver, walletId)
+  const answeredTokenIds: EdgeTokenId[] = []
   if (row?.table_version == null) {
     const reported: Array<[EdgeTokenId, EdgeTransaction[]]> = []
     const errors: unknown[] = []
-    const answeredTokenIds: EdgeTokenId[] = []
     for (const tokenId of tokenIds) {
       const currencyCode =
         tokenId == null
@@ -193,7 +228,7 @@ export async function importEngineHistory(
       newKeys.length === 0 &&
       row?.history_imported === 1
     ) {
-      return { imported: true, storedTokenIds: tokenIds }
+      return { imported: true, storedTokenIds: answeredTokenIds }
     }
     const settled = await queue.settled()
     if (errors.length > 0) {
@@ -223,7 +258,7 @@ export async function importEngineHistory(
     await upsertWalletRow(driver, walletId, { pluginId, historyImported: true })
   }
   return row?.table_version == null
-    ? { imported: true, storedTokenIds: tokenIds }
+    ? { imported: true, storedTokenIds: answeredTokenIds }
     : { imported: true }
 }
 

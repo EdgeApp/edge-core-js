@@ -174,11 +174,15 @@ export function makeCurrencyWalletApi(
    * once per asset, so every later login reads without waiting.
    */
   async function waitForHistory(tokenId: EdgeTokenId): Promise<void> {
-    // The engine is only asked about enabled tokens, so for any other there
-    // is just the wallet's own import to wait for:
+    // The engine is only asked about enabled tokens, once they have a
+    // definition, so for any other there is just the wallet's own import to
+    // wait for:
     const findAsset = (): EdgeTokenId => {
       const { allEnabledTokenIds } = input.props.walletState
-      return tokenId != null && allEnabledTokenIds.includes(tokenId)
+      const { allTokens } = input.props.state.accounts[accountId]
+      return tokenId != null &&
+        allEnabledTokenIds.includes(tokenId) &&
+        allTokens[pluginId]?.[tokenId] != null
         ? tokenId
         : null
     }

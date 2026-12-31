@@ -76,8 +76,10 @@ import { tokenIdsToCurrencyCodes, uniqueStrings } from './enabled-tokens'
 import {
   engineHistoryConfig,
   EngineHistoryStatus,
+  findAskableTokenIds,
   importEngineHistory,
-  mergeHistoryStatus
+  mergeHistoryStatus,
+  noteEngineTokens
 } from './engine-history'
 import { getEngineScheduler } from './engine-scheduler'
 import { getPublicWalletInfo } from './wallet-cache-keys'
@@ -91,6 +93,8 @@ export interface CurrencyWalletOutput {
   readonly engine: EdgeCurrencyEngine | undefined
   readonly engineStarted: boolean
   readonly engineHistory: EngineHistoryStatus | undefined
+  /** New when the engine learns of a custom token that was enabled before. */
+  readonly watcher: EdgeTokenMap | undefined
 }
 
 export type CurrencyWalletProps = RootProps & {
@@ -274,6 +278,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         // that could be the queue of the pixie that replaced this one:
         if (destroyed) return
         const callbacks = makeCurrencyWalletCallbacks(startupInput)
+        const customTokens = accountState.customTokens[pluginId] ?? {}
         const engine = await plugin.makeCurrencyEngine(publicWalletInfo, {
           // The engine keeps firing between `destroy` and the moment
           // `killEngine` finishes, and the next login already has a
@@ -295,7 +300,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           walletLocalEncryptedDisklet,
 
           // User settings:
-          customTokens: accountState.customTokens[pluginId] ?? {},
+          customTokens,
           enabledTokenIds: input.props.walletState.allEnabledTokenIds,
           userSettings: accountState.userSettings[pluginId] ?? {},
           walletSettings: input.props.walletState.walletSettings
@@ -310,6 +315,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           await engine.killEngine().catch(() => {})
           return
         }
+        noteEngineTokens(engine, customTokens)
         input.onOutput(engine)
 
         // Remember the engine's otherMethods names, so the cache can
@@ -449,15 +455,16 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
 
   // Copies in the history the engine already has. Some engines load it as
   // they are created and others as they start, and an asset is only asked
-  // about once it is enabled, so each of those asks again. A history read waits
-  // for an output that covers its asset. A failure reaches the assets it
-  // affects as an error, and is tried again, so none shows a partial history
-  // as a whole one:
+  // about once it is enabled and the engine has its definition, so each of
+  // those asks again. A history read waits for an output that covers its
+  // asset. A failure reaches the assets it affects as an error, and is tried
+  // again, so none shows a partial history as a whole one:
   engineHistory(input: CurrencyWalletInput) {
     let destroyed = false
     let cancelSleep: (() => void) | undefined
     const guardedInput = guardInput(input, () => destroyed)
     let callbacks: EdgeCurrencyEngineCallbacks | undefined
+    let lastProps: unknown[] = []
     let lastTokenIds: string[] | undefined
     let lastStarted: boolean | undefined
     let retryMs = engineHistoryConfig.firstRetryMs
@@ -470,14 +477,17 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           const { walletOutput, walletState } = input.props
           const engine = walletOutput?.engine
           if (engine == null) return
-          const { allEnabledTokenIds } = walletState
-          const { engineStarted } = walletOutput
-          if (
-            allEnabledTokenIds === lastTokenIds &&
-            engineStarted === lastStarted
-          ) {
-            return
-          }
+          const { accountId, allEnabledTokenIds, pluginId } = walletState
+          const { engineStarted, watcher } = walletOutput
+          const { allTokens } = input.props.state.accounts[accountId]
+          const nextProps = [
+            allEnabledTokenIds,
+            allTokens[pluginId],
+            engineStarted,
+            watcher
+          ]
+          if (nextProps.every((prop, i) => prop === lastProps[i])) return
+          const askableTokenIds = findAskableTokenIds(input, engine)
 
           // Once an asset has been compared, only the engine starting can
           // give it more history to compare:
@@ -485,8 +495,23 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
             engineStarted === lastStarted ? lastTokenIds : undefined
           const tokenIds: EdgeTokenId[] =
             comparedTokenIds == null
-              ? [null, ...allEnabledTokenIds]
-              : allEnabledTokenIds.filter(id => !comparedTokenIds.includes(id))
+              ? [null, ...askableTokenIds]
+              : askableTokenIds.filter(id => !comparedTokenIds.includes(id))
+          if (tokenIds.length === 0) {
+            lastProps = nextProps
+            lastTokenIds = askableTokenIds
+            if (history?.imported === false) {
+              // The asset that failed is gone, and its error must not reach
+              // the next one:
+              history = mergeHistoryStatus(history, {
+                imported: true,
+                storedTokenIds: []
+              })
+              retryMs = engineHistoryConfig.firstRetryMs
+              input.onOutput(history)
+            }
+            continue
+          }
 
           callbacks = callbacks ?? makeCurrencyWalletCallbacks(guardedInput)
           const status = await importEngineHistory(
@@ -503,7 +528,15 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           if (destroyed) return
           history = mergeHistoryStatus(history, status)
           if (status.imported) {
-            lastTokenIds = allEnabledTokenIds
+            // One that lost its definition meanwhile was not asked about:
+            const { storedTokenIds } = status
+            lastProps = nextProps
+            lastTokenIds = askableTokenIds.filter(
+              id =>
+                storedTokenIds == null ||
+                storedTokenIds.includes(id) ||
+                !tokenIds.includes(id)
+            )
             lastStarted = engineStarted
             retryMs = engineHistoryConfig.firstRetryMs
             input.onOutput(history)
@@ -865,6 +898,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         }
       }
       lastTokens = customTokens
+      const learnedTokenIds = noteEngineTokens(engine, customTokens)
 
       // Update wallet-scoped settings:
       const { hasWalletSettings = false } = walletState.currencyInfo
@@ -914,6 +948,13 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
         } // else { no token support }
       }
       lastEnabledTokenIds = allEnabledTokenIds
+
+      // Their history was left for when the engine had their definitions. This
+      // runs the pixies of every wallet, so not for tokens nobody waits for:
+      const { allEnabledTokenIds: liveTokenIds } = input.props.walletState
+      if (learnedTokenIds.some(id => liveTokenIds.includes(id))) {
+        input.onOutput(customTokens)
+      }
     }
   }
 })

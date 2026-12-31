@@ -140,6 +140,9 @@ export interface FakePluginTestConfig {
   /** If set, asking an engine for its transactions fails, for one or all. */
   failGetTransactions?: boolean | { tokenId: EdgeTokenId }
 
+  /** If set, an engine takes in new custom tokens only after this. */
+  changeCustomTokensGate?: Promise<void>
+
   /** If set, told each time an engine is asked for its transactions. */
   onGetTransactions?: (walletId: string) => void
 
@@ -180,6 +183,7 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   engineHistory: undefined,
   getTransactionsGate: undefined,
   failGetTransactions: undefined,
+  changeCustomTokensGate: undefined,
   onGetTransactions: undefined,
   failResync: undefined,
   onResync: undefined,
@@ -308,6 +312,7 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
       fakeTxDatabases.set(walletInfo.id, opts.txDatabase)
     }
     this.running = false
+    this.allTokens = { ...opts.customTokens, ...fakeTokens }
     this.currencyInfo = currencyInfo
     this.state = {
       balance: 0,
@@ -471,17 +476,20 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     ) {
       throw new Error('Engine cannot list its transactions')
     }
+    // Like a real engine, this has nothing for a token it was never given:
+    const { tokenId } = opts
+    const isKnown = tokenId == null || this.allTokens[tokenId] != null
     const out = Object.values(this.state.txs).filter(
-      tx => tx.tokenId === opts.tokenId
+      tx => isKnown && tx.tokenId === tokenId
     )
     await fakePluginTestConfig.getTransactionsGate
     return out
   }
 
   // Tokens:
-  changeCustomTokens(tokens: EdgeTokenMap): Promise<void> {
+  async changeCustomTokens(tokens: EdgeTokenMap): Promise<void> {
+    await fakePluginTestConfig.changeCustomTokensGate
     this.allTokens = { ...tokens, ...fakeTokens }
-    return Promise.resolve()
   }
 
   changeEnabledTokenIds(tokenIds: string[]): Promise<void> {
