@@ -55,6 +55,7 @@ import {
   watchCurrencyWallet
 } from './currency-wallet-callbacks'
 import { asIntegerString } from './currency-wallet-cleaners'
+import { findStaleConfirmations } from './currency-wallet-db-read'
 import {
   legacyAssetKeys,
   loadAddressFiles,
@@ -344,8 +345,16 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           type: 'CURRENCY_ENGINE_CHANGED_HEIGHT',
           payload: { height, walletId }
         })
-        // Transactions read before the engine existed had no height to go by:
-        callbacks.onBlockHeightChanged(height)
+        // Transactions read before the engine existed had no height to go by.
+        // Few wallets have any, and the update queue is shared by them all:
+        const database = findAccountDatabase(ai, accountId)
+        if (
+          database != null &&
+          findStaleConfirmations(startupInput, database.driver, height).length >
+            0
+        ) {
+          callbacks.onBlockHeightChanged(height)
+        }
         if (engine.getStakingStatus != null) {
           await engine.getStakingStatus().then(
             stakingStatus => {

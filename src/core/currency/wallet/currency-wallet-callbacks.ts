@@ -368,6 +368,7 @@ export function makeCurrencyWalletCallbacks(
           }
 
           // Update redux state for other consumers:
+          if (height === input.props.walletState.height) return
           input.props.dispatch({
             type: 'CURRENCY_ENGINE_CHANGED_HEIGHT',
             payload: { height, walletId }
