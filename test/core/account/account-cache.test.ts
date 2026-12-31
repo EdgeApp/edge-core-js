@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, it } from 'mocha'
 import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-saver'
 import { walletCacheLoaderHooks } from '../../../src/core/currency/wallet/wallet-cache-loader'
 import { openAccountDatabases } from '../../../src/core/db/account-database'
+import { saveTokens } from '../../../src/core/db/fiat-materialize'
 import { saveTxs } from '../../../src/core/db/tx-writer'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import {
@@ -1072,6 +1073,72 @@ describe('account boot from rows', function () {
     ).deep.equals([{ fiat_amount: null }])
     expect(changes).deep.equals(['priced'])
     await account.logout()
+  })
+
+  it('keeps the amounts of a builtin token that a custom one repeats', async function () {
+    this.timeout(15000)
+    const { context, walletIds } = await makeAccountCachedWorld()
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account.waitForAllWallets()
+    const { driver } = await findTestDatabase(account)
+    await saveTokens(driver, [
+      {
+        pluginId: 'fakecoin',
+        tokenId: 'badf00d5',
+        currencyCode: 'TOKEN',
+        multiplier: '1000'
+      }
+    ])
+    await saveTxs(driver, [
+      {
+        walletId: walletIds[0],
+        txid: 'priced',
+        pluginId: 'fakecoin',
+        date: '2026-01-01T00:00:00.000Z',
+        blockHeight: 1,
+        isSend: false,
+        nativeAmounts: new Map([['badf00d5', '100']]),
+        networkFees: new Map(),
+        ourReceiveAddresses: [],
+        memos: [],
+        tokenData: new Map()
+      }
+    ])
+    await driver.exec([{ sql: 'UPDATE tx_asset_idx SET fiat_amount = 5' }])
+
+    const tokenId = await account.currencyConfig.fakecoin.addCustomToken({
+      currencyCode: 'MINE',
+      displayName: 'My Token',
+      denominations: [{ multiplier: '10', name: 'MINE' }],
+      networkLocation: { contractAddress: '0xBADF00D5' }
+    })
+    expect(tokenId).equals('badf00d5')
+    await snooze(2 * SAVE_WAIT_MS)
+    const expectKept = async (account: EdgeAccount): Promise<void> => {
+      const { driver } = await findTestDatabase(account)
+      expect(
+        await driver.query('SELECT fiat_amount FROM tx_asset_idx')
+      ).deep.equals([{ fiat_amount: 5 }])
+      expect(
+        await driver.query(
+          `SELECT multiplier, is_custom FROM token WHERE token_id = 'badf00d5'`
+        )
+      ).deep.equals([{ multiplier: '1000', is_custom: 1 }])
+    }
+    await expectKept(account)
+    await account.logout()
+
+    // The next login writes the token again, and waits for the builtin ones:
+    const { gate, release } = createEngineGate()
+    fakePluginTestConfig.builtinTokensGate = gate
+    const next = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await snooze(2 * SAVE_WAIT_MS)
+    await expectKept(next)
+    release()
+    await next.waitForAllWallets()
+    await snooze(2 * SAVE_WAIT_MS)
+    await expectKept(next)
+    await next.logout()
   })
 
   it('emits no error on a cold or a warm login', async function () {

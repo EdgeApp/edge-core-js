@@ -93,6 +93,7 @@ export function makeAccountCacheSaver(
   function snapshot(): unknown[] {
     const { accountState, state } = input.props
     const out: unknown[] = [
+      accountState.allTokens,
       accountState.currencyWalletIds,
       accountState.customTokens,
       accountState.legacyWalletInfos,
@@ -225,16 +226,28 @@ export function makeAccountCacheSaver(
         const [pluginId, tokenId] = splitTokenKey(key)
         const token = accountState.customTokens[pluginId]?.[tokenId]
         if (token === before.customTokens.get(key)) continue
-        if (token != null) {
-          const multiplier = customTokenMultiplier(token)
-          repriced.push({ pluginId, tokenId, index: statements.length })
-          statements.push(
-            blankRepricedStatement({ pluginId, tokenId, multiplier })
-          )
+        if (token == null) {
+          statements.push(customTokenStatement(pluginId, tokenId, null))
+          next.customTokens.delete(key)
+          continue
         }
-        statements.push(customTokenStatement(pluginId, tokenId, token ?? null))
-        if (token == null) next.customTokens.delete(key)
-        else next.customTokens.set(key, token)
+        // A builtin token with the same id is the one amounts are worked out
+        // from, so wait to hear whether there is one:
+        if (
+          state.plugins.currency[pluginId] != null &&
+          accountState.builtinTokens[pluginId] == null
+        ) {
+          continue
+        }
+        const multiplier = customTokenMultiplier(
+          accountState.allTokens[pluginId]?.[tokenId] ?? token
+        )
+        repriced.push({ pluginId, tokenId, index: statements.length })
+        statements.push(
+          blankRepricedStatement({ pluginId, tokenId, multiplier }),
+          customTokenStatement(pluginId, tokenId, token, multiplier)
+        )
+        next.customTokens.set(key, token)
       }
 
       // Settings:
