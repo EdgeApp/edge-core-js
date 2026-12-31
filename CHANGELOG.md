@@ -4,6 +4,7 @@
 
 - added: `EdgeAccount.transactions`, to query and search the transactions of every wallet in an encrypted database
 - added: `EdgeCurrencyEngineOptions.txDatabase` and `EdgeCorePluginOptions.pluginDatabase`, tables for plugin state
+- added: `damageAccountDatabases` for React Native, to test database recovery. It rejects unless the native code is built with `EDGE_CORE_TESTING`
 - added: `EdgeContextOptions.temporaryDatabase`, to log in without the stored transaction database
 - added: `EdgeFakeContextOptions.device` and `sqlDriver`, to share or replace a fake device's databases
 - changed: Every login opens a transaction database, using a temporary one if the stored one cannot open

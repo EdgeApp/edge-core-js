@@ -145,6 +145,32 @@ export declare function fetchLoginMessages(
 ): Promise<EdgeLoginMessage[]>
 
 /**
+ * What `damageAccountDatabases` does to each file: write over its first 4096
+ * bytes, write over everything after them, or only look.
+ */
+export type EdgeDatabaseDamage = 'header' | 'pages' | 'check'
+
+export interface EdgeDatabaseDamageResult {
+  /** How many account databases are on this device. */
+  files: number
+
+  /** How many of them hold the damage this call writes. */
+  marked: number
+}
+
+/**
+ * React Native function for damaging the account databases on this device,
+ * so a test can check that the next login recovers.
+ *
+ * Rejects unless the app's native code was built with `EDGE_CORE_TESTING`,
+ * which is off by default. Log out first: `header` and `pages` also reject
+ * while a database has writes that are not in its file yet.
+ */
+export declare function damageAccountDatabases(
+  mode: EdgeDatabaseDamage
+): Promise<EdgeDatabaseDamageResult>
+
+/**
  * A transaction database backed by memory, for testing a plugin.
  *
  * Node only. A plugin moving onto `EdgeTxDatabase` has to be able to test
