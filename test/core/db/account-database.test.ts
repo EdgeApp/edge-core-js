@@ -1,4 +1,5 @@
 import { expect } from 'chai'
+import { makeMemoryDisklet } from 'disklet'
 import { describe, it } from 'mocha'
 
 import {
@@ -222,6 +223,7 @@ describe('account database open policy', function () {
     const deleted: string[] = []
     let remaining = opts.failures
     const io: any = {
+      disklet: makeMemoryDisklet({ '/logins/user.json': '{}' }),
       random: (bytes: number) => new Uint8Array(bytes),
       async makeSqlDriver(file: string, key: Uint8Array) {
         if (file === name && remaining > 0) {

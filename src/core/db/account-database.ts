@@ -21,6 +21,14 @@ import {
   RATE_DATABASE_NAME,
   RATE_SCHEMA
 } from './rate-cache'
+import {
+  deleteSavedEdits,
+  makeSavedEdits,
+  openSavedEdits,
+  SavedEdits,
+  SavedEditsProblem,
+  SavedEditsStore
+} from './saved-edits'
 import { restoreTxsAside } from './tx-aside'
 
 /**
@@ -83,6 +91,14 @@ export interface EdgeAccountDatabase {
    */
   changed: (refs: EdgeTxRef[]) => void
   onChanged: (f: (refs: EdgeTxRef[]) => void) => () => void
+
+  /** The metadata files that may be newer than their unsaved rows. */
+  savedEdits: SavedEdits
+  /**
+   * The same for the account's own file, in a login that cannot use it. That
+   * file still has its unsaved rows, and a later login finds them there.
+   */
+  ownSavedEdits?: SavedEdits
 
   /** Whether fiat amounts are still being filled in. */
   fiatBackfill: EdgeBackfillFlag
@@ -314,9 +330,11 @@ const logCloseError =
   }
 
 /**
- * Makes logout remove the account's file, for an account deleted from the
- * server. The file is still in use until then. If the account has logged out
- * already, the file goes now.
+ * Makes logout remove what an account deleted from the server leaves on the
+ * device: its database, and its saved edits, which are the list, what waits to
+ * join it, and its count of failures. The saved edits go even if the database
+ * cannot. All of it is still in use until then. If the account has logged out
+ * already, it goes now.
  */
 export function deleteAccountDatabaseOnLogout(
   ai: LogInput,
@@ -325,22 +343,34 @@ export function deleteAccountDatabaseOnLogout(
 ): void {
   const { io } = ai.props
 
-  async function deleteFile(): Promise<void> {
-    // By name, since a login on a temporary database still has this file:
-    const name = accountDatabaseName(accountWalletInfo.id)
-    await io.deleteSqlDatabase?.(name)
-    await clearDamageMark(io, name)
+  async function deleteFiles(close?: () => Promise<void>): Promise<void> {
+    try {
+      await close?.()
+      // By name, since a login on a temporary database still has this file:
+      const name = accountDatabaseName(accountWalletInfo.id)
+      await io.deleteSqlDatabase?.(name)
+      await clearDamageMark(io, name)
+    } finally {
+      // These go even if the database cannot be closed or deleted. That error
+      // matters more than one from here:
+      await deleteSavedEdits(savedEditsStore(io, accountWalletInfo)).catch(
+        (error: unknown) => {
+          ai.props.log.error(
+            `Cannot delete the saved edits of an account: ${String(error)}`
+          )
+        }
+      )
+    }
   }
 
   const handle = findAccountDatabase(ai, accountId)
   if (handle == null) {
-    deleteFile().catch(logCloseError(ai))
+    deleteFiles().catch(logCloseError(ai))
     return
   }
   const { close } = handle
   handle.close = async () => {
-    await close()
-    await deleteFile()
+    await deleteFiles(close)
   }
 }
 
@@ -366,6 +396,23 @@ export function accountDatabaseKey(
 ): Uint8Array {
   const { dataKey } = asEdgeStorageKeys(accountWalletInfo.keys)
   return hmacSha256(dataKey, utf8.parse('txDatabase'))
+}
+
+/**
+ * Where an account's saved edits are kept, encrypted with a key that comes
+ * from its `dataKey`.
+ */
+function savedEditsStore(
+  io: EdgeInternalIo,
+  accountWalletInfo: EdgeWalletInfo
+): SavedEditsStore {
+  const { dataKey } = asEdgeStorageKeys(accountWalletInfo.keys)
+  return {
+    dataKey: hmacSha256(dataKey, utf8.parse('savedEdits')),
+    disklet: io.disklet,
+    io,
+    path: `savedEdits/${accountDatabaseName(accountWalletInfo.id)}.json`
+  }
 }
 
 /**
@@ -480,7 +527,8 @@ export interface OpenAccountDatabaseOptions {
  *
  * 1. The account's own file. One that is damaged, or left behind by an
  *    installation whose key is gone, is deleted and recreated. So is one that
- *    an earlier login found damaged while it was in use.
+ *    an earlier login found damaged while it was in use. It stays for now if
+ *    it has unsaved edits that nothing can place, for want of the saved ones.
  * 2. A temporary file, when the real one fails for any other reason. The real
  *    one is not touched, so a passing problem costs one login its cache.
  * 3. No storage at all. Every query rejects with the original error, which is
@@ -493,18 +541,41 @@ export async function openAccountDatabase(
 ): Promise<EdgeAccountDatabase> {
   let openError: unknown
   const salvage: Salvage = { rescued: [], warnings: [] }
+  const store = savedEditsStore(io, accountWalletInfo)
+  const savedEdits = await openSavedEdits(store)
+  // Without a driver there is no file to come back to:
+  const ownSavedEdits = io.makeSqlDriver == null ? undefined : savedEdits
+
+  /** Warns that the list could not be read, whatever was opened. */
+  async function warnUnread(
+    database: EdgeAccountDatabase
+  ): Promise<EdgeAccountDatabase> {
+    // Opening the database may have read it after all:
+    const warning = await takeSavedEditsWarning(savedEdits, database.driver)
+    if (warning != null) database.openWarnings.unshift(warning)
+    return database
+  }
 
   if (opts.temporary !== true) {
     try {
-      return await openAccountFile(io, accountWalletInfo, salvage)
+      return await warnUnread(
+        await openAccountFile(io, accountWalletInfo, salvage, savedEdits)
+      )
     } catch (error: unknown) {
       openError = error
     }
   }
 
   try {
-    const database = await openTemporaryFile(io, accountWalletInfo, salvage)
-    return { ...database, openError }
+    // The rescued rows may have been saved by an earlier login like this one.
+    // The account's own list stays apart, since its file still has the rows:
+    const database = await openTemporaryFile(
+      io,
+      accountWalletInfo,
+      salvage,
+      savedEdits.copy()
+    )
+    return await warnUnread({ ...database, openError, ownSavedEdits })
   } catch (error: unknown) {
     const database = makeMissingDatabase(openError ?? error)
     database.openWarnings.push(...salvage.warnings)
@@ -513,8 +584,41 @@ export async function openAccountDatabase(
         `cannot open a temporary database either: ${String(error)}`
       )
     }
-    return database
+    return await warnUnread({ ...database, ownSavedEdits })
   }
+}
+
+/** Says what is wrong with the list, unless the log has that already. */
+export async function takeSavedEditsWarning(
+  savedEdits: SavedEdits,
+  driver: EdgeSqlDriver
+): Promise<string | undefined> {
+  const trouble = savedEdits.takeTrouble()
+  if (trouble == null) return
+  return (
+    `cannot read the saved edits: ${String(trouble.error)}` +
+    (await describeUnsavedRows(driver, trouble.problem))
+  )
+}
+
+/**
+ * Counts the unsaved edits that may be older than their files, for the log.
+ * It names none, since a user may send the log to somebody.
+ */
+async function describeUnsavedRows(
+  driver: EdgeSqlDriver,
+  problem: SavedEditsProblem
+): Promise<string> {
+  const rows = await driver
+    .query<{ count: number }>(
+      'SELECT COUNT(*) AS count FROM tx_meta WHERE file_dirty = 1'
+    )
+    .catch(() => [])
+  const count = rows[0]?.count ?? 0
+  if (count === 0) return ''
+  return problem === 'damaged'
+    ? `; unsaved edits that may replace newer ones: ${count}`
+    : `; unsaved edits that wait for it: ${count}`
 }
 
 /**
@@ -531,7 +635,8 @@ interface Salvage {
 async function openAccountFile(
   io: EdgeInternalIo,
   accountWalletInfo: EdgeWalletInfo,
-  salvage: Salvage
+  salvage: Salvage,
+  savedEdits: SavedEdits
 ): Promise<EdgeAccountDatabase> {
   const { deleteSqlDatabase } = io
   const name = accountDatabaseName(accountWalletInfo.id)
@@ -544,6 +649,7 @@ async function openAccountFile(
   try {
     const database = await openPreparedFile(io, name, key, {
       knownDamaged: await hasDamageMark(io, name),
+      savedEdits,
       async onError(driver, error) {
         if (!isDamagedDatabaseError(error)) return
         try {
@@ -564,6 +670,15 @@ async function openAccountFile(
     if (deleteSqlDatabase == null || !isDamagedDatabaseError(error)) throw error
     // The edits may be readable another time, so the file waits for that:
     if (salvageError != null) throw salvageError
+    // Some of these may have to wait for the list past the end of this login.
+    // Until then this file is the only one sure to keep them:
+    if (
+      salvage.rescued.some(row => !savedEdits.isKnown(row.wallet_id, row.txid))
+    ) {
+      throw new Error(
+        `Cannot say which rescued edits are outdated: ${String(error)}`
+      )
+    }
     warnings.unshift(
       `recreating a damaged database, with ${salvage.rescued.length} metadata ` +
         `edits rescued: ${String(error)}`
@@ -575,7 +690,10 @@ async function openAccountFile(
       warnings.push(`cannot clear the damage mark: ${String(error)}`)
     })
     const { rescued } = salvage
-    const database = await openPreparedFile(io, name, key, { rescued })
+    const database = await openPreparedFile(io, name, key, {
+      rescued,
+      savedEdits
+    })
     database.openWarnings.unshift(...warnings)
     return markDamage(io, name, database)
   }
@@ -593,7 +711,8 @@ let temporaryCount = 0
 async function openTemporaryFile(
   io: EdgeInternalIo,
   accountWalletInfo: EdgeWalletInfo,
-  salvage: Salvage
+  salvage: Salvage,
+  savedEdits: SavedEdits
 ): Promise<EdgeAccountDatabase> {
   const { deleteSqlDatabase } = io
   const { rescued, warnings } = salvage
@@ -602,7 +721,10 @@ async function openTemporaryFile(
   )}-temporary${++temporaryCount}`
 
   if (deleteSqlDatabase != null) await deleteSqlDatabase(name)
-  const database = await openPreparedFile(io, name, io.random(32), { rescued })
+  const database = await openPreparedFile(io, name, io.random(32), {
+    rescued,
+    savedEdits
+  })
   database.openWarnings.unshift(...warnings)
   const { close } = database
   database.storage = 'temporary'
@@ -635,6 +757,7 @@ function makeMissingDatabase(openError: unknown): EdgeAccountDatabase {
     reindexed: [],
     changed: notifier.changed,
     onChanged: notifier.onChanged,
+    savedEdits: makeSavedEdits(),
     fiatBackfill: makeBackfillFlag(),
     close: async () => notifier.stop()
   }
@@ -651,9 +774,12 @@ async function openPreparedFile(
     onError?: (driver: EdgeSqlDriver, error: unknown) => Promise<void>
     /** Metadata to start the database with. */
     rescued?: DirtyTxMeta[]
-  } = {}
+    /** Metadata that may be newer than the unsaved rows in the file. */
+    savedEdits: SavedEdits
+  }
 ): Promise<EdgeAccountDatabase> {
   const { makeSqlDriver } = io
+  const { savedEdits } = opts
   if (makeSqlDriver == null) throw new Error('no SQL driver')
 
   const driver = await makeSqlDriver(name, key)
@@ -681,6 +807,14 @@ async function openPreparedFile(
       openWarnings.push(`cannot undo an interrupted resync: ${String(error)}`)
     }
 
+    // When this fails, each transaction is tried again before it is edited:
+    try {
+      await savedEdits.settle(driver)
+    } catch (error: unknown) {
+      if (isDamagedDatabaseError(error)) throw error
+      openWarnings.push(`cannot drop outdated edits: ${String(error)}`)
+    }
+
     /*
      * The rate cache is shared and optional. An account that cannot open it
      * works exactly as before, minus fiat amounts -- so a failure here is
@@ -706,6 +840,7 @@ async function openPreparedFile(
       reindexed,
       changed: notifier.changed,
       onChanged: notifier.onChanged,
+      savedEdits,
       fiatBackfill: makeBackfillFlag(),
       close: async () => {
         notifier.stop()
