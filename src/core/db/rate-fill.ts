@@ -195,16 +195,21 @@ interface StoredToken {
   multiplier: string | null
 }
 
-/**
- * Saves the assets whose stored form disagrees with the plugin's, and returns
- * whether there were any.
- */
+interface ChangedTokens {
+  /** True if any row was written. */
+  saved: boolean
+  /** The transactions that lost an amount to a corrected multiplier. */
+  blanked: FillResult['changed']
+}
+
+/** Saves the assets whose stored form disagrees with the plugin's. */
 async function saveChangedTokens(
   driver: EdgeSqlDriver,
   lookup: TokenLookup,
   rows: StoredToken[]
-): Promise<boolean> {
+): Promise<ChangedTokens> {
   const tokens: EdgeTokenRow[] = []
+  const blanked: FillResult['changed'] = []
   for (const row of rows) {
     const tokenId = row.token_id === '' ? null : row.token_id
     const token = lookup(row.plugin_id, tokenId)
@@ -217,9 +222,21 @@ async function saveChangedTokens(
       continue
     }
     tokens.push({ pluginId: row.plugin_id, tokenId, ...token })
+
+    // An asset with no row yet has no amounts to lose:
+    if (row.multiplier == null || row.multiplier === token.multiplier) continue
+    const priced = await driver.query<{ wallet_id: string; txid: string }>(
+      `SELECT wallet_id, txid FROM tx_asset_idx
+        WHERE plugin_id = ? AND token_id = ?
+          AND fiat_is_user = 0 AND fiat_amount IS NOT NULL`,
+      [row.plugin_id, row.token_id]
+    )
+    for (const { wallet_id: walletId, txid } of priced) {
+      blanked.push({ walletId, txid })
+    }
   }
   await saveTokens(driver, tokens)
-  return tokens.length > 0
+  return { saved: tokens.length > 0, blanked }
 }
 
 /**
@@ -227,13 +244,12 @@ async function saveChangedTokens(
  *
  * Only those, because a plugin can list thousands of tokens and an account
  * holds a handful. A row whose multiplier disagrees with the plugin's is
- * corrected on the way, which can blank more amounts. Returns whether it wrote
- * anything.
+ * corrected on the way, which can blank more amounts.
  */
 async function registerTokens(
   driver: EdgeSqlDriver,
   lookup: TokenLookup
-): Promise<boolean> {
+): Promise<ChangedTokens> {
   const rows = await driver.query<StoredToken>(
     `SELECT DISTINCT i.plugin_id, i.token_id, t.currency_code, t.multiplier
        FROM tx_asset_idx i
@@ -255,12 +271,12 @@ async function registerTokens(
 async function correctTokens(
   driver: EdgeSqlDriver,
   lookup: TokenLookup
-): Promise<void> {
+): Promise<ChangedTokens> {
   const rows = await driver.query<StoredToken>(
     'SELECT plugin_id, token_id, multiplier FROM token'
   )
 
-  await saveChangedTokens(driver, lookup, rows)
+  return await saveChangedTokens(driver, lookup, rows)
 }
 
 export interface FillResult {
@@ -319,16 +335,29 @@ export async function fillFiatAmounts(opts: {
   const fiatCode = await readDefaultIsoFiat(driver)
   if (fiatCode == null) return { rates: 0, changed: [], complete: true }
 
+  // What to report, by transaction. An amount that a corrected multiplier
+  // blanks has changed, whether or not this pass can work it out again:
+  const changed = new Map<string, FillResult['changed'][number]>()
+  function addChanged(refs: FillResult['changed']): void {
+    for (const ref of refs) {
+      changed.set(`${ref.walletId}\u001f${ref.txid}`, ref)
+    }
+  }
+
   if (lookupToken != null && checkTokens) {
-    await correctTokens(driver, lookupToken)
+    addChanged((await correctTokens(driver, lookupToken)).blanked)
   }
 
   // Which rows are blank, so the event carries only what changed.
   let before = await readBlankAssets(driver)
-  if (before.length === 0) return { rates: 0, changed: [], complete: true }
+  if (before.length === 0) {
+    return { rates: 0, changed: [...changed.values()], complete: true }
+  }
 
-  if (lookupToken != null && (await registerTokens(driver, lookupToken))) {
-    before = await readBlankAssets(driver)
+  if (lookupToken != null) {
+    const { blanked, saved } = await registerTokens(driver, lookupToken)
+    addChanged(blanked)
+    if (saved) before = await readBlankAssets(driver)
   }
   let filled = (await materializeFiat(driver, { now })).fromRates
 
@@ -375,14 +404,13 @@ export async function fillFiatAmounts(opts: {
   // The last read of the pass, so a currency change at any point before it
   // counts as unfinished:
   if ((await readDefaultIsoFiat(driver)) !== fiatCode) complete = false
-  if (filled === 0) return { rates: rateCount, changed: [], complete }
-
-  const stillBlank = new Set(after.map(blankAssetKey))
-  const changed = new Map<string, FillResult['changed'][number]>()
-  for (const row of before) {
-    if (stillBlank.has(blankAssetKey(row))) continue
-    const { wallet_id: walletId, txid } = row
-    changed.set(`${walletId}\u001f${txid}`, { walletId, txid })
+  if (filled > 0) {
+    const stillBlank = new Set(after.map(blankAssetKey))
+    addChanged(
+      before
+        .filter(row => !stillBlank.has(blankAssetKey(row)))
+        .map(row => ({ walletId: row.wallet_id, txid: row.txid }))
+    )
   }
 
   return { rates: rateCount, changed: [...changed.values()], complete }

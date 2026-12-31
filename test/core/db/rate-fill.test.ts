@@ -591,6 +591,40 @@ describe('rate fill', function () {
     })
   })
 
+  it('reports an amount it blanks and cannot fill again', async function () {
+    await withFixture(async fixture => {
+      const lookupToken = (): { currencyCode: string; multiplier: string } => ({
+        currencyCode: 'BTC',
+        multiplier: '10000000'
+      })
+      const blankTx = { ...makeTx('tx2', NOON), walletId: 'W2' }
+      for (const checkTokens of [true, false]) {
+        await saveTokens(fixture.driver, [
+          {
+            pluginId: 'bitcoin',
+            tokenId: null,
+            currencyCode: 'BTC',
+            multiplier: '100000000'
+          }
+        ])
+        await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+        await fill(fixture, makeFakeServer())
+        await fixture.rateDriver.exec([{ sql: 'DELETE FROM fiat_rate' }])
+
+        // Without the check, it takes a blank amount to look at the asset:
+        if (!checkTokens) await saveTxs(fixture.driver, [blankTx])
+        const server = makeFakeServer({ unpriced: ['bitcoin'] })
+        const opts = { checkTokens, lookupToken }
+        const result = await fill(fixture, server, opts)
+        expect(result.changed).deep.equals([{ walletId: 'W1', txid: 'tx1' }])
+
+        // Only once, since the next pass finds nothing to correct:
+        const next = await fill(fixture, server, opts)
+        expect(next.changed).deep.equals([])
+      }
+    })
+  })
+
   it('stops asking about an asset with no rate', async function () {
     await withFixture(async fixture => {
       await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
