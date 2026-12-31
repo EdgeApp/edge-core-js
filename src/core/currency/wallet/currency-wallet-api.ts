@@ -92,7 +92,7 @@ import {
 } from './currency-wallet-files'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
 import { uniqueStrings } from './enabled-tokens'
-import { isHistoryStored } from './engine-history'
+import { isHistoryStored, noteResync } from './engine-history'
 import { getMaxSpendableInner } from './max-spend'
 import { upgradeMemos } from './upgrade-memos'
 
@@ -1014,7 +1014,7 @@ export function makeCurrencyWalletApi(
       return await engine.dumpData()
     },
     async resyncBlockchain(): Promise<void> {
-      await serializeResync(async () => {
+      const resync = serializeResync(async () => {
         const engine = await getEngine()
         const shortId = input.props.walletId.slice(0, 2)
         input.props.log.warn(`enabledTokenIds: ${shortId} resyncBlockchain`)
@@ -1061,6 +1061,8 @@ export function makeCurrencyWalletApi(
         })
         emit(out, 'transactionsRemoved', undefined)
       })
+      noteResync(queue, resync)
+      await resync
     },
 
     async split(
