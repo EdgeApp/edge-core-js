@@ -120,6 +120,15 @@ export function encrypt(
 }
 
 /**
+ * The largest ciphertext, in bytes, that `encrypt` can make from data of
+ * a particular length. The header and footer have random sizes.
+ */
+export function getMaxEncryptedSize(dataSize: number): number {
+  const paddingStart = 1 + 0x1f + 4 + dataSize + 1 + 0x1f + 32
+  return paddingStart + pkcs7(paddingStart).length
+}
+
+/**
  * Generates the pkcs7 padding data that should be appended to
  * data of a particular length.
  */
