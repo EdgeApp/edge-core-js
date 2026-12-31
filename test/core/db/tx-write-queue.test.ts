@@ -290,6 +290,42 @@ describe('transaction write queue', function () {
     queue.stop()
   })
 
+  it('leaves a write that fails during a reset or after a logout', async function () {
+    const { driver, queue, errors } = await setup()
+    const retries: number[] = []
+    txWriteQueueConfig.onRetry = delayMs => retries.push(delayMs)
+
+    // A driver whose writes fail when the test says:
+    let fail: () => void = () => {}
+    const { batch } = driver
+    driver.batch = async () =>
+      await new Promise((resolve, reject) => {
+        fail = () => reject(new Error('Disk full'))
+      })
+
+    // The reset runs as soon as the write under way is over:
+    const push = queue.push([makeTx('a')])
+    let cleared = false
+    const reset = queue.reset(async () => {
+      cleared = true
+    })
+    fail()
+    ;(await reset).finish()
+    await push
+    expect(cleared).equals(true)
+    expect(retries).deep.equals([])
+    expect(errors).deep.equals([])
+
+    queue.push([makeTx('b')]).catch(() => {})
+    queue.stop()
+    fail()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(retries).deep.equals([])
+    expect(errors).deep.equals([])
+    driver.batch = batch
+    await driver.close()
+  })
+
   it('fails a reset that logout overtakes', async function () {
     const { driver, queue } = await setup()
     await driver.exec([{ sql: 'SELECT 1', params: [] }])
