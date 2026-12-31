@@ -186,6 +186,42 @@ export type TokenLookup = (
   tokenId: string | null
 ) => Omit<EdgeTokenRow, 'pluginId' | 'tokenId'> | undefined
 
+/** What the `token` table has for an asset, with nulls if it has no row. */
+interface StoredToken {
+  plugin_id: string
+  token_id: string
+  /** Left out when only the multiplier is to be compared. */
+  currency_code?: string | null
+  multiplier: string | null
+}
+
+/**
+ * Saves the assets whose stored form disagrees with the plugin's, and returns
+ * whether there were any.
+ */
+async function saveChangedTokens(
+  driver: EdgeSqlDriver,
+  lookup: TokenLookup,
+  rows: StoredToken[]
+): Promise<boolean> {
+  const tokens: EdgeTokenRow[] = []
+  for (const row of rows) {
+    const tokenId = row.token_id === '' ? null : row.token_id
+    const token = lookup(row.plugin_id, tokenId)
+    if (token == null) continue
+    const { currency_code: currencyCode = token.currencyCode } = row
+    if (
+      token.currencyCode === currencyCode &&
+      token.multiplier === row.multiplier
+    ) {
+      continue
+    }
+    tokens.push({ pluginId: row.plugin_id, tokenId, ...token })
+  }
+  await saveTokens(driver, tokens)
+  return tokens.length > 0
+}
+
 /**
  * Registers the assets that blank amounts are waiting on.
  *
@@ -198,12 +234,7 @@ async function registerTokens(
   driver: EdgeSqlDriver,
   lookup: TokenLookup
 ): Promise<boolean> {
-  const rows = await driver.query<{
-    plugin_id: string
-    token_id: string
-    currency_code: string | null
-    multiplier: string | null
-  }>(
+  const rows = await driver.query<StoredToken>(
     `SELECT DISTINCT i.plugin_id, i.token_id, t.currency_code, t.multiplier
        FROM tx_asset_idx i
        LEFT JOIN token t
@@ -211,21 +242,7 @@ async function registerTokens(
       WHERE ${FILLABLE} AND i.plugin_id IS NOT NULL`
   )
 
-  const tokens: EdgeTokenRow[] = []
-  for (const row of rows) {
-    const tokenId = row.token_id === '' ? null : row.token_id
-    const token = lookup(row.plugin_id, tokenId)
-    if (token == null) continue
-    if (
-      token.currencyCode === row.currency_code &&
-      token.multiplier === row.multiplier
-    ) {
-      continue
-    }
-    tokens.push({ pluginId: row.plugin_id, tokenId, ...token })
-  }
-  await saveTokens(driver, tokens)
-  return tokens.length > 0
+  return await saveChangedTokens(driver, lookup, rows)
 }
 
 /**
@@ -239,20 +256,11 @@ async function correctTokens(
   driver: EdgeSqlDriver,
   lookup: TokenLookup
 ): Promise<void> {
-  const rows = await driver.query<{
-    plugin_id: string
-    token_id: string
-    multiplier: string
-  }>('SELECT plugin_id, token_id, multiplier FROM token')
+  const rows = await driver.query<StoredToken>(
+    'SELECT plugin_id, token_id, multiplier FROM token'
+  )
 
-  const tokens: EdgeTokenRow[] = []
-  for (const row of rows) {
-    const tokenId = row.token_id === '' ? null : row.token_id
-    const token = lookup(row.plugin_id, tokenId)
-    if (token == null || token.multiplier === row.multiplier) continue
-    tokens.push({ pluginId: row.plugin_id, tokenId, ...token })
-  }
-  await saveTokens(driver, tokens)
+  await saveChangedTokens(driver, lookup, rows)
 }
 
 export interface FillResult {
