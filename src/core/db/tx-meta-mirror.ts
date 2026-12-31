@@ -36,6 +36,8 @@ interface MirrorProgress {
   missed: boolean
   /** The newest repo version whose changes have been copied. */
   hash?: string
+  /** The repo version the wallet row holds, once it is known. */
+  storedHash?: string | null
 }
 
 // Keyed by the open database, so each login starts over:
@@ -53,6 +55,20 @@ function getMirrorProgress(
   return out
 }
 
+/** Writes a repo version to the wallet row, unless it is already there. */
+async function storeHash(
+  input: CurrencyWalletInput,
+  driver: EdgeSqlDriver,
+  hash: string
+): Promise<void> {
+  const { walletId } = input.props
+  const { pluginId } = input.props.walletState
+  const progress = getMirrorProgress(driver, walletId)
+  if (progress.storedHash === hash) return
+  await upsertWalletRow(driver, walletId, { pluginId, metaHash: hash })
+  progress.storedHash = hash
+}
+
 /**
  * Notes whether the changes a sync brought have been copied.
  *
@@ -66,7 +82,7 @@ export async function saveSyncedHash(
   copied: boolean
 ): Promise<void> {
   const { walletId } = input.props
-  const { accountId, pluginId } = input.props.walletState
+  const { accountId } = input.props.walletState
   const database = findAccountDatabase(input, accountId)
   if (database == null) return
 
@@ -74,12 +90,7 @@ export async function saveSyncedHash(
   if (!copied) progress.missed = true
   if (progress.missed) return
   progress.hash = hash
-  if (progress.mirrored) {
-    await upsertWalletRow(database.driver, walletId, {
-      pluginId,
-      metaHash: hash
-    })
-  }
+  if (progress.mirrored) await storeHash(input, database.driver, hash)
 }
 
 /** Copies every file, unless the rows already match `hash`. */
@@ -91,7 +102,7 @@ export async function mirrorAllTxMeta(
   reportMetadata: (txids: string[]) => void
 ): Promise<void> {
   const { walletId } = input.props
-  const { accountId, pluginId } = input.props.walletState
+  const { accountId } = input.props.walletState
   const { driver } = getAccountDatabase(input, accountId)
 
   // A wallet with no row yet has never been mirrored either:
@@ -99,21 +110,19 @@ export async function mirrorAllTxMeta(
     'SELECT meta_hash FROM wallet WHERE wallet_id = ?',
     [walletId]
   )
+  const progress = getMirrorProgress(driver, walletId)
+  progress.storedHash = rows[0]?.meta_hash
   if (
-    rows[0]?.meta_hash !== hash &&
+    progress.storedHash !== hash &&
     !(await copyFiles(input, reportMetadata))
   ) {
     return
   }
 
   // Syncs that finished in the meantime have been copied too:
-  const progress = getMirrorProgress(driver, walletId)
   if (progress.missed) return
   progress.mirrored = true
-  await upsertWalletRow(driver, walletId, {
-    pluginId,
-    metaHash: progress.hash ?? hash
-  })
+  await storeHash(input, driver, progress.hash ?? hash)
 }
 
 /** Returns true if every file reached its row. */
