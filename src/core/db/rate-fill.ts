@@ -3,7 +3,6 @@ import { EdgeSqlDriver } from './db-driver'
 import {
   EdgeTokenRow,
   materializeFiat,
-  MaterializeResult,
   readDefaultIsoFiat,
   saveTokens,
   toleranceSql
@@ -24,6 +23,15 @@ import {
  * amount is usually there. Reading never fills anything: a query returns a
  * row with no amount as blank, and neither waits nor fetches.
  */
+
+/**
+ * The rows of `tx_asset_idx i` that a rate could still fill.
+ *
+ * An asset that only paid a fee has no amount to price. Its row stays blank
+ * for good, so counting it would mean no pass ever finds the work done.
+ */
+const FILLABLE = `i.fiat_amount IS NULL AND i.fiat_is_user = 0
+        AND i.native_amount_key IS NOT NULL`
 
 /** How many asset-and-time pairs one pass asks the server about. */
 const GAP_LIMIT = 500
@@ -78,7 +86,7 @@ export async function findRateGaps(
         AND r.fiat_code = ?1
         AND r.bucket BETWEEN i.effective_date - (${tolerance})
                          AND i.effective_date + (${tolerance})
-      WHERE i.fiat_amount IS NULL AND i.fiat_is_user = 0`,
+      WHERE ${FILLABLE}`,
     [fiatCode]
   )
   const covered = new Set(coveredRows.map(blankRowKey))
@@ -111,7 +119,7 @@ export async function findRateGaps(
       `SELECT DISTINCT i.plugin_id, i.token_id, i.effective_date
          FROM tx_asset_idx i
          JOIN token t ON t.plugin_id = i.plugin_id AND t.token_id = i.token_id
-        WHERE i.fiat_amount IS NULL AND i.fiat_is_user = 0
+        WHERE ${FILLABLE}
           ${
             last == null
               ? ''
@@ -200,7 +208,7 @@ async function registerTokens(
        FROM tx_asset_idx i
        LEFT JOIN token t
          ON t.plugin_id = i.plugin_id AND t.token_id = i.token_id
-      WHERE i.fiat_amount IS NULL AND i.plugin_id IS NOT NULL`
+      WHERE ${FILLABLE} AND i.plugin_id IS NOT NULL`
   )
 
   const tokens: EdgeTokenRow[] = []
@@ -278,7 +286,7 @@ export async function fillFiatAmounts(opts: {
   if (lookupToken != null && (await registerTokens(driver, lookupToken))) {
     before = await readBlankAssets(driver)
   }
-  let filled = countFilled(await materializeFiat(driver, { now }))
+  let filled = (await materializeFiat(driver, { now })).fromRates
 
   let complete = true
   let rateCount = 0
@@ -313,7 +321,7 @@ export async function fillFiatAmounts(opts: {
       await saveRates(rateDriver, rates)
       // Whatever arrived during the fetch gets an amount too:
       before = [...before, ...(await readBlankAssets(driver))]
-      filled += countFilled(await materializeFiat(driver, { now }))
+      filled += (await materializeFiat(driver, { now })).fromRates
     }
   }
 
@@ -336,10 +344,6 @@ export async function fillFiatAmounts(opts: {
   return { rates: rateCount, changed: [...changed.values()], complete }
 }
 
-function countFilled(result: MaterializeResult): number {
-  return result.fromUser + result.fromRates
-}
-
 interface BlankAsset {
   wallet_id: string
   txid: string
@@ -352,7 +356,7 @@ function blankAssetKey(row: BlankAsset): string {
 
 async function readBlankAssets(driver: EdgeSqlDriver): Promise<BlankAsset[]> {
   return await driver.query<BlankAsset>(
-    `SELECT wallet_id, txid, token_id FROM tx_asset_idx
-      WHERE fiat_amount IS NULL AND fiat_is_user = 0`
+    `SELECT wallet_id, txid, token_id FROM tx_asset_idx i
+      WHERE ${FILLABLE}`
   )
 }

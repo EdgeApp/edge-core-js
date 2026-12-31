@@ -300,12 +300,48 @@ describe('rate fill', function () {
       // Nothing is left that a rate could fill:
       expect(
         await materializeFiat(fixture.driver, { now: NOON + 365 * DAY })
-      ).deep.equals({ fromUser: 0, fromRates: 0 })
+      ).deep.equals({ fromRates: 0 })
     } finally {
       await fixture.driver.close()
       await fixture.rateDriver.close()
       fixture.close()
     }
+  })
+
+  it('is done once only fees are left without an amount', async function () {
+    await withFixture(async fixture => {
+      const token = { currencyCode: 'TOKEN', multiplier: '100' }
+      await saveTokens(fixture.driver, [
+        { pluginId: 'bitcoin', tokenId: 'token', ...token }
+      ])
+      await saveTxs(fixture.driver, [
+        {
+          ...makeTx('tx1', NOON),
+          nativeAmounts: new Map([['token', '-100']]),
+          networkFees: new Map([[null, '10']])
+        }
+      ])
+      const server = makeFakeServer()
+      await fill(fixture, server)
+      // Nor is there a rate to ask for that only the fee would use:
+      expect(server.assets).equals(1)
+
+      const queries: string[] = []
+      const driver: EdgeSqlDriver = {
+        ...fixture.driver,
+        async exec() {
+          throw new Error('Nothing to write')
+        },
+        async query(sql: string, params?: any): Promise<any> {
+          queries.push(sql)
+          return await fixture.driver.query(sql, params)
+        }
+      }
+      const result = await fill({ ...fixture, driver }, server)
+      expect(result).deep.equals({ rates: 0, changed: [], complete: true })
+      // The currency, and what is blank:
+      expect(queries.length).equals(2)
+    })
   })
 
   it('gives up on a server that never answers', async function () {

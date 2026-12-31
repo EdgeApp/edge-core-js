@@ -148,7 +148,7 @@ describe('fiat materialization', function () {
 
       // Writing the metadata is enough, with nothing left to fill in:
       const result = await materializeFiat(driver, { now: NOON })
-      expect(result).deep.equals({ fromUser: 0, fromRates: 0 })
+      expect(result).deep.equals({ fromRates: 0 })
       expect(await fiat(driver)).deep.equals([
         { fiat_amount: 99999, fiat_is_user: 1 }
       ])
@@ -265,14 +265,13 @@ describe('fiat materialization', function () {
       await writeDefaultIsoFiat(driver, 'iso:USD')
       await saveTxs(driver, [makeTx()])
 
-      // The user picks another currency right after the first statement:
+      // The user picks another currency right before the statement runs:
       let calls = 0
       const racing: EdgeSqlDriver = {
         ...driver,
         async exec(statements) {
-          const out = await driver.exec(statements)
           if (++calls === 1) await writeDefaultIsoFiat(driver, 'iso:EUR')
-          return out
+          return await driver.exec(statements)
         }
       }
       await materializeFiat(racing, { now: NOON })
@@ -310,7 +309,7 @@ describe('fiat materialization', function () {
       // a deliberate annotation, and would eventually clobber the user's own
       // number. Run it again and nothing moves.
       const again = await materializeFiat(driver, { now: NOON })
-      expect(again).deep.equals({ fromUser: 0, fromRates: 0 })
+      expect(again).deep.equals({ fromRates: 0 })
       expect(await fiat(driver)).deep.equals([
         { fiat_amount: 99999, fiat_is_user: 1 }
       ])
@@ -433,6 +432,48 @@ describe('fiat materialization', function () {
     }
   })
 
+  it('puts back what the user typed in the new currency', async function () {
+    const { driver, path } = await setup()
+    try {
+      await writeDefaultIsoFiat(driver, 'iso:USD')
+      // A token transfer, whose fee is the only thing the chain's own asset
+      // has, and which no lookup would ever visit:
+      await saveTxs(driver, [
+        makeTx({
+          nativeAmounts: new Map([['abc', '5']]),
+          networkFees: new Map([[null, '10']])
+        })
+      ])
+      await saveTxMetas(driver, 'W1', { BTC: '' }, [
+        {
+          txid: 'tx1',
+          file: asTransactionFile({
+            txid: 'tx1',
+            internal: false,
+            creationDate: NOON,
+            currencies: {},
+            tokens: {
+              '': {
+                metadata: { exchangeAmount: { 'iso:EUR': 7, 'iso:USD': 8 } }
+              }
+            }
+          })
+        }
+      ])
+      const blank = { fiat_amount: null, fiat_is_user: 0 }
+      await writeDefaultIsoFiat(driver, 'iso:EUR')
+      expect(await fiat(driver)).deep.members([
+        { fiat_amount: 7, fiat_is_user: 1 },
+        blank
+      ])
+      await writeDefaultIsoFiat(driver, 'iso:GBP')
+      expect(await fiat(driver)).deep.members([blank, blank])
+    } finally {
+      await driver.close()
+      rmSync(path, { force: true, recursive: true })
+    }
+  })
+
   it('ends on the last currency asked for', async function () {
     const { driver, path } = await setup()
     try {
@@ -474,7 +515,6 @@ describe('fiat materialization', function () {
       // Not an error: an account with no fiat currency chosen has no correct
       // amount to show.
       expect(await materializeFiat(driver, { now: NOON })).deep.equals({
-        fromUser: 0,
         fromRates: 0
       })
     } finally {
