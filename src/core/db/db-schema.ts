@@ -43,6 +43,10 @@ CREATE TABLE tx_chain (
   PRIMARY KEY (wallet_id, txid)
 );
 
+-- An engine asks for its unsettled transactions at every start, and without
+-- this the answer means parsing every document the wallet has.
+CREATE INDEX tx_chain_height_idx ON tx_chain (wallet_id, block_height);
+
 -- The rows of a wallet whose engine is starting over, until it has.
 --
 -- Empty except during a resync. Rows found here when the file opens belong to
