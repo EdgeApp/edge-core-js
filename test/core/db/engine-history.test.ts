@@ -144,7 +144,9 @@ describe('engine history', function () {
     fakePluginTestConfig.getTransactionsGate = undefined
     fakePluginTestConfig.onEngineCallbacks = undefined
     fakePluginTestConfig.onEngineOptions = undefined
+    fakePluginTestConfig.onGetTransactions = undefined
     fakePluginTestConfig.onResync = undefined
+    fakePluginTestConfig.resyncHistory = undefined
     engineHistoryConfig.firstRetryMs = 1000
     txWriteQueueConfig.beforeSave = undefined
     txWriteQueueConfig.firstRetryMs = 1000
@@ -521,6 +523,78 @@ describe('engine history', function () {
       await account.logout()
     }
   })
+
+  for (const refuses of [false, true]) {
+    const outcome = refuses ? 'the engine refuses' : 'works'
+    it(`asks again after a resync during its write that ${outcome}`, async function () {
+      this.timeout(15000)
+      const list = createEngineGate()
+      const write = createEngineGate()
+      fakePluginTestConfig.getTransactionsGate = list.gate
+      const tokenId = 'badf00d5'
+      fakePluginTestConfig.engineHistory = [
+        { txid: 'old1', nativeAmount: '10', tokenId }
+      ]
+      fakePluginTestConfig.resyncHistory = [
+        { txid: 'new1', nativeAmount: '25', tokenId }
+      ]
+      const asked = new Map<string, number>()
+      const countAsked = (): number => asked.get(wallet.id) ?? 0
+      fakePluginTestConfig.onGetTransactions = walletId => {
+        asked.set(walletId, (asked.get(walletId) ?? 0) + 1)
+      }
+      let resyncing = false
+      const world = await makeFakeEdgeWorld([fakeUser], {
+        onLog(event) {
+          if (event.message.includes('resyncBlockchain')) resyncing = true
+        }
+      })
+      const { account, wallet } = await login(world, 'phone')
+      try {
+        // The engine starts during the first import, which makes for a second.
+        // After that, only a new token does, so nothing else can ask again:
+        expect(await peek(wallet)).equals('waiting')
+        expect(countAsked()).equals(1)
+        list.release()
+        await waitFor(() => countAsked() === 2, 'the second import')
+
+        // The import of a new token waits for its list to be written:
+        const { driver } = await findTestDatabase(account)
+        const { batch } = driver
+        let writing = false
+        driver.batch = async statements => {
+          const isImport = statements.some(
+            ({ params, sql }) =>
+              sql.includes('INTO tx_chain') &&
+              Array.isArray(params) &&
+              params[0] === wallet.id
+          )
+          if (isImport && !writing) {
+            writing = true
+            await write.gate
+          }
+          return await batch(statements)
+        }
+        await wallet.changeEnabledTokenIds([tokenId])
+        await waitFor(() => writing, 'the write')
+        expect(countAsked()).equals(3)
+        fakePluginTestConfig.onResync = async () => {
+          if (refuses) throw new Error('Refused')
+        }
+        const resync = wallet.resyncBlockchain().then(() => 'done', String)
+        await waitFor(() => resyncing, 'the resync')
+        write.release()
+        expect(await resync).includes(refuses ? 'Refused' : 'done')
+
+        await waitForTxids(wallet, [refuses ? 'old1' : 'new1'], tokenId)
+        expect(countAsked()).equals(4)
+      } finally {
+        list.release()
+        write.release()
+        await account.logout()
+      }
+    })
+  }
 
   it('keeps a live report over the older list', async function () {
     this.timeout(15000)

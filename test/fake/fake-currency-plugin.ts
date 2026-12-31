@@ -139,11 +139,18 @@ export interface FakePluginTestConfig {
 
   /** If set, asking an engine for its transactions fails, for one or all. */
   failGetTransactions?: boolean | { tokenId: EdgeTokenId }
+
+  /** If set, told each time an engine is asked for its transactions. */
+  onGetTransactions?: (walletId: string) => void
+
   /** Makes engines refuse to resync. */
   failResync?: boolean
 
   /** If set, runs as an engine starts to resync, and may throw or wait. */
   onResync?: () => Promise<void>
+
+  /** If set, what engines hold after a resync, and never report. */
+  resyncHistory?: Array<Partial<EdgeTransaction> & { txid: string }>
 
   /** If set, the height an engine answers with but never reports. */
   engineHeight?: number
@@ -173,8 +180,10 @@ export const fakePluginTestConfig: FakePluginTestConfig = {
   engineHistory: undefined,
   getTransactionsGate: undefined,
   failGetTransactions: undefined,
+  onGetTransactions: undefined,
   failResync: undefined,
   onResync: undefined,
+  resyncHistory: undefined,
   engineHeight: undefined,
   onBroadcast: undefined
 }
@@ -420,6 +429,9 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     }
     await fakePluginTestConfig.onResync?.()
     this.state.txs = {}
+    for (const tx of fakePluginTestConfig.resyncHistory ?? []) {
+      this.state.txs[tx.txid] = this.makeTx(tx)
+    }
   }
 
   async dumpData(): Promise<EdgeDataDump> {
@@ -451,6 +463,7 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
     opts: EdgeGetTransactionsOptions
   ): Promise<EdgeTransaction[]> {
     const { failGetTransactions } = fakePluginTestConfig
+    fakePluginTestConfig.onGetTransactions?.(this.walletId)
     if (
       failGetTransactions === true ||
       (typeof failGetTransactions === 'object' &&
