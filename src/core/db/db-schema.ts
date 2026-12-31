@@ -15,11 +15,19 @@
  */
 
 /**
- * Bumped whenever anything below changes.
+ * Bumped whenever the shape of a table, view or trigger below changes.
  *
- * There is no migration path and there does not need to be one: every table
- * here is rebuildable, so a version mismatch drops the schema and recreates
- * it rather than trying to move data that can be reconstructed.
+ * There is no migration path and there does not need to be one: a version
+ * mismatch drops the schema and recreates it, rather than trying to move data
+ * that can be reconstructed. The one thing that cannot be is a `tx_meta` row
+ * marked `fileDirty`, whose edit never reached the sync repo, so
+ * `prepareDatabase` carries those across.
+ *
+ * A change to how a derived table is computed, in `reindexAssets` or
+ * `reindexSearch`, has versions of its own in `db-index.ts`. Those rebuild the
+ * rows from local data, where bumping this costs every wallet a network
+ * resync. They do not replace the triggers, though: a device keeps the ones
+ * its schema was created with, and they hold a copy of the same SQL.
  */
 export const SCHEMA_VERSION = 6
 
