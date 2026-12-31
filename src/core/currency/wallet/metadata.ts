@@ -48,13 +48,37 @@ export function mergeMetadata(
 /** What the name of an edited fiat amount starts with. The code follows. */
 export const EXCHANGE_AMOUNT_FIELD = 'exchangeAmount.'
 
+type SimpleField = Exclude<keyof EdgeMetadata, 'exchangeAmount'>
+
+/**
+ * Every metadata field with one plain value. The type makes this complete, so
+ * a new field cannot be left out of an unsaved edit.
+ */
+const simpleFields: { [field in SimpleField]-?: true } = {
+  bizId: true,
+  category: true,
+  name: true,
+  notes: true
+}
+const simpleFieldNames = Object.keys(simpleFields) as SimpleField[]
+
+/** Copies one plain field, and says whether `field` names one. */
+export function copySimpleField(
+  to: EdgeMetadata,
+  from: EdgeMetadata,
+  field: string
+): boolean {
+  const name = simpleFieldNames.find(name => name === field)
+  if (name == null) return false
+  Object.assign(to, { [name]: from[name] })
+  return true
+}
+
 /** Names the fields a change sets or clears. */
 export function listMetadataFields(change: EdgeMetadataChange = {}): string[] {
-  const { exchangeAmount = {}, ...simple } = change
+  const { exchangeAmount = {} } = change
   return [
-    ...Object.entries(simple)
-      .filter(([, value]) => value !== undefined)
-      .map(([field]) => field),
+    ...simpleFieldNames.filter(name => change[name] !== undefined),
     ...Object.entries(exchangeAmount)
       .filter(([, amount]) => amount !== undefined)
       .map(([fiatCode]) => `${EXCHANGE_AMOUNT_FIELD}${fiatCode}`)

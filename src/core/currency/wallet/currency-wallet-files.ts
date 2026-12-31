@@ -59,6 +59,7 @@ import { CurrencyWalletInput } from './currency-wallet-pixie'
 import { MergedTransaction, TxFileNames } from './currency-wallet-reducer'
 import { currencyCodesToTokenIds, uniqueStrings } from './enabled-tokens'
 import {
+  copySimpleField,
   EXCHANGE_AMOUNT_FIELD,
   listMetadataFields,
   mergeMetadata
@@ -665,11 +666,8 @@ function copyAssetFields(
   const out: TransactionAsset = { ...synced, metadata }
 
   for (const field of fields) {
+    if (copySimpleField(metadata, from, field)) continue
     if (field === 'assetAction') out.assetAction = edited.assetAction
-    else if (field === 'bizId') metadata.bizId = from.bizId
-    else if (field === 'category') metadata.category = from.category
-    else if (field === 'name') metadata.name = from.name
-    else if (field === 'notes') metadata.notes = from.notes
     else if (field.startsWith(EXCHANGE_AMOUNT_FIELD)) {
       const fiatCode = field.slice(EXCHANGE_AMOUNT_FIELD.length)
       const amount = from.exchangeAmount?.[fiatCode]
