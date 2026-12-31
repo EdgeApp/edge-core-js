@@ -975,6 +975,40 @@ describe('engine history', function () {
     }
   })
 
+  it('does not call one asset stored when another has no answer either', async function () {
+    this.timeout(15000)
+    engineHistoryConfig.firstRetryMs = 20
+    txWriteQueueConfig.firstRetryMs = 20
+    fakePluginTestConfig.engineHistory = [
+      { txid: 'old1', nativeAmount: '10' },
+      { txid: 'old2', nativeAmount: '5', tokenId: 'badf00d5' }
+    ]
+    fakePluginTestConfig.failGetTransactions = true
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, wallet } = await login(world, 'phone')
+    try {
+      await wallet.changeEnabledTokenIds(['badf00d5'])
+
+      // The engine answers for one asset, which cannot be written:
+      let failures = 0
+      txWriteQueueConfig.beforeSave = () => {
+        ++failures
+        throw new Error('Disk is full')
+      }
+      fakePluginTestConfig.failGetTransactions = { tokenId: 'badf00d5' }
+      await waitFor(() => failures > 2, 'the failing write')
+      expect(await peek(wallet)).includes('cannot list its transactions')
+
+      txWriteQueueConfig.beforeSave = undefined
+      await waitFor(
+        async () => (await peek(wallet)) === 'old1',
+        'the stored history'
+      )
+    } finally {
+      await account.logout()
+    }
+  })
+
   it('stores a confirmation whose report was lost', async function () {
     this.timeout(15000)
     fakePluginTestConfig.engineHistory = [{ txid: 'old1', nativeAmount: '10' }]
