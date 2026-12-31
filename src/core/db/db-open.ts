@@ -1,4 +1,8 @@
-import { EdgeSqlDriver, EdgeSqlStatement } from './db-driver'
+import {
+  EdgeSqlDriver,
+  EdgeSqlStatement,
+  isDamagedDatabaseError
+} from './db-driver'
 import { derivedTables } from './db-index'
 import { SCHEMA_VERSION, schemaStatements } from './db-schema'
 import { RATE_DATABASE_NAME } from './rate-cache'
@@ -46,6 +50,87 @@ export async function readDirtyTxMetaRows(
     `SELECT wallet_id, txid, json(doc) AS doc FROM tx_meta
       WHERE doc ->> '$.fileDirty' = 1`
   )
+}
+
+/** How many reads may fail before a salvage settles for what it has. */
+const MAX_FAILED_READS = 5000
+
+/** Stands in for the last row's id when nothing readable says what it is. */
+const FALLBACK_LAST_ROW = 2 ** 31
+
+export interface SalvagedTxMeta {
+  rows: DirtyTxMeta[]
+  /** Why some of the table was left behind, if any of it was. */
+  lost?: unknown
+}
+
+/**
+ * Reads the same edits out of a damaged file, as far as it can be read.
+ *
+ * One damaged page fails any statement that touches it, so a table that will
+ * not read whole is read in halves, and those in halves again, until what
+ * fails is a single row. Only damage is worked around like this. Any other
+ * failure says nothing about the rows, so it is thrown.
+ */
+export async function salvageDirtyTxMetaRows(
+  driver: EdgeSqlDriver
+): Promise<SalvagedTxMeta> {
+  try {
+    return { rows: await readDirtyTxMetaRows(driver) }
+  } catch (error: unknown) {
+    if (!isUnreadableError(error)) throw error
+  }
+
+  const rows: DirtyTxMeta[] = []
+  let lost: unknown
+  let failures = 0
+  // The lowest rows are on top, so they come out first:
+  const ranges: Array<[number, number]> = [[1, await readLastMetaRow(driver)]]
+  while (failures < MAX_FAILED_READS) {
+    const range = ranges.pop()
+    if (range == null) break
+    const [first, last] = range
+    try {
+      rows.push(
+        ...(await driver.query<DirtyTxMeta>(
+          `SELECT wallet_id, txid, json(doc) AS doc FROM tx_meta
+            WHERE rowid BETWEEN ? AND ? AND doc ->> '$.fileDirty' = 1`,
+          [first, last]
+        ))
+      )
+    } catch (error: unknown) {
+      if (!isUnreadableError(error)) throw error
+      lost = error
+      ++failures
+      if (first >= last) continue
+      const middle = Math.floor((first + last) / 2)
+      ranges.push([middle + 1, last], [first, middle])
+    }
+  }
+  return { rows, lost }
+}
+
+/** True when a row cannot be read now, and never will be. */
+function isUnreadableError(error: unknown): boolean {
+  return isDamagedDatabaseError(error) || /malformed JSON/i.test(String(error))
+}
+
+/** The highest `tx_meta` row id, from whichever tree can still say. */
+async function readLastMetaRow(driver: EdgeSqlDriver): Promise<number> {
+  for (const source of [
+    'tx_meta NOT INDEXED',
+    'tx_meta INDEXED BY sqlite_autoindex_tx_meta_1'
+  ]) {
+    try {
+      const rows = await driver.query<{ last: number | null }>(
+        `SELECT max(rowid) AS last FROM ${source}`
+      )
+      return rows[0]?.last ?? 0
+    } catch (error: unknown) {
+      if (!isUnreadableError(error)) throw error
+    }
+  }
+  return FALLBACK_LAST_ROW
 }
 
 /**

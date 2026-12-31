@@ -7,10 +7,13 @@ import { asEdgeStorageKeys } from '../login/storage-keys'
 import {
   EdgeInternalIo,
   EdgeSqlDriver,
+  EdgeSqlScope,
+  EdgeSqlStatement,
+  EdgeSqlValue,
   isDamagedDatabaseError
 } from './db-driver'
 import { reindexStale } from './db-index'
-import { DirtyTxMeta, prepareDatabase, readDirtyTxMetaRows } from './db-open'
+import { DirtyTxMeta, prepareDatabase, salvageDirtyTxMetaRows } from './db-open'
 import { readDefaultIsoFiat } from './fiat-materialize'
 import {
   EdgeRateCache,
@@ -324,7 +327,9 @@ export function deleteAccountDatabaseOnLogout(
   handle.close = async () => {
     await close()
     // By name, since a login on a temporary database still has this file:
-    await io.deleteSqlDatabase?.(accountDatabaseName(accountWalletInfo.id))
+    const name = accountDatabaseName(accountWalletInfo.id)
+    await io.deleteSqlDatabase?.(name)
+    await clearDamageMark(io, name)
   }
 }
 
@@ -352,6 +357,104 @@ export function accountDatabaseKey(
   return hmacSha256(dataKey, utf8.parse('txDatabase'))
 }
 
+/**
+ * Where a login leaves word that an account's file turned out to be damaged.
+ *
+ * Opening a file reads only its first few pages, so damage further in shows
+ * up once a query reaches it, when the file is in use and cannot be replaced.
+ * The mark sends the next login down the path that rebuilds it. It is outside
+ * the database because a damaged file cannot be trusted to keep it.
+ */
+const damageMarkPath = (name: string): string => `damagedDatabases/${name}.txt`
+
+async function hasDamageMark(
+  io: EdgeInternalIo,
+  name: string
+): Promise<boolean> {
+  try {
+    await io.disklet.getText(damageMarkPath(name))
+    return true
+  } catch (error: unknown) {
+    return false
+  }
+}
+
+async function clearDamageMark(
+  io: EdgeInternalIo,
+  name: string
+): Promise<void> {
+  if (!(await hasDamageMark(io, name))) return
+  await io.disklet.delete(damageMarkPath(name))
+}
+
+/** Marks the account's file for a rebuild once a statement meets damage. */
+function markDamage(
+  io: EdgeInternalIo,
+  name: string,
+  database: EdgeAccountDatabase
+): EdgeAccountDatabase {
+  const { close, driver } = database
+  let marking: Promise<void> | undefined
+
+  function check(error: unknown, statements: EdgeSqlStatement[]): void {
+    if (marking != null || !isDamagedDatabaseError(error)) return
+    // The attached rate cache is another file, which has its own recovery:
+    if (statements.some(({ sql }) => sql.includes(`${RATE_SCHEMA}.`))) return
+    marking = io.disklet
+      .setText(damageMarkPath(name), new Date().toISOString())
+      .then(
+        () => {},
+        () => {
+          // The next statement to meet the damage tries again:
+          marking = undefined
+        }
+      )
+  }
+
+  async function watch<T>(
+    statements: EdgeSqlStatement[],
+    run: () => Promise<T>
+  ): Promise<T> {
+    try {
+      return await run()
+    } catch (error: unknown) {
+      check(error, statements)
+      throw error
+    }
+  }
+
+  return {
+    ...database,
+    driver: {
+      ...driver,
+      batch: async statements =>
+        await watch(statements, async () => await driver.batch(statements)),
+      exec: async statements =>
+        await watch(statements, async () => await driver.exec(statements)),
+      async query<T>(sql: string, params?: EdgeSqlValue[]): Promise<T[]> {
+        return await watch(
+          [{ sql }],
+          async () => await driver.query<T>(sql, params)
+        )
+      },
+      async queryScoped<T>(
+        scope: EdgeSqlScope,
+        sql: string,
+        params?: EdgeSqlValue[]
+      ): Promise<T[]> {
+        return await watch(
+          [{ sql }],
+          async () => await driver.queryScoped<T>(scope, sql, params)
+        )
+      }
+    },
+    async close() {
+      await close()
+      await marking
+    }
+  }
+}
+
 export interface OpenAccountDatabaseOptions {
   /** Leaves the account's file alone and uses a temporary one instead. */
   temporary?: boolean
@@ -365,7 +468,8 @@ export interface OpenAccountDatabaseOptions {
  * order:
  *
  * 1. The account's own file. One that is damaged, or left behind by an
- *    installation whose key is gone, is deleted and recreated.
+ *    installation whose key is gone, is deleted and recreated. So is one that
+ *    an earlier login found damaged while it was in use.
  * 2. A temporary file, when the real one fails for any other reason. The real
  *    one is not touched, so a passing problem costs one login its cache.
  * 3. No storage at all. Every query rejects with the original error, which is
@@ -425,28 +529,44 @@ async function openAccountFile(
   // Metadata edits that never reached the sync repo exist only in this file,
   // so whatever is still readable follows the user into the new one:
   const { warnings } = salvage
+  let salvageError: Error | undefined
   try {
-    return await openPreparedFile(io, name, key, {
+    const database = await openPreparedFile(io, name, key, {
+      knownDamaged: await hasDamageMark(io, name),
       async onError(driver, error) {
         if (!isDamagedDatabaseError(error)) return
         try {
-          salvage.rescued = await readDirtyTxMetaRows(driver)
+          const { rows, lost } = await salvageDirtyTxMetaRows(driver)
+          salvage.rescued = rows
+          if (lost != null) {
+            warnings.push(`cannot rescue all the metadata: ${String(lost)}`)
+          }
         } catch (error: unknown) {
-          warnings.push(`cannot rescue unsynced metadata: ${String(error)}`)
+          const message = `cannot rescue unsynced metadata: ${String(error)}`
+          warnings.push(message)
+          if (!isDamagedDatabaseError(error)) salvageError = new Error(message)
         }
       }
     })
+    return markDamage(io, name, database)
   } catch (error: unknown) {
     if (deleteSqlDatabase == null || !isDamagedDatabaseError(error)) throw error
+    // The edits may be readable another time, so the file waits for that:
+    if (salvageError != null) throw salvageError
     warnings.unshift(
       `recreating a damaged database, with ${salvage.rescued.length} metadata ` +
         `edits rescued: ${String(error)}`
     )
     await deleteSqlDatabase(name)
+    // The new file is good either way, but a mark that stays costs the next
+    // login another rebuild:
+    await clearDamageMark(io, name).catch((error: unknown) => {
+      warnings.push(`cannot clear the damage mark: ${String(error)}`)
+    })
     const { rescued } = salvage
     const database = await openPreparedFile(io, name, key, { rescued })
     database.openWarnings.unshift(...warnings)
-    return database
+    return markDamage(io, name, database)
   }
 }
 
@@ -514,6 +634,8 @@ async function openPreparedFile(
   name: string,
   key: Uint8Array,
   opts: {
+    /** Fails the open the way damage found by opening would. */
+    knownDamaged?: boolean
     /** Runs on a failure, before the connection closes. */
     onError?: (driver: EdgeSqlDriver, error: unknown) => Promise<void>
     /** Metadata to start the database with. */
@@ -525,6 +647,12 @@ async function openPreparedFile(
 
   const driver = await makeSqlDriver(name, key)
   try {
+    if (opts.knownDamaged === true) {
+      throw new Error(
+        'database disk image is malformed, as an earlier login found'
+      )
+    }
+
     // This is also what proves the key was right: the codec only reports a
     // bad key when something reads a page, so an open on its own has not
     // established anything yet.
