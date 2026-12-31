@@ -401,16 +401,6 @@ const currencyWalletInner = buildReducer<
           ...txFileNames
         }
       }
-      case 'CURRENCY_WALLET_FILE_CHANGED': {
-        const { fileName, creationDate, txidHash } = action.payload
-        if (
-          state[txidHash] == null ||
-          creationDate < state[txidHash].creationDate
-        ) {
-          state[txidHash] = { creationDate, fileName }
-        }
-        return state
-      }
       case 'CURRENCY_WALLET_FILES_NAMED': {
         const { txFileNames } = action.payload
         for (const txidHash of Object.keys(txFileNames)) {
