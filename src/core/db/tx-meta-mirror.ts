@@ -98,9 +98,10 @@ async function storeHash(
 /**
  * Notes whether the changes a sync brought have been copied.
  *
- * The hash goes into the wallet row only while the rows match the repo in
- * full. A file that was missed leaves an older hash there, and so does a
- * logout between a sync and its copy, so the next login copies everything.
+ * The hash goes into the wallet row only while the rows match the repo, apart
+ * from the files on the unread list. A synced change that did not reach its row
+ * leaves an older hash there, and so does a logout between a sync and its copy,
+ * so the next login copies everything.
  */
 export async function saveSyncedHash(
   input: CurrencyWalletInput,
