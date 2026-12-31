@@ -395,4 +395,57 @@ describe('defineTables', function () {
       await driver.close()
     }
   })
+
+  it('reads the catalog once, however many wallets there are', async function () {
+    const memory = await makeDb()
+    try {
+      // What an earlier login left:
+      const indexes = (paths: string[]): any => ({ changed: { paths } })
+      const define = async (
+        driver: EdgeSqlDriver,
+        fill: number,
+        paths: string[]
+      ): Promise<void> => {
+        await defineTables(driver, {
+          walletId: walletId(fill),
+          pluginId: 'bitcoin',
+          spec: {
+            version: 1,
+            tables: { utxo: { key: ['id'], indexes: indexes(paths) } }
+          }
+        })
+      }
+      for (const fill of [1, 2, 3]) await define(memory, fill, ['$.a'])
+
+      let reads = 0
+      const driver: EdgeSqlDriver = {
+        ...memory,
+        async query(sql: string, params?: any): Promise<any> {
+          if (sql.includes('sqlite_schema')) ++reads
+          return await memory.query(sql, params)
+        }
+      }
+      await Promise.all(
+        [1, 2, 3].map(async fill => await define(driver, fill, ['$.b']))
+      )
+      expect(reads).equals(1)
+
+      // It keeps up with what has changed since:
+      await define(driver, 1, ['$.c'])
+      await dropWalletTables(driver, walletId(2))
+      await define(driver, 2, ['$.b'])
+      const rows = await memory.query<{ sql: string }>(
+        `SELECT sql FROM sqlite_schema
+          WHERE type = 'index' AND name LIKE 'p_%' AND sql IS NOT NULL`
+      )
+      const paths = rows.map(row => row.sql.replace(/.*(\$\.\w+).*/, '$1'))
+      expect(paths.sort((a, b) => a.localeCompare(b))).deep.equals([
+        '$.b',
+        '$.b',
+        '$.c'
+      ])
+    } finally {
+      await memory.close()
+    }
+  })
 })

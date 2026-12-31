@@ -118,7 +118,6 @@ export function defineTableStatements(
   existing: Map<string, string> = new Map()
 ): EdgeSqlStatement[] {
   const out: EdgeSqlStatement[] = []
-  const declared = new Map<string, string>()
 
   for (const table of Object.keys(spec.tables)) {
     assertSafeName(table, 'table')
@@ -140,7 +139,28 @@ export function defineTableStatements(
               PRIMARY KEY (key)
             )`
     })
+  }
 
+  const declared = declaredIndexes(prefix, spec)
+  for (const [indexName, sql] of existing) {
+    if (declared.get(indexName) === sql) declared.delete(indexName)
+    else out.push({ sql: `DROP INDEX "${indexName}"` })
+  }
+  for (const sql of declared.values()) out.push({ sql })
+
+  return out
+}
+
+/** The SQL that makes each index a declaration asks for, by index name. */
+function declaredIndexes(
+  prefix: string,
+  spec: EdgeTableSpec
+): Map<string, string> {
+  const declared = new Map<string, string>()
+
+  for (const table of Object.keys(spec.tables)) {
+    const definition = spec.tables[table]
+    const name = tableName(prefix, table)
     const indexes = definition.indexes ?? {}
     for (const index of Object.keys(indexes)) {
       assertSafeName(index, 'index')
@@ -162,32 +182,50 @@ export function defineTableStatements(
       )
     }
   }
-
-  for (const [indexName, sql] of existing) {
-    if (declared.get(indexName) === sql) declared.delete(indexName)
-    else out.push({ sql: `DROP INDEX "${indexName}"` })
-  }
-  for (const sql of declared.values()) out.push({ sql })
-
-  return out
+  return declared
 }
 
 /** A LIKE pattern matching every name that starts with a prefix. */
 const startsWith = (prefix: string): string =>
   `${prefix.replace(/[%_]/g, '\\$&')}%`
 
-/** The indexes a prefix owns, and the SQL that made each one. */
-async function existingIndexes(
-  driver: EdgeSqlDriver,
-  prefix: string
-): Promise<Map<string, string>> {
+/** Each prefix's indexes, as the SQL that made each one, by name. */
+type IndexCatalog = Map<string, Map<string, string>>
+
+const indexCatalogs = new WeakMap<EdgeSqlDriver, Promise<IndexCatalog>>()
+
+/**
+ * Every plugin index on a connection, read once.
+ *
+ * The catalog has no index of its own, and every wallet declares its tables at
+ * every login, so reading it for each of them would cost the square of their
+ * number. Only this file makes plugin indexes, and it records what it does
+ * here once that has committed.
+ */
+async function readIndexCatalog(driver: EdgeSqlDriver): Promise<IndexCatalog> {
+  let catalog = indexCatalogs.get(driver)
+  if (catalog == null) {
+    catalog = queryIndexCatalog(driver)
+    indexCatalogs.set(driver, catalog)
+    catalog.catch(() => indexCatalogs.delete(driver))
+  }
+  return await catalog
+}
+
+async function queryIndexCatalog(driver: EdgeSqlDriver): Promise<IndexCatalog> {
   const rows = await driver.query<{ name: string; sql: string }>(
     `SELECT name, sql FROM sqlite_schema
-      WHERE type = 'index' AND sql IS NOT NULL
-        AND name LIKE ? ESCAPE '\\'`,
-    [startsWith(prefix)]
+      WHERE type = 'index' AND sql IS NOT NULL AND name LIKE 'p\\_%' ESCAPE '\\'`
   )
-  return new Map(rows.map(row => [row.name, row.sql]))
+  const out: IndexCatalog = new Map()
+  for (const { name, sql } of rows) {
+    // base58 has no underscore, so the second one ends the prefix:
+    const prefix = name.slice(0, name.indexOf('_', 2) + 1)
+    const indexes = out.get(prefix) ?? new Map<string, string>()
+    indexes.set(name, sql)
+    out.set(prefix, indexes)
+  }
+  return out
 }
 
 /** The tables a prefix owns, read from the database's own catalog. */
@@ -354,13 +392,15 @@ export async function defineTables(
   }
 
   // Dropping a table takes its indexes with it, so a rebuild starts clean:
-  const indexes = rebuilt ? undefined : await existingIndexes(driver, prefix)
+  const catalog = await readIndexCatalog(driver)
+  const indexes = rebuilt ? undefined : catalog.get(prefix)
   statements.push(
     ...defineTableStatements(prefix, spec, indexes),
     ownerRowStatement(owner, id, prefix, pluginId, spec.version)
   )
 
   await driver.batch(statements)
+  catalog.set(prefix, declaredIndexes(prefix, spec))
   return { prefix, rebuilt }
 }
 
@@ -383,6 +423,7 @@ export async function dropWalletTables(
 
   const { prefix } = mine
   const names = await existingTables(driver, prefix)
+  const catalog = await readIndexCatalog(driver)
   await driver.batch([
     ...names.map(name => ({ sql: `DROP TABLE IF EXISTS "${name}"` })),
     owner === 'wallet'
@@ -392,4 +433,5 @@ export async function dropWalletTables(
           params: [walletId]
         }
   ])
+  catalog.delete(prefix)
 }
