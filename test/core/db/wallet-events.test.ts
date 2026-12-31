@@ -391,8 +391,13 @@ describe('wallet events', function () {
     }
   })
 
-  it('does not undo a long report that lands during an edit', async function () {
-    this.timeout(60000)
+  /**
+   * Reports a long history as `save` reaches its file, and checks that the
+   * end of it stays. `save` has to name the transaction Bob.
+   */
+  async function checkReportDuringSave(
+    save: (wallet: EdgeCurrencyWallet, tx: EdgeTransaction) => Promise<void>
+  ): Promise<void> {
     let report = (_txs: EdgeTransaction[]): void => {}
     let engineWalletId = ''
     fakePluginTestConfig.onEngineCallbacks = (walletId, callbacks) => {
@@ -406,8 +411,7 @@ describe('wallet events', function () {
       await changeSettings({ txs: { a: { nativeAmount: '1' } } })
       const tx = await waitForTx(wallet, 'a')
 
-      // The engine reports a long history as the edit reaches its file, and
-      // the news that this transaction was mined comes last:
+      // The news that this transaction was mined comes last:
       const txs: EdgeTransaction[] = []
       for (let i = 0; i < 5 * TX_SLICE_SIZE; ++i) {
         txs.push({ ...tx, metadata: undefined, txid: `t${i}` })
@@ -420,11 +424,7 @@ describe('wallet events', function () {
         }
         return false
       }
-      await wallet.saveTxMetadata({
-        txid: 'a',
-        tokenId: null,
-        metadata: { name: 'Bob' }
-      })
+      await save(wallet, tx)
       expect(fakeWorldTestConfig.failWrite).equals(undefined)
 
       const { driver } = await findTestDatabase(account)
@@ -445,6 +445,24 @@ describe('wallet events', function () {
     } finally {
       await account.logout()
     }
+  }
+
+  it('does not undo a long report that lands during an edit', async function () {
+    this.timeout(60000)
+    await checkReportDuringSave(async wallet => {
+      await wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Bob' }
+      })
+    })
+  })
+
+  it('does not undo a long report that lands during a save', async function () {
+    this.timeout(60000)
+    await checkReportDuringSave(async (wallet, tx) => {
+      await wallet.saveTx({ ...tx, metadata: { name: 'Bob' } })
+    })
   })
 
   it('shows an edit at once, and keeps it when the file write fails', async function () {
