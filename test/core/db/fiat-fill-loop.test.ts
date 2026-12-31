@@ -7,6 +7,7 @@ import { makeLocalBridge } from 'yaob'
 
 import { fiatFillConfig } from '../../../src/core/account/account-pixie'
 import { makeFakeWorld } from '../../../src/core/core'
+import { saveTxs } from '../../../src/core/db/tx-writer'
 import { EdgeAccount, EdgeContext, makeNodeIo } from '../../../src/index'
 import { hideProperties } from '../../../src/io/hidden-properties'
 import { makeNodeSqlDriverFactory } from '../../../src/io/node/node-sql-driver'
@@ -205,5 +206,54 @@ describe('fiat fill loop', function () {
     const before = requests
     await wait(700)
     expect(requests).equals(before)
+  })
+
+  /** Stores transactions two days apart, so each needs a rate of its own. */
+  async function addTxs(account: EdgeAccount, count: number): Promise<void> {
+    const { driver } = await findTestDatabase(account)
+    const now = Date.now()
+    await saveTxs(
+      driver,
+      Array.from({ length: count }, (_, i) => ({
+        walletId: account.activeWalletIds[0],
+        txid: `old${i}`,
+        pluginId: 'fakecoin',
+        date: new Date(now - (i + 40) * 48 * 60 * 60 * 1000).toISOString(),
+        blockHeight: 1,
+        isSend: false,
+        nativeAmounts: new Map([[null, '100']]),
+        networkFees: new Map(),
+        ourReceiveAddresses: [],
+        memos: [],
+        tokenData: new Map()
+      }))
+    )
+  }
+
+  it('backs off from a server that refuses part of a pass', async function () {
+    fiatFillConfig.interval = 300
+    let accepted = 0
+    reply = body => {
+      // One batch in five gets through:
+      if (requests % 5 !== 1) throw new Error('Too many requests')
+      accepted += Number(body.crypto.length)
+      return {
+        ...body,
+        crypto: body.crypto.map((row: any) => ({ ...row, rate: 2 }))
+      }
+    }
+    const { context, errors } = await setup()
+    const account = await login(context)
+    await addTxs(account, 450)
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    for (let i = 0; i < 300 && errors.length < 1; ++i) await wait(10)
+    await wait(200)
+
+    // One pass of five batches, and not another at once for the progress:
+    expect(accepted).equals(100)
+    expect(requests).equals(5)
+    await account.logout()
   })
 })
