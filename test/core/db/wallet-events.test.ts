@@ -1034,6 +1034,42 @@ describe('wallet events', function () {
     }
   })
 
+  it('updates the wallet while older metadata is still filed', async function () {
+    const fixture = await setup()
+    const { account, wallet } = fixture
+    const { driver } = await findTestDatabase(account)
+    const { query } = driver
+    let release = (): void => {}
+    try {
+      await wallet.dumpData()
+      await new Promise(resolve => setTimeout(resolve, 100))
+      const gate = new Promise<void>(resolve => {
+        release = resolve
+      })
+      let held = false
+      driver.query = async (sql, params) => {
+        if (sql.includes('$.currencies')) {
+          held = true
+          await gate
+        }
+        return await query(sql, params)
+      }
+      await account.currencyConfig.fakecoin.addCustomToken({
+        currencyCode: 'LATE',
+        displayName: 'Late token',
+        denominations: [{ multiplier: '1000', name: 'LATE' }],
+        networkLocation: { contractAddress: '0x1a7e' }
+      })
+      await waitFor(() => held, 'the filing')
+      await fixture.changeSettings({ balance: 77 })
+      await waitFor(() => wallet.balanceMap.get(null) === '77', 'the balance')
+    } finally {
+      release()
+      driver.query = query
+      await account.logout()
+    }
+  })
+
   it('takes assets it did not edit from the synced file', async function () {
     this.timeout(15000)
     const fixture = await setup(undefined, 'phone')

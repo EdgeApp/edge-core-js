@@ -832,10 +832,12 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
           }
         } // else { no token support }
 
-        // Older metadata may be waiting for one of these tokens:
+        // Older metadata may be waiting for one of these tokens. Not awaited,
+        // since the app and the engine need the changes below first. Two of
+        // these can overlap, because filing never replaces anything:
         const database = findAccountDatabase(input, accountId)
         if (database != null) {
-          await fileLegacyAssets(
+          fileLegacyAssets(
             database.driver,
             walletId,
             legacyAssetKeys(input)
@@ -844,7 +846,11 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
               database.changed(txids.map(txid => ({ walletId, txid })))
               reportMetadata?.(txids)
             },
-            (error: unknown) => input.props.onError(error)
+            (error: unknown) => {
+              // A logout closes the database under this, which is no error:
+              if (findAccountDatabase(input, accountId) == null) return
+              input.props.onError(error)
+            }
           )
         }
       }
