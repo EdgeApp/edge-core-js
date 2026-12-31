@@ -59,9 +59,12 @@ export function rateRequestKey(request: EdgeRateRequest): string {
  * The moment to ask about, for a transaction at `date`.
  *
  * Rounded to the tolerance the transaction's age allows, so neither the
- * request nor the row it becomes carries the transaction's own time. The
- * rounding moves it by at most half the tolerance, which leaves the rate well
- * inside the window that looks for it.
+ * request nor the row it becomes carries the transaction's own time. Once the
+ * transaction is a day old the rounding moves it by at most half the tolerance.
+ * Before that it goes down to the server's bucket, which can move it by almost
+ * the whole five minutes. That is still inside the window that looks for the
+ * rate, but with no margin to spare: a bucket wider than the tolerance would
+ * put rates out of reach.
  */
 export function rateRequestDate(date: number, now: number): number {
   const age = now - date

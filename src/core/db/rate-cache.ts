@@ -37,8 +37,9 @@ import {
  * rounded to the tolerance its transaction's age allows, never at the
  * transaction's own time, and opening the cache deletes any row finer than
  * its age needs. So a row says "around this hour" after a day and "around
- * this half day" after thirty. What the file does hold to five minutes is the
- * last day, as of the last time it was opened.
+ * this half day" after thirty. What the file does hold more finely is the last
+ * day, as of the last time it was opened: to five minutes, or to one minute for
+ * a transaction that was priced as it happened.
  */
 
 export const RATE_DATABASE_NAME = 'rates'
@@ -104,9 +105,9 @@ export interface EdgeRateCache {
 /**
  * Opens the device's rate cache, creating it if this is the first account.
  *
- * Unkeyed, which the driver would normally refuse for a file -- so this goes
- * through the addon rather than the factory, and the refusal stays in place
- * for everything that is actually private.
+ * Unkeyed, which the driver refuses for a file unless its name is in
+ * `UNKEYED_DATABASE_NAMES`. This one is, and the refusal stays in place for
+ * everything that is actually private.
  */
 export async function openRateCache(
   io: EdgeInternalIo,
@@ -183,8 +184,9 @@ export async function saveRates(
  * Deletes rows that say more about when than their age needs.
  *
  * A rate fetched for a transaction from this morning is keyed to five
- * minutes. Nothing needs it that fine tomorrow, and an unencrypted file that
- * kept it would hold a record of when each transaction happened.
+ * minutes, or to one if it was fetched as the transaction happened. Nothing
+ * needs it that fine tomorrow, and an unencrypted file that kept it would hold
+ * a record of when each transaction happened.
  */
 export async function pruneRates(
   driver: EdgeSqlDriver,
