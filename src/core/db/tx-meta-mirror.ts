@@ -8,6 +8,7 @@ import {
   queueMetadataChange
 } from '../currency/wallet/currency-wallet-files'
 import { CurrencyWalletInput } from '../currency/wallet/currency-wallet-pixie'
+import { getStorageWalletLastChanges } from '../storage/storage-selectors'
 import { findAccountDatabase, getAccountDatabase } from './account-database'
 import { EdgeSqlDriver } from './db-driver'
 import { saveSyncedTxMetas } from './meta-writer'
@@ -43,6 +44,18 @@ interface MirrorProgress {
   hash?: string
   /** The repo version the wallet row holds, once it is known. */
   storedHash?: string | null
+  /** Resolves once a copy that has started has its `plan`. */
+  planned?: Promise<void>
+  /** What `mirrorAllTxMeta` copies. Left out if it fails. */
+  plan?: CopyPlan
+}
+
+interface CopyPlan {
+  /** The changes that were on disk before the copy read anything. */
+  changes: string[]
+  txidHashes: Set<string>
+  /** The files it has not read yet. */
+  waiting: Set<string>
 }
 
 // Keyed by the open database, so each login starts over:
@@ -98,6 +111,29 @@ export async function saveSyncedHash(
   if (progress.mirrored) await storeHash(input, database.driver, hash)
 }
 
+/**
+ * Leaves out the files `mirrorAllTxMeta` reads after the sync that changed
+ * them. A device's first sync brings the whole repo, which would otherwise be
+ * copied twice.
+ */
+export async function findUncopiedFiles(
+  input: CurrencyWalletInput,
+  /** What the sync changed, as the storage state holds it. */
+  changes: string[],
+  txidHashes: string[]
+): Promise<string[]> {
+  const { walletId } = input.props
+  const database = findAccountDatabase(input, input.props.walletState.accountId)
+  if (database == null) return txidHashes
+
+  const progress = getMirrorProgress(database.driver, walletId)
+  await progress.planned
+  const { plan } = progress
+  if (plan == null) return txidHashes
+  const covered = plan.changes === changes ? plan.txidHashes : plan.waiting
+  return txidHashes.filter(txidHash => !covered.has(txidHash))
+}
+
 /** The setting that lists the files a wallet's copy could not read. */
 function unreadFilesKey(walletId: string): string {
   return `unreadTxFiles:${walletId}`
@@ -117,6 +153,33 @@ export async function mirrorAllTxMeta(
   const { accountId } = input.props.walletState
   const { driver } = getAccountDatabase(input, accountId)
 
+  // Before the first wait, so a sync that is about to copy its changes sees it:
+  const progress = getMirrorProgress(driver, walletId)
+  let finishPlan = (): void => {}
+  progress.planned = new Promise(resolve => {
+    finishPlan = resolve
+  })
+  try {
+    await copyMissingFiles(input, hash, progress, finishPlan, reportMetadata)
+  } catch (error: unknown) {
+    progress.plan = undefined
+    throw error
+  } finally {
+    finishPlan()
+  }
+}
+
+async function copyMissingFiles(
+  input: CurrencyWalletInput,
+  hash: string,
+  progress: MirrorProgress,
+  finishPlan: () => void,
+  reportMetadata: (txids: string[]) => void
+): Promise<void> {
+  const { walletId } = input.props
+  const { accountId } = input.props.walletState
+  const { driver } = getAccountDatabase(input, accountId)
+
   // A wallet with no row yet has never been mirrored either:
   const [row] = await driver.query<{
     meta_hash: string | null
@@ -127,17 +190,21 @@ export async function mirrorAllTxMeta(
        FROM wallet WHERE wallet_id = ?`,
     [unreadFilesKey(walletId), walletId]
   )
-  const progress = getMirrorProgress(driver, walletId)
   progress.storedHash = row?.meta_hash
 
   const oldUnread = asMaybe(asUnreadFiles)(row?.unread_files) ?? []
-  const unread = await copyFiles(
-    input,
+  const txidHashes =
     progress.storedHash === hash
       ? oldUnread
-      : Object.keys(input.props.walletState.fileNames),
-    reportMetadata
-  )
+      : Object.keys(input.props.walletState.fileNames)
+  const plan: CopyPlan = {
+    changes: getStorageWalletLastChanges(input.props.state, walletId),
+    txidHashes: new Set(txidHashes),
+    waiting: new Set(txidHashes)
+  }
+  progress.plan = plan
+  finishPlan()
+  const unread = await copyFiles(input, plan, reportMetadata)
 
   // Syncs that finished in the meantime have been copied too:
   if (progress.missed) return
@@ -159,12 +226,13 @@ export async function mirrorAllTxMeta(
 /** Copies some files, and returns the ones the disk would not read. */
 async function copyFiles(
   input: CurrencyWalletInput,
-  txidHashes: string[],
+  plan: CopyPlan,
   reportMetadata: (txids: string[]) => void
 ): Promise<string[]> {
   const { walletId } = input.props
   const database = getAccountDatabase(input, input.props.walletState.accountId)
 
+  const txidHashes = [...plan.txidHashes]
   const { chunkSize } = txMetaMirrorConfig
   let index = 0
   const fileErrors: string[] = []
@@ -176,6 +244,7 @@ async function copyFiles(
     // In the queue, or an edit or a sync saved between the read and the write
     // would have its row replaced by the file from before it:
     await queueMetadataChange(input, async () => {
+      for (const txidHash of chunk) plan.waiting.delete(txidHash)
       const files = await loadTxFiles(input, chunk)
       const writes = Object.keys(files).map(txidHash => ({
         txid: files[txidHash].txid,
