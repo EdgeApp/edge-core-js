@@ -23,8 +23,9 @@
  *
  * `key` is the raw database key -- 32 bytes, already full entropy, so the
  * codec is told to use it directly rather than running it through PBKDF2.
- * A `keyLength` of 0 opens without the codec, which only in-memory databases
- * may do; see the note in the implementation.
+ * A `keyLength` of 0 opens without the codec. In-memory databases need that,
+ * and so do the device-wide files, which hold nothing private. The driver's
+ * list of names decides which files those are; nothing here checks.
  *
  * Returns a non-negative handle, or -1 after setting `*error` to a message the
  * caller must release with `edgeSqlFree`.
