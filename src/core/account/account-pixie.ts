@@ -510,6 +510,9 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
     const lookupToken: TokenLookup = (pluginId, tokenId) => {
       const { accountState, state } = input.props
       if (tokenId != null) {
+        // Until these load, a custom token can hide the builtin one it shares
+        // an id with:
+        if (accountState.builtinTokens[pluginId] == null) return
         const token = accountState.allTokens[pluginId]?.[tokenId]
         // Without a multiplier an amount has no value to show:
         const multiplier = token?.denominations[0]?.multiplier
@@ -528,6 +531,9 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         )
       }
     }
+
+    // The tokens whose multipliers the stored ones have been compared with:
+    let checkedTokens: EdgePluginMap<EdgeTokenMap> | undefined
 
     // Consecutive passes that failed, and that had nothing new to fill:
     let failures = 0
@@ -564,9 +570,10 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
       // the server refused any part of ends it, so the task can back off:
       // eslint-disable-next-line no-unmodified-loop-condition -- `destroy` sets it
       while (!destroyed) {
-        const { accountId, io, state } = input.props
+        const { accountId, accountState, io, state } = input.props
         const database = getAccountDatabase(toApiInput(input), accountId)
         if (database.rateDriver == null) return progress
+        const { allTokens } = accountState
 
         const missingBefore = missing.size
         let failed = false
@@ -576,6 +583,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           fetch: io.fetch,
           server: state.ratesServer,
           cacheOnly,
+          checkTokens: allTokens !== checkedTokens,
           lookupToken,
           missing,
           onError(error) {
@@ -584,6 +592,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           },
           onFetch: () => database.fiatBackfill.set(true)
         })
+        checkedTokens = allTokens
         // The account may have logged out during the pass:
         if (destroyed) return progress
         if (result.changed.length > 0) database.changed(result.changed)
