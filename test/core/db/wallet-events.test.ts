@@ -250,6 +250,35 @@ describe('wallet events', function () {
       await new Promise(resolve => setTimeout(resolve, 100))
       expect(writes).equals(0)
 
+      // Nor is it with a detail that Redux does not hold, except the first
+      // time, which readers hear about:
+      const networkFees = [{ tokenId: null, nativeAmount: '3' }]
+      events.length = 0
+      await fixture.changeSettings({
+        txs: { a: { ...makeTx(8), networkFees, txSecret: 'open sesame' } }
+      })
+      const { driver } = await findTestDatabase(fixture.account)
+      await waitFor(async () => {
+        const [row] = await driver.query<{ fee: string; secret: string }>(
+          `SELECT doc ->> '$.networkFees.""' AS fee,
+                  doc ->> '$.txSecret' AS secret
+             FROM tx_chain WHERE txid = 'a' AND wallet_id = ?`,
+          [wallet.id]
+        )
+        return row.fee === '3' && row.secret === 'open sesame'
+      }, 'the details')
+      await waitFor(() => events.length > 0, 'the event with the details')
+      expect(events.map(tx => tx.txSecret)).deep.equals(['open sesame'])
+      expect(events[0].networkFees).deep.equals(networkFees)
+      writes = 0
+      events.length = 0
+      await fixture.changeSettings({
+        txs: { a: { ...makeTx(9), networkFees, txSecret: 'open sesame' } }
+      })
+      await new Promise(resolve => setTimeout(resolve, 100))
+      expect(writes).equals(0)
+      expect(events).deep.equals([])
+
       // Anything else that changes is still reported:
       events.length = 0
       await fixture.changeSettings({

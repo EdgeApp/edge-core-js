@@ -256,6 +256,9 @@ export function makeCurrencyWalletCallbacks(
     input.props.onError(error)
   }
 
+  // The details of each asset's last report, while it counts confirmations:
+  const lastDetails = new Map<string, UnmergedDetails>()
+
   /** Handles one slice of what an engine reported, from Redux to events. */
   function takeTxEvents(txEvents: EdgeTransactionEvent[]): void {
     const { currencyInfo, pluginId } = input.props.walletState
@@ -274,6 +277,13 @@ export function makeCurrencyWalletCallbacks(
       const { isNew, transaction: tx } = txEvent
       const { txid } = tx
 
+      const details = findUnmergedDetails(tx)
+      const detailsKey = `${tx.tokenId ?? ''}:${txid}`
+      const hasNewDetails =
+        details != null && !compare(details, lastDetails.get(detailsKey))
+      if (typeof tx.confirmations !== 'number') lastDetails.delete(detailsKey)
+      else if (details != null) lastDetails.set(detailsKey, details)
+
       // Verify that something has changed:
       const reduxTx = mergeTx(tx, reduxTxs[txid])
       if (compare(reduxTx, reduxTxs[txid]) && tx.metadata == null) {
@@ -284,8 +294,10 @@ export function makeCurrencyWalletCallbacks(
       // Engines that count confirmations report every recent transaction at
       // each block. The core works its own count out from the height, which
       // changes in a moment, so an event now would only repeat the old one.
-      // The count is not stored either, so there is nothing to write:
+      // The count is not stored either, so there is nothing to write. A report
+      // that also brings details Redux does not hold is stored and announced:
       if (
+        !hasNewDetails &&
         tx.metadata == null &&
         isCountChange(reduxTx, reduxTxs[txid]) &&
         readerDatabase != null &&
@@ -709,6 +721,40 @@ export const shouldCoreDetermineConfirmations = (
     confirmations !== 'dropped' &&
     confirmations !== 'failed'
   )
+}
+
+type UnmergedDetails = Pick<
+  EdgeTransaction,
+  | 'assetAction'
+  | 'deviceDescription'
+  | 'networkFeeOption'
+  | 'networkFees'
+  | 'requestedCustomFee'
+  | 'savedAction'
+  | 'spendTargets'
+  | 'swapData'
+  | 'txSecret'
+>
+
+/**
+ * The parts of a report that `toEdgeTx` stores and `mergeTx` leaves out, so
+ * comparing with Redux says nothing about them. Undefined if it has none.
+ */
+function findUnmergedDetails(tx: EdgeTransaction): UnmergedDetails | undefined {
+  const out: UnmergedDetails = {
+    assetAction: tx.assetAction,
+    deviceDescription: tx.deviceDescription,
+    networkFeeOption: tx.networkFeeOption,
+    networkFees: tx.networkFees,
+    requestedCustomFee: tx.requestedCustomFee,
+    savedAction: tx.savedAction,
+    spendTargets: tx.spendTargets,
+    swapData: tx.swapData,
+    txSecret: tx.txSecret
+  }
+  const { networkFees, ...rest } = out
+  if (networkFees.length > 0) return out
+  if (Object.values(rest).some(value => value != null)) return out
 }
 
 /** True if two reports differ only in how many confirmations they count. */
