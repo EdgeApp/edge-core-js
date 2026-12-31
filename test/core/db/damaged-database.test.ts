@@ -15,6 +15,8 @@ import {
   openAccountDatabaseOnce
 } from '../../../src/core/db/account-database'
 import { EdgeInternalIo, EdgeSqlDriver } from '../../../src/core/db/db-driver'
+import { ensureOwnerPrefix } from '../../../src/core/db/plugin-tables'
+import { makeTxDatabase } from '../../../src/core/db/tx-database-api'
 import { makeTxWriteQueue } from '../../../src/core/db/tx-write-queue'
 import { saveTxs } from '../../../src/core/db/tx-writer'
 import { makeNodeSqlDriverFactory } from '../../../src/io/node/node-sql-driver'
@@ -175,6 +177,58 @@ describe('damaged account database', function () {
     expect(last.openWarnings).deep.equals([])
     expect(deleted).deep.equals([name])
     await last.close()
+  })
+
+  it('is marked when a plugin query meets the damage', async function () {
+    const database = await openAccountDatabase(io, walletInfo)
+    await saveTxs(
+      database.driver,
+      Array.from({ length: 200 }, (_, i) => makeTx({ txid: `tx${i}` }))
+    )
+    const prefix = await ensureOwnerPrefix(
+      database.driver,
+      'wallet',
+      'wallet',
+      'fakecoin'
+    )
+    await database.close()
+    const pages = await pagesBehind('SELECT sum(length(doc)) FROM tx_chain')
+    damagePages(readFileSync(file), pages.slice(-1))
+
+    // An engine's own SQL reaches the file by another way than the core's:
+    const damaged = await openAccountDatabase(io, walletInfo)
+    const txDatabase = makeTxDatabase({
+      driver: damaged.driver,
+      walletId: 'wallet',
+      pluginId: 'fakecoin',
+      prefix
+    })
+    await expectRejection(
+      txDatabase.runSql`SELECT sum(length(doc)) FROM ${txDatabase.tx_chain}`,
+      `Error: ${DAMAGE}`
+    )
+    await damaged.close()
+    expect(await hasMark()).equals(true)
+  })
+
+  it('is marked again when the rebuilt file is damaged too', async function () {
+    let failing = false
+    failStatements(sql =>
+      failing && sql.includes('probe') ? DAMAGE : undefined
+    )
+    await (await openAccountDatabase(io, walletInfo)).close()
+    await io.disklet.setText(markPath, '')
+
+    const rebuilt = await openAccountDatabase(io, walletInfo)
+    expect(deleted).deep.equals([name])
+    expect(await hasMark()).equals(false)
+    failing = true
+    await expectRejection(
+      rebuilt.driver.query('SELECT 1 AS probe'),
+      `Error: ${DAMAGE}`
+    )
+    await rebuilt.close()
+    expect(await hasMark()).equals(true)
   })
 
   it('rescues the metadata around the pages that are damaged', async function () {
