@@ -2,7 +2,12 @@ import { expect } from 'chai'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 
 import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-saver'
-import { engineHistoryConfig } from '../../../src/core/currency/wallet/engine-history'
+import {
+  engineHistoryConfig,
+  EngineHistoryStatus,
+  isAssetImported,
+  mergeHistoryStatus
+} from '../../../src/core/currency/wallet/engine-history'
 import { txWriteQueueConfig } from '../../../src/core/db/tx-write-queue'
 import {
   EdgeAccount,
@@ -83,6 +88,44 @@ async function peek(
     new Promise<string>(resolve => setTimeout(() => resolve('waiting'), 200))
   ])
 }
+
+describe('mergeHistoryStatus', function () {
+  const first: EngineHistoryStatus = { imported: true, storedTokenIds: [null] }
+
+  it('keeps the same object when an import finds nothing new', function () {
+    const history = mergeHistoryStatus(undefined, first)
+    const again = { imported: true, storedTokenIds: [null] }
+    expect(mergeHistoryStatus(history, again)).equals(history)
+
+    const all = mergeHistoryStatus(undefined, { imported: true })
+    expect(mergeHistoryStatus(all, { imported: true })).equals(all)
+  })
+
+  it('adds a new asset to the ones before it', function () {
+    const next = mergeHistoryStatus(first, {
+      imported: true,
+      storedTokenIds: ['badf00d5']
+    })
+    expect(next).not.equals(first)
+    expect(next.storedTokenIds).deep.equals([null, 'badf00d5'])
+  })
+
+  it('passes on a failure, and the recovery after it', function () {
+    const error = new Error('Offline')
+    const failed = mergeHistoryStatus(first, { imported: false, error })
+    expect(failed).deep.equals({
+      imported: false,
+      error,
+      storedTokenIds: [null]
+    })
+    expect(isAssetImported(failed, null)).equals(true)
+    expect(isAssetImported(failed, 'badf00d5')).equals(false)
+
+    const recovered = mergeHistoryStatus(failed, first)
+    expect(recovered).not.equals(failed)
+    expect(recovered).deep.equals(first)
+  })
+})
 
 describe('engine history', function () {
   beforeEach(function () {

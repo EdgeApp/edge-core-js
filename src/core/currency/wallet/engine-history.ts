@@ -24,18 +24,34 @@ export interface EngineHistoryStatus {
   storedTokenIds?: EdgeTokenId[]
 }
 
-/** Adds what one import found to what the ones before it did. */
+/**
+ * Adds what one import found to what the ones before it did.
+ *
+ * Returns the same object if that is nothing, since a new one is a new output
+ * and runs the pixies of every wallet.
+ */
 export function mergeHistoryStatus(
   last: EngineHistoryStatus | undefined,
   status: EngineHistoryStatus
 ): EngineHistoryStatus {
-  if (status.imported && status.storedTokenIds == null) return status
+  if (status.imported && status.storedTokenIds == null) {
+    return last?.imported === true && last.storedTokenIds == null
+      ? last
+      : status
+  }
   const storedTokenIds = [
     ...new Set([
       ...(last?.storedTokenIds ?? []),
       ...(status.storedTokenIds ?? [])
     ])
   ]
+  if (
+    status.imported &&
+    last?.imported === true &&
+    last.storedTokenIds?.length === storedTokenIds.length
+  ) {
+    return last
+  }
   return { ...status, storedTokenIds }
 }
 
