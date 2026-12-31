@@ -235,6 +235,57 @@ describe('fiat fill loop', function () {
     await next.logout()
   })
 
+  it('prices a repeated token as the builtin one before that loads', async function () {
+    accountCacheSaverConfig.throttleMs = 50
+    reply = body => ({
+      ...body,
+      crypto: body.crypto.map((row: any) => ({ ...row, rate: 2 }))
+    })
+    const { context } = await setup()
+    const account = await login(context)
+    const tokenId = await account.currencyConfig.fakecoin.addCustomToken({
+      currencyCode: 'MINE',
+      displayName: 'My Token',
+      denominations: [{ multiplier: '10', name: 'MINE' }],
+      networkLocation: { contractAddress: '0xBADF00D5' }
+    })
+    expect(tokenId).equals('badf00d5')
+    const readToken = async (account: EdgeAccount): Promise<unknown> => {
+      const { driver } = await findTestDatabase(account)
+      const [row] = await driver.query(
+        'SELECT multiplier, is_custom FROM token WHERE token_id = ?',
+        [tokenId]
+      )
+      return row
+    }
+    const expected = { multiplier: '1000', is_custom: 1 }
+    await waitFor(async () => (await readToken(account)) != null, 'the token')
+    expect(await readToken(account)).deep.equals(expected)
+    await addTxs(account, 1, tokenId)
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    await waitFor(async () => (await readAmount(account)) != null, 'the amount')
+    expect(await readAmount(account)).equals(0.2)
+    await waitForCache(account)
+    await account.logout()
+
+    // The custom token is all this login knows of until the builtin ones load:
+    const { gate, release } = createEngineGate()
+    fakePluginTestConfig.builtinTokensGate = gate
+    const next = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const { allTokens } = next.currencyConfig.fakecoin
+    expect(allTokens[tokenId].denominations[0].multiplier).equals('10')
+    await waitForPass(next)
+    expect(await readToken(next)).deep.equals(expected)
+    expect(await readAmount(next)).equals(0.2)
+
+    release()
+    await waitForPass(next)
+    expect(await readAmount(next)).equals(0.2)
+    await next.logout()
+  })
+
   it('slows down when idle, and wakes for a new transaction', async function () {
     fiatFillConfig.maxInterval = 60 * 1000
     reply = body => ({
