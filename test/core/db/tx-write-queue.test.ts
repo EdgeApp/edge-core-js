@@ -17,6 +17,7 @@ import {
   txWriteQueueConfig,
   walletTxWriteQueue
 } from '../../../src/core/db/tx-write-queue'
+import { saveTxs } from '../../../src/core/db/tx-writer'
 import { makeMemorySqlDriver } from '../../../src/io/node/node-sql-driver'
 import { EdgeTx } from '../../../src/types/types'
 import { expectRejection } from '../../expect-rejection'
@@ -492,8 +493,8 @@ describe('transaction write queue', function () {
     // The engine reports one asset of two of them again, then refuses:
     await queue.push([report('a', null, '10'), report('b', null, '30')])
     expect(heldDone).equals(false)
-    await reset.undo(async landed => {
-      await driver.batch(putTxsBackUnder('wallet', landed))
+    await reset.undo(async () => {
+      await driver.batch(putTxsBackUnder('wallet'))
     })
     await held
     await queue.settled()
@@ -503,6 +504,39 @@ describe('transaction write queue', function () {
       ['c', { '': '5' }]
     ])
     expect(errors.map(String)).deep.equals(['Error: Disk full'])
+    queue.stop()
+  })
+
+  it('keeps what the engine wrote itself when a reset is undone', async function () {
+    const { driver, queue } = await setup()
+    await queue.push([{ ...makeTx('a'), blockHeight: 800000 }, makeTx('b')])
+    const reset = await queue.reset(async () => {
+      await driver.batch(moveTxsAside('wallet'))
+    })
+
+    // One report through the queue, and a newer one through the handle an
+    // engine has of its own, which covers another asset:
+    await queue.push([{ ...makeTx('a'), blockHeight: 850000 }])
+    await saveTxs(driver, [
+      {
+        ...makeTx('a'),
+        blockHeight: 900000,
+        nativeAmounts: new Map([['token', '7']])
+      }
+    ])
+    await reset.undo(async () => {
+      await driver.batch(putTxsBackUnder('wallet'))
+    })
+    expect(
+      await driver.query(
+        `SELECT txid, block_height, doc ->> '$.nativeAmounts' AS amounts
+           FROM tx_chain ORDER BY txid`
+      )
+    ).deep.equals([
+      { txid: 'a', block_height: 900000, amounts: '{"":"1","token":"7"}' },
+      { txid: 'b', block_height: 1, amounts: '{"":"1"}' }
+    ])
+    expect(await driver.query('SELECT txid FROM tx_aside')).deep.equals([])
     queue.stop()
   })
 

@@ -1,5 +1,6 @@
 import { EdgeTx } from '../../types/types'
 import { EdgeSqlDriver, EdgeSqlStatement } from './db-driver'
+import { mergeDocuments } from './db-schema'
 import { asEdgeTx } from './tx-cleaners'
 import { saveTxStatements } from './tx-writer'
 
@@ -34,23 +35,24 @@ export function moveTxsAside(walletId: string): EdgeSqlStatement[] {
 }
 
 /**
- * Puts the rows back, and merges the reports written since over them.
+ * Puts the rows back, and merges the ones written since over them.
  *
  * A report covers one asset, so keeping only the newer row would lose what
- * the older one held for the others.
+ * the older one held for the others. The newer ones are read from the table
+ * itself, since an engine also writes there without going through the queue.
  */
-export function putTxsBackUnder(
-  walletId: string,
-  landed: EdgeTx[]
-): EdgeSqlStatement[] {
+export function putTxsBackUnder(walletId: string): EdgeSqlStatement[] {
   return [
     {
       sql: `INSERT INTO tx_chain (wallet_id, txid, doc)
             SELECT wallet_id, txid, doc FROM tx_aside WHERE wallet_id = ?
-            ON CONFLICT (wallet_id, txid) DO UPDATE SET doc = excluded.doc`,
+            ON CONFLICT (wallet_id, txid)
+            DO UPDATE SET doc = ${mergeDocuments(
+              'excluded.doc',
+              'tx_chain.doc'
+            )}`,
       params: [walletId]
     },
-    ...saveTxStatements(landed),
     ...dropTxsAside(walletId)
   ]
 }
@@ -126,6 +128,6 @@ export async function restoreTxsAside(driver: EdgeSqlDriver): Promise<void> {
     let merging = true
     while (merging) merging = await mergeTxsAside(driver, walletId)
     // What is left has no newer row to merge:
-    await driver.batch(putTxsBackUnder(walletId, []))
+    await driver.batch(putTxsBackUnder(walletId))
   }
 }
