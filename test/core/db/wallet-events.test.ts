@@ -21,6 +21,7 @@ import {
 } from '../../fake/fake-currency-plugin'
 import { fakeUser } from '../../fake/fake-user'
 import { findTestDatabase } from '../../fake/wallet-cache-rows'
+import { waitFor } from './db-fixtures'
 
 /**
  * What a wallet tells its listeners, now that it reads its transactions from
@@ -74,17 +75,6 @@ async function setup(world?: EdgeFakeWorld, device?: string): Promise<Fixture> {
     changeSettings: async settings =>
       await account.currencyConfig.fakecoin.changeUserSettings(settings)
   }
-}
-
-async function waitFor(
-  condition: () => boolean | Promise<boolean>,
-  what: string
-): Promise<void> {
-  for (let i = 0; i < 300; ++i) {
-    if (await condition()) return
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
-  throw new Error(`Timed out waiting for ${what}`)
 }
 
 async function waitForTx(
