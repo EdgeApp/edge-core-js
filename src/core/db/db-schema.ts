@@ -15,7 +15,8 @@
  */
 
 /**
- * Bumped whenever the shape of a table, view or trigger below changes.
+ * Bumped whenever the shape of a table, index, view or trigger below changes.
+ * A file already at this version runs none of these statements again.
  *
  * There is no migration path and there does not need to be one: a version
  * mismatch drops the schema and recreates it, rather than trying to move data
@@ -29,7 +30,7 @@
  * resync. They do not replace the triggers, though: a device keeps the ones
  * its schema was created with, and they hold a copy of the same SQL.
  */
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 7
 
 const documentTables = `
 CREATE TABLE tx_chain (
