@@ -634,6 +634,70 @@ describe('wallet events', function () {
     }
   })
 
+  it('keeps an unsaved edit that this version cannot read', async function () {
+    this.timeout(15000)
+    const fixture = await setup()
+    const { account, wallet } = fixture
+    const edit = async (name: string): Promise<string> =>
+      await wallet
+        .saveTxMetadata({ txid: 'a', tokenId: null, metadata: { name } })
+        .then(() => 'saved', String)
+    try {
+      await fixture.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      const tx = await waitForTx(wallet, 'a')
+      await wallet.sync()
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      expect(await edit('Private Name')).includes('refuses to write')
+      fakeWorldTestConfig.failWrite = undefined
+
+      // Another version of the app left a document this one refuses:
+      const { driver } = await findTestDatabase(account)
+      await driver.exec([
+        {
+          sql: `UPDATE tx_meta SET doc = jsonb_set(doc, '$.internal', 'maybe')
+                 WHERE txid = 'a' AND wallet_id = ?`,
+          params: [wallet.id]
+        }
+      ])
+      const readRow = async (): Promise<unknown> =>
+        await driver.query(
+          `SELECT json(doc) AS doc FROM tx_meta
+            WHERE txid = 'a' AND wallet_id = ?`,
+          [wallet.id]
+        )
+      const before = await readRow()
+
+      // The flush says so, and leaves it:
+      logs.length = 0
+      const findWarning = (): string | undefined =>
+        logs.find(line => line.includes('cannot read the unsaved metadata'))
+      await wallet.sync()
+      await waitFor(() => findWarning() != null, 'the warning')
+      expect(findWarning()).includes(' a: TypeError: ')
+      expect(logs.join()).not.includes('Private Name')
+      expect(await readRow()).deep.equals(before)
+
+      // An edit does not take its place:
+      expect(await edit('Newer')).includes('an earlier edit cannot be read')
+      expect(await readRow()).deep.equals(before)
+
+      // The transaction itself can still be saved, and saved again:
+      const writes: string[] = []
+      fakeWorldTestConfig.onWrite = path => {
+        if (path.includes('transaction/')) writes.push(path)
+      }
+      await wallet.saveTx(tx)
+      expect(writes.length).equals(1)
+      await wallet.saveTx(tx)
+      expect(writes.length).equals(1)
+      expect(await readRow()).deep.equals(before)
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onWrite = undefined
+      await account.logout()
+    }
+  })
+
   it('never saves an unsaved edit over a synced file it cannot read', async function () {
     this.timeout(15000)
     const fixture = await setup(undefined, 'phone')
