@@ -1657,6 +1657,78 @@ describe('one-shot metadata mirror', function () {
     expect(reads.size).equals(0)
   })
 
+  it('reads each file once on a new device', async function () {
+    this.timeout(15000)
+    const { world, walletId } = await makeDeviceWithFiles()
+    const reads: string[] = []
+    fakeWorldTestConfig.onRead = path => {
+      if (path.includes('data/transaction/')) reads.push(path)
+    }
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      cleanDevice: true
+    })
+    const account = await context.loginWithPassword(
+      fakeUser.username,
+      fakeUser.password,
+      { otpKey: 'HELLO' }
+    )
+    try {
+      await account.waitForCurrencyWallet(walletId)
+      await waitFor(
+        async () => (await mirrored(account, walletId)) === 1,
+        'the mirror'
+      )
+      // The sync's own pass runs beside the full copy:
+      await new Promise(resolve => setTimeout(resolve, 300))
+      for (const txid of ['m1', 'm2', 'm3']) {
+        expect((await metaRow(account, walletId, txid))?.name).equals(
+          `Name ${txid}`
+        )
+      }
+      expect(reads.length).equals(3)
+      expect(new Set(reads).size).equals(3)
+    } finally {
+      await account.logout()
+    }
+  })
+
+  it('copies a large sync in chunks', async function () {
+    this.timeout(15000)
+    const { world, walletId } = await makeDeviceWithFiles()
+    const next = await setup(world, 'phone')
+    try {
+      await waitFor(
+        async () => (await mirrored(next.account, walletId)) === 1,
+        'the mirror'
+      )
+      await new Promise(resolve => setTimeout(resolve, 200))
+      const { driver } = await findTestDatabase(next.account)
+      const { batch } = driver
+      const sizes: number[] = []
+      driver.batch = async statements => {
+        const writes = statements.filter(({ sql, params = [] }) => {
+          return sql.includes('INTO tx_meta') && params[0] === walletId
+        })
+        if (writes.length > 0) sizes.push(writes.length)
+        return await batch(statements)
+      }
+
+      // The fake server sends the whole repo once it has something new:
+      txMetaMirrorConfig.chunkSize = 1
+      const other = await setup(world, 'tablet')
+      await other.wallet.renameWallet('Renamed Elsewhere')
+      await other.wallet.sync()
+      await other.account.logout()
+      sizes.length = 0
+      await next.wallet.sync()
+      await waitFor(() => sizes.length >= 3, 'the copy')
+      expect(sizes).deep.equals([1, 1, 1])
+    } finally {
+      await next.account.logout()
+    }
+  })
+
   it('leaves a newer row alone', async function () {
     this.timeout(15000)
     const { world, walletId } = await makeDeviceWithFiles()

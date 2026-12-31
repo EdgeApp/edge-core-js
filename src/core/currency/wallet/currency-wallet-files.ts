@@ -32,6 +32,7 @@ import {
   TxMetaExtras,
   TxMetaWrite
 } from '../../db/meta-writer'
+import { findUncopiedFiles, txMetaMirrorConfig } from '../../db/tx-meta-mirror'
 import { readTx } from '../../db/tx-query'
 import { toApiInput } from '../../root-pixie'
 import { RootState } from '../../root-reducer'
@@ -1477,20 +1478,27 @@ export async function reloadWalletFiles(
   // out instead:
   const changed = changedTxidHashes(changes)
   const changedTxids: string[] = []
+  const fileErrors: string[] = []
   let copied = true
-  if (changed.length > 0) {
+  const { chunkSize } = txMetaMirrorConfig
+  for (let start = 0; start < changed.length; start += chunkSize) {
+    const chunk = await findUncopiedFiles(
+      input,
+      changes,
+      changed.slice(start, start + chunkSize)
+    )
+    if (chunk.length === 0) continue
+
     // In the queue, or an edit saved between the read and the write would
-    // have its row replaced by the file from before it:
+    // have its row replaced by the file from before it. One chunk at a time,
+    // so an edit does not wait for all of them:
     await queueMetadataChange(input, async () => {
-      const files = await loadTxFiles(input, changed)
-      const fileErrors: string[] = []
-      for (const txidHash of changed) {
+      const files = await loadTxFiles(input, chunk)
+      for (const txidHash of chunk) {
         if (files[txidHash] != null) continue
         const fileError = await findTxFileError(input, txidHash)
         if (fileError != null) fileErrors.push(fileError)
       }
-      logTxFileErrors(input, fileErrors)
-      if (fileErrors.length > 0) copied = false
       const writes = Object.keys(files).map(txidHash => ({
         txid: files[txidHash].txid,
         file: files[txidHash]
@@ -1502,6 +1510,8 @@ export async function reloadWalletFiles(
       }
     })
   }
+  logTxFileErrors(input, fileErrors)
+  if (fileErrors.length > 0) copied = false
 
   await loadAddressFiles(input)
   await flushDirtyTxMeta(input).catch(error => input.props.onError(error))
