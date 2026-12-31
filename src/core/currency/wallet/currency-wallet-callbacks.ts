@@ -31,10 +31,7 @@ import {
   walletTxWriteQueue
 } from '../../db/tx-write-queue'
 import { StorageWalletStatus } from '../../storage/storage-reducer'
-import {
-  getStorageWalletLastChanges,
-  hashStorageWalletFilename
-} from '../../storage/storage-selectors'
+import { getStorageWalletLastChanges } from '../../storage/storage-selectors'
 import { asIntegerString } from './currency-wallet-cleaners'
 import {
   findShownAssets,
@@ -519,7 +516,12 @@ export function makeCurrencyWalletCallbacks(
         }
 
         // Ensure the transaction has metadata:
-        const txidHash = hashStorageWalletFilename(state, walletId, txid)
+        const { creationDate, fileName, txidHash } = deriveFileNameFields(
+          state,
+          walletId,
+          txid,
+          tx.date
+        )
 
         // Setup the metadata in memory only if we don't have if for the
         // transaction. Transaction metadata share a single file with the core,
@@ -532,12 +534,6 @@ export function makeCurrencyWalletCallbacks(
           input.props.walletState.fileNames[txidHash] == null &&
           txFileNames[txidHash] == null
         ) {
-          const { creationDate, fileName } = deriveFileNameFields(
-            state,
-            walletId,
-            txid,
-            tx.date
-          )
           txFileNames[txidHash] = { creationDate, fileName }
         }
 
