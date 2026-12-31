@@ -1,13 +1,16 @@
 import { expect } from 'chai'
 import elliptic from 'elliptic'
-import { describe, it } from 'mocha'
+import { afterEach, describe, it } from 'mocha'
 
 import { getInternalStuff } from '../../../src/core/context/internal-api'
+import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import {
   decryptLobbyReply,
   encryptLobbyReply
 } from '../../../src/core/login/lobby'
 import { makeFakeEdgeWorld, makeFakeIo } from '../../../src/index'
+import { wasEdgeLobbyReply } from '../../../src/types/server-cleaners'
+import { expectRejection } from '../../expect-rejection'
 
 const quiet = { onLog() {} }
 
@@ -16,6 +19,10 @@ const secp256k1 = new EC('secp256k1')
 const contextOptions = { apiKey: '', appId: '' }
 
 describe('edge login lobby', function () {
+  afterEach(function () {
+    fakeWorldTestConfig.onFetch = undefined
+  })
+
   it('round-trip data', function () {
     const io = makeFakeIo()
     const keypair = secp256k1.genKeyPair({ entropy: io.random(32) })
@@ -57,5 +64,60 @@ describe('edge login lobby', function () {
     } finally {
       lobby.close()
     }
+  })
+
+  it('shuts once, whatever the result', async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+    const internals = getInternalStuff(context)
+
+    let posts = 0
+    fakeWorldTestConfig.onFetch = async method => {
+      if (method === 'POST') ++posts
+    }
+    const lobby = await internals.makeLobby({}, 10)
+    await Promise.all([lobby.shut(), lobby.shut()])
+    await lobby.shut()
+    expect(posts).equals(1)
+    lobby.close()
+
+    // A failure is shared too, instead of being tried again:
+    const broken = await internals.makeLobby({}, 10)
+    let failures = 0
+    fakeWorldTestConfig.onFetch = async method => {
+      if (method !== 'POST') return
+      ++failures
+      throw new Error('No signal')
+    }
+    await expectRejection(broken.shut())
+    const failuresOnce = failures
+    await expectRejection(broken.shut())
+    expect(failures).equals(failuresOnce)
+    broken.close()
+  })
+
+  it('reports an unreadable reply as an error', async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+    const internals = getInternalStuff(context)
+    const lobby = await internals.makeLobby({}, 10)
+    const error = new Promise<unknown>(resolve => {
+      lobby.on('error', resolve)
+    })
+
+    // Encrypt to a key the lobby does not have:
+    const io = makeFakeIo()
+    const wrongKey = secp256k1.genKeyPair({ entropy: io.random(32) })
+    const reply = encryptLobbyReply(
+      io,
+      Uint8Array.from(wrongKey.getPublic().encodeCompressed()),
+      {}
+    )
+    await internals.authRequest('POST', `/v2/lobby/${lobby.lobbyId}`, {
+      data: wasEdgeLobbyReply(reply)
+    })
+    expect(await error).not.equals(undefined)
+    expect(lobby.replies).deep.equals([])
+    lobby.close()
   })
 })

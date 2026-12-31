@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- added: Share wallets between accounts, view-only or with spending, using `EdgeAccount.requestWalletShare`, `offerWalletShare`, `approveWalletShare`, and `acceptWalletShare`. Cancelling a request to receive wallets ends it, so it can no longer be answered.
+- added: `EdgeCurrencyWallet.canSign`, `viewOnly`, and `sharingState`.
+
 ## 2.56.0 (2026-12-26)
 
 - changed: Fake-world `allowNetworkAccess` also fakes the login/info/sync hosts under `*.edgetest.co`.

@@ -48,6 +48,10 @@ class EdgeLobby extends Bridgeable<
     return this._lobby.replies
   }
 
+  shut(): Promise<void> {
+    return this._lobby.shut()
+  }
+
   close(): void {
     this._cleanups.forEach(f => f())
     close(this)

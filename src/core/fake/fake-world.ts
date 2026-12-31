@@ -93,19 +93,19 @@ async function saveRepo(
 }
 
 /**
- * Creates a fake Edge server for unit testing.
- */
-/**
- * Test hooks for the fake world's disk, following the same
+ * Test hooks for the fake world's disk and network, following the same
  * mutable-config pattern as `accountCacheSaverConfig`. Each gate holds
  * the matching disklet call AFTER it has done its work and before it
  * returns, so a test can park a loader on the value it already read,
  * or a writer on the file it already wrote, and interleave something
- * else in that window.
+ * else in that window. The fetch hook runs before each request to the
+ * fake server, so a test can fail one by throwing, or slip another
+ * request in ahead of it.
  */
 export const fakeWorldTestConfig: {
   readGate?: Promise<void>
   writeGate?: Promise<void>
+  onFetch?: (method: string, uri: string) => Promise<void>
 } = {}
 
 function makeGatedDisklet(disklet: Disklet): Disklet {
@@ -160,7 +160,11 @@ export function makeFakeWorld(
         extraFiles = {}
       } = opts
 
-      const fakeFetch = makeFetchFunction(fakeServer)
+      const serverFetch = makeFetchFunction(fakeServer)
+      const fakeFetch: EdgeFetchFunction = async (uri, opts) => {
+        await fakeWorldTestConfig.onFetch?.(opts?.method ?? 'GET', uri)
+        return await serverFetch(uri, opts)
+      }
       const fetch: EdgeFetchFunction = !allowNetworkAccess
         ? fakeFetch
         : (uri, opts) => {

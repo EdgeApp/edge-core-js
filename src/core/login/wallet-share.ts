@@ -30,7 +30,12 @@ import {
 import { ApiInput } from '../root-pixie'
 import { makeLocalDisklet } from '../storage/repo'
 import { makeWalletShareKeysKit } from './keys'
-import { fetchLobbyRequest, makeLobby, sendLobbyReply } from './lobby'
+import {
+  fetchLobbyRequest,
+  makeLobby,
+  sendFirstLobbyReply,
+  sendLobbyReply
+} from './lobby'
 import { applyKit, decryptChildKey } from './login'
 import { asEdgeWalletInfo, wasEdgeWalletInfo } from './login-types'
 
@@ -380,6 +385,7 @@ export async function requestWalletShare(
     out.state = 'closed'
     update(out)
     close(out)
+    await lobby.shut()
   }
 
   function handleSoftError(error: unknown): void {
@@ -388,6 +394,7 @@ export async function requestWalletShare(
   }
 
   function handleError(error: unknown): void {
+    if (cancelled) return
     for (const cleanup of cleanups) cleanup()
     out.state = 'error'
     out.error = error
@@ -395,20 +402,15 @@ export async function requestWalletShare(
     close(out)
   }
 
+  function handleBadReply(error: unknown): void {
+    if (claimPendingShare(out)) handleError(error)
+  }
+
   async function handleReply(reply: unknown): Promise<void> {
     if (!claimPendingShare(out)) return
 
-    let payload: WalletSharePayload
-    try {
-      payload = asWalletSharePayload(reply)
-    } catch (error: unknown) {
-      // Keep listening for a valid reply; do not tear down the lobby yet.
-      out.state = 'pending'
-      handleSoftError(error)
-      return
-    }
-
     for (const cleanup of cleanups) cleanup()
+    const payload = asWalletSharePayload(reply)
     const specs = payload.wallets.map(entry => ({
       walletId: entry.id,
       mode: entry.mode
@@ -438,6 +440,7 @@ export async function requestWalletShare(
   const lobby = await makeLobby(ai, { timeout: opts.timeout })
   const cleanups = [
     lobby.close,
+    lobby.on('badReply', handleBadReply),
     lobby.on('error', handleSoftError),
     lobby.on('reply', reply => {
       handleReply(reply).catch(handleError)
@@ -488,6 +491,7 @@ export async function offerWalletShare(
   }
 
   function handleError(error: unknown): void {
+    if (cancelled) return
     for (const cleanup of cleanups) cleanup()
     out.state = 'error'
     out.error = error
@@ -495,25 +499,20 @@ export async function offerWalletShare(
     close(out)
   }
 
+  function handleBadReply(error: unknown): void {
+    if (claimPendingShare(out)) handleError(error)
+  }
+
   async function handleReply(reply: unknown): Promise<void> {
     if (!claimPendingShare(out)) return
 
-    let handshake: WalletShareHandshake
-    try {
-      handshake = asWalletShareHandshake(reply)
-    } catch (error: unknown) {
-      out.state = 'pending'
-      handleSoftError(error)
-      return
-    }
-
     for (const cleanup of cleanups) cleanup()
+    const handshake = asWalletShareHandshake(reply)
     out.counterpartyName = handshake.displayName
     out.error = undefined
     update(out)
 
-    const receiverLobby = await fetchLobbyRequest(ai, handshake.lobbyId)
-    await sendLobbyReply(ai, handshake.lobbyId, receiverLobby, replyData)
+    await sendFirstLobbyReply(ai, handshake.lobbyId, replyData)
     await recordShares(
       ai,
       accountId,
@@ -534,6 +533,7 @@ export async function offerWalletShare(
   const lobby = await makeLobby(ai, { timeout: opts.timeout })
   const cleanups = [
     lobby.close,
+    lobby.on('badReply', handleBadReply),
     lobby.on('error', handleSoftError),
     lobby.on('reply', reply => {
       handleReply(reply).catch(handleError)
@@ -560,19 +560,13 @@ export async function approveWalletShare(
 ): Promise<void> {
   ai.props.log.breadcrumb('approveWalletShare', {})
 
-  const lobbyRequest = await fetchLobbyRequest(ai, lobbyId)
   const payload = await buildSharePayload(
     ai,
     accountId,
     specs,
     opts.displayName
   )
-  await sendLobbyReply(
-    ai,
-    lobbyId,
-    lobbyRequest,
-    wasWalletSharePayload(payload)
-  )
+  await sendFirstLobbyReply(ai, lobbyId, wasWalletSharePayload(payload))
   await recordShares(
     ai,
     accountId,
@@ -604,6 +598,7 @@ export async function acceptWalletShare(
     out.state = 'closed'
     update(out)
     close(out)
+    await receiverLobby.shut()
   }
 
   function handleSoftError(error: unknown): void {
@@ -612,6 +607,7 @@ export async function acceptWalletShare(
   }
 
   function handleError(error: unknown): void {
+    if (cancelled) return
     for (const cleanup of cleanups) cleanup()
     out.state = 'error'
     out.error = error
@@ -619,19 +615,15 @@ export async function acceptWalletShare(
     close(out)
   }
 
+  function handleBadReply(error: unknown): void {
+    if (claimPendingShare(out)) handleError(error)
+  }
+
   async function handleReply(reply: unknown): Promise<void> {
     if (!claimPendingShare(out)) return
 
-    let payload: WalletSharePayload
-    try {
-      payload = asWalletSharePayload(reply)
-    } catch (error: unknown) {
-      out.state = 'pending'
-      handleSoftError(error)
-      return
-    }
-
     for (const cleanup of cleanups) cleanup()
+    const payload = asWalletSharePayload(reply)
     const specs = payload.wallets.map(entry => ({
       walletId: entry.id,
       mode: entry.mode
@@ -660,6 +652,7 @@ export async function acceptWalletShare(
 
   const cleanups = [
     receiverLobby.close,
+    receiverLobby.on('badReply', handleBadReply),
     receiverLobby.on('error', handleSoftError),
     receiverLobby.on('reply', reply => {
       handleReply(reply).catch(handleError)
