@@ -1,6 +1,7 @@
 import {
   asArray,
   asBoolean,
+  asJSON,
   asNumber,
   asObject,
   asOptional,
@@ -126,6 +127,9 @@ export const asEdgeTx = asObject<EdgeTx>({
   makeTxParams: asOptional(asEdgeMakeTxParams),
   swapData: asOptional(asEdgeTxSwap)
 })
+
+/** A stored document, as the text a query returns. */
+export const asEdgeTxText = asJSON(asEdgeTx)
 
 /** The reverse: an `EdgeTx` back into the JSON the document holds. */
 export const wasEdgeTx = uncleaner(asEdgeTx)

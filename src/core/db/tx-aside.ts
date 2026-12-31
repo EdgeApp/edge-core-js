@@ -1,7 +1,7 @@
 import { EdgeTx } from '../../types/types'
 import { EdgeSqlDriver, EdgeSqlStatement } from './db-driver'
 import { mergeDocuments } from './db-schema'
-import { asEdgeTx } from './tx-cleaners'
+import { asEdgeTxText } from './tx-cleaners'
 import { saveTxStatements } from './tx-writer'
 
 /**
@@ -79,7 +79,7 @@ async function mergeTxsAside(
   const landed: EdgeTx[] = []
   for (const row of rows) {
     try {
-      landed.push(asEdgeTx(JSON.parse(row.doc)))
+      landed.push(asEdgeTxText(row.doc))
     } catch (error: unknown) {
       // No reader can use this row either, so the older one replaces it.
     }
