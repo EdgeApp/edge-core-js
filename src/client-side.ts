@@ -120,7 +120,15 @@ function iterateStream<T>(
   const out: AsyncIterableIterator<T> = {
     next: async () => {
       if (!streamClosed) {
-        if (stream == null) stream = await open()
+        if (stream == null) {
+          const opened = await open()
+          // The client may have lost interest while the stream was opening:
+          if (streamClosed) {
+            close(opened)
+            return { done: true, value: undefined }
+          }
+          stream = opened
+        }
         const out = await stream.next()
         if (!out.done) return out
         close(stream)
