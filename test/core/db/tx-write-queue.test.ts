@@ -21,6 +21,7 @@ import { saveTxs } from '../../../src/core/db/tx-writer'
 import { makeMemorySqlDriver } from '../../../src/io/node/node-sql-driver'
 import { EdgeTx } from '../../../src/types/types'
 import { expectRejection } from '../../expect-rejection'
+import { waitFor } from './db-fixtures'
 
 /**
  * A wallet's transaction writes.
@@ -75,14 +76,6 @@ async function storedTxids(driver: EdgeSqlDriver): Promise<string[]> {
     'SELECT txid FROM tx_chain ORDER BY rowid'
   )
   return rows.map(row => row.txid)
-}
-
-async function waitFor(condition: () => boolean): Promise<void> {
-  for (let i = 0; i < 200; ++i) {
-    if (condition()) return
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
-  throw new Error('Timed out waiting for a test condition')
 }
 
 describe('transaction write queue', function () {

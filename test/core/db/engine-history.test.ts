@@ -17,6 +17,7 @@ import {
 } from '../../fake/fake-currency-plugin'
 import { fakeUser } from '../../fake/fake-user'
 import { findTestDatabase } from '../../fake/wallet-cache-rows'
+import { waitFor } from './db-fixtures'
 
 /**
  * An engine with its own storage reports a transaction when it changes, so
@@ -67,15 +68,6 @@ async function historyImported(
     [walletId]
   )
   return row?.history_imported === 1
-}
-
-/** Waits for a condition the wallet reaches in the background. */
-async function waitUntil(check: () => Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 300; ++i) {
-    if (await check()) return
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
-  throw new Error('Timed out waiting for a test condition')
 }
 
 /** What a read has done after a moment: still waiting, an error, or txids. */
@@ -219,7 +211,7 @@ describe('engine history', function () {
       await account.currencyConfig.fakecoin.changeUserSettings({
         txs: { new1: { nativeAmount: '25' } }
       })
-      await waitUntil(async () => failures > 0)
+      await waitFor(async () => failures > 0)
       const added: string[] = []
       wallet.on('newTransactions', txs => added.push(...txs.map(tx => tx.txid)))
 
@@ -230,7 +222,7 @@ describe('engine history', function () {
         'not implemented'
       )
       await waitForTxids(wallet, ['new1', 'old1'])
-      await waitUntil(async () => added.includes('new1'))
+      await waitFor(async () => added.includes('new1'))
     } finally {
       fakePluginTestConfig.failResync = undefined
       await account.logout()
@@ -264,7 +256,7 @@ describe('engine history', function () {
       }
       const first = wallet.resyncBlockchain()
       const second = wallet.resyncBlockchain().catch(String)
-      await waitUntil(async () => events.length > 0)
+      await waitFor(async () => events.length > 0)
       await new Promise(resolve => setTimeout(resolve, 50))
       gate.release()
       await first
@@ -283,7 +275,7 @@ describe('engine history', function () {
     const first = await login(world, 'phone')
     await waitForTxids(first.wallet, ['old1'])
     const walletId = first.wallet.id
-    await waitUntil(async () => await historyImported(first.account, walletId))
+    await waitFor(async () => await historyImported(first.account, walletId))
 
     // The engine never gets as far as forgetting anything:
     let started = false
@@ -292,7 +284,7 @@ describe('engine history', function () {
       await new Promise(() => {})
     }
     first.wallet.resyncBlockchain().catch(() => {})
-    await waitUntil(async () => started)
+    await waitFor(async () => started)
     expect(await peek(first.wallet)).equals('')
     await new Promise(resolve => setTimeout(resolve, 200))
     await first.account.logout()
@@ -352,7 +344,7 @@ describe('engine history', function () {
         txs: { old1: { nativeAmount: '25', blockHeight: 0 } }
       })
       const { driver } = await findTestDatabase(account)
-      await waitUntil(async () => {
+      await waitFor(async () => {
         const rows = await driver.query(
           'SELECT txid FROM tx_chain WHERE wallet_id = ?',
           [wallet.id]
@@ -360,7 +352,7 @@ describe('engine history', function () {
         return rows.length === 1
       })
       list.release()
-      await waitUntil(async () => await historyImported(account, wallet.id))
+      await waitFor(async () => await historyImported(account, wallet.id))
       const [tx] = await wallet.getTransactions({ tokenId: null })
       expect(tx.nativeAmount).equals('25')
       expect(tx.blockHeight).equals(0)
@@ -398,7 +390,7 @@ describe('engine history', function () {
     const first = await login(world, 'phone')
     await waitForTxids(first.wallet, ['old1'])
     const walletId = first.wallet.id
-    await waitUntil(async () => await historyImported(first.account, walletId))
+    await waitFor(async () => await historyImported(first.account, walletId))
     await first.account.logout()
 
     const next = await login(world, 'phone')
@@ -485,7 +477,7 @@ describe('engine history', function () {
     }
     const first = await login(world, 'phone')
     const walletId = first.wallet.id
-    await waitUntil(async () => declared.length > 0)
+    await waitFor(async () => declared.length > 0)
     await Promise.all(declared)
     expect(await peek(first.wallet)).equals('waiting')
     expect(await historyImported(first.account, walletId)).equals(false)
@@ -527,7 +519,7 @@ describe('engine history', function () {
       expect(await historyImported(account, wallet.id)).equals(false)
 
       fakePluginTestConfig.failGetTransactions = undefined
-      await waitUntil(async () => await historyImported(account, wallet.id))
+      await waitFor(async () => await historyImported(account, wallet.id))
       expect(await peek(wallet)).equals('old1')
     } finally {
       await account.logout()
@@ -552,7 +544,7 @@ describe('engine history', function () {
     try {
       await wallet.changeEnabledTokenIds(['badf00d5'])
       fakePluginTestConfig.failGetTransactions = { tokenId: 'badf00d5' }
-      await waitUntil(async () => (await peek(wallet)) === 'old1')
+      await waitFor(async () => (await peek(wallet)) === 'old1')
       expect(await wallet.getNumTransactions({ tokenId: null })).equals(1)
 
       // The one that failed is an error, not an empty list, and the import
@@ -561,7 +553,7 @@ describe('engine history', function () {
       expect(await historyImported(account, wallet.id)).equals(false)
 
       fakePluginTestConfig.failGetTransactions = undefined
-      await waitUntil(async () => await historyImported(account, wallet.id))
+      await waitFor(async () => await historyImported(account, wallet.id))
       expect(await readToken()).equals('old2')
     } finally {
       await account.logout()
@@ -583,7 +575,7 @@ describe('engine history', function () {
       expect(await historyImported(account, wallet.id)).equals(false)
 
       txWriteQueueConfig.beforeSave = undefined
-      await waitUntil(async () => await historyImported(account, wallet.id))
+      await waitFor(async () => await historyImported(account, wallet.id))
       expect(await peek(wallet)).equals('old1')
     } finally {
       await account.logout()
@@ -604,7 +596,7 @@ describe('engine history', function () {
     ]
     const next = await login(world, 'phone')
     try {
-      await waitUntil(async () => {
+      await waitFor(async () => {
         const [tx] = await next.wallet.getTransactions({ tokenId: null })
         return tx.blockHeight === 7
       })
@@ -640,11 +632,11 @@ describe('engine history', function () {
         tokenData: new Map()
       }
       await txDatabase.saveTxs([tx])
-      await waitUntil(async () => heard.length === 1)
+      await waitFor(async () => heard.length === 1)
       await txDatabase.batchWrite({
         patchTxs: [{ txid: 'handmade', blockHeight: 5 }]
       })
-      await waitUntil(async () => heard.length === 2)
+      await waitFor(async () => heard.length === 2)
       expect(heard).deep.equals(['handmade', 'handmade'])
       remove()
     } finally {

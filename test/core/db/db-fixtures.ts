@@ -109,6 +109,18 @@ export async function nearestRate(
   return rows[0]?.rate
 }
 
+/** Waits for something that happens in the background. */
+export async function waitFor(
+  condition: () => boolean | Promise<boolean>,
+  what: string = 'a test condition'
+): Promise<void> {
+  for (let i = 0; i < 300; ++i) {
+    if (await condition()) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error(`Timed out waiting for ${what}`)
+}
+
 /** Rebuilds one derived table, whatever its recorded version says. */
 export async function reindexTable(
   driver: EdgeSqlDriver,
