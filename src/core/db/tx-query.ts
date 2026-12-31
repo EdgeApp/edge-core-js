@@ -8,6 +8,7 @@ import {
   asTuple,
   asValue
 } from 'cleaners'
+import { base64 } from 'rfc4648'
 
 import {
   EdgeAccountTxPage,
@@ -16,6 +17,7 @@ import {
   EdgeTx
 } from '../../types/types'
 import { asTokenIdMap } from '../../util/asMap'
+import { utf8 } from '../../util/encoding'
 import { EdgeSqlDriver, EdgeSqlValue } from './db-driver'
 import { DEFAULT_FIAT_SQL } from './db-schema'
 import { assertNoScan } from './query-plan'
@@ -116,12 +118,12 @@ const asCursor = asJSON(
 )
 
 function encodeCursor(cursor: Cursor): string {
-  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64')
+  return base64.stringify(utf8.parse(JSON.stringify(cursor)))
 }
 
 function decodeCursor(text: string): Cursor {
   try {
-    return asCursor(Buffer.from(text, 'base64').toString('utf8'))
+    return asCursor(utf8.stringify(base64.parse(text)))
   } catch (error: unknown) {
     throw new TypeError('Invalid transaction query cursor')
   }
