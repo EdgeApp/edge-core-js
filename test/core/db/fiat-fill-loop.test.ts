@@ -14,7 +14,7 @@ import { hideProperties } from '../../../src/io/hidden-properties'
 import { makeNodeSqlDriverFactory } from '../../../src/io/node/node-sql-driver'
 import { fakeUser } from '../../fake/fake-user'
 import { findTestDatabase } from '../../fake/wallet-cache-rows'
-import { waitFor } from './db-fixtures'
+import { makeTx, waitFor } from './db-fixtures'
 
 /**
  * The loop that fills fiat amounts while an account is logged in.
@@ -54,7 +54,7 @@ describe('fiat fill loop', function () {
       async fetch(uri: string, opts: any): Promise<any> {
         if (!uri.includes('/v3/rates')) throw new Error('Offline')
         ++requests
-        const body = reply(JSON.parse(opts.body))
+        const body = await reply(JSON.parse(opts.body))
         return {
           ok: true,
           status: 200,
@@ -349,6 +349,45 @@ describe('fiat fill loop', function () {
     const page = await account.transactions.queryTxs({})
     expect(page.transactions[0].fiatAmounts?.get(null)).is.a('number')
     expect(requests).equals(5)
+    await account.logout()
+  })
+
+  it('comes back soon for a change during a pass', async function () {
+    fiatFillConfig.interval = 1000
+    fiatFillConfig.maxInterval = 60 * 1000
+    let release = (): void => {}
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    // The server knows no rate, so each pass comes to nothing:
+    reply = async body => {
+      if (requests === 1) await gate
+      return body
+    }
+    const { context } = await setup()
+    const account = await login(context)
+    const { driver } = await findTestDatabase(account)
+    await saveTxs(driver, [
+      makeTx({
+        walletId: account.activeWalletIds[0],
+        // Too recent for the answer to be final, so each pass asks again:
+        date: new Date().toISOString()
+      })
+    ])
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    await waitFor(() => requests === 1, 'the held pass')
+
+    const { changed } = await findTestDatabase(account)
+    changed([{ walletId: account.activeWalletIds[0], txid: 'tx' }])
+    await wait(500)
+    expect(requests).equals(1)
+    release()
+    const start = Date.now()
+    await waitFor(() => requests === 2, 'the next pass')
+    // An idle pass would have doubled the wait:
+    expect(Date.now() - start).lessThan(1700)
     await account.logout()
   })
 })
