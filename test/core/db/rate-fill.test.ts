@@ -576,6 +576,21 @@ describe('rate fill', function () {
     })
   })
 
+  it('corrects a multiplier when no amount is blank', async function () {
+    await withFixture(async fixture => {
+      const server = makeFakeServer()
+      await saveTxs(fixture.driver, [makeTx('tx1', NOON)])
+      await fill(fixture, server)
+
+      const result = await fill(fixture, server, {
+        checkTokens: true,
+        lookupToken: () => ({ currencyCode: 'BTC', multiplier: '10000000' })
+      })
+      expect(await readAmounts(fixture)).deep.equals([680000])
+      expect(result.changed).deep.equals([{ walletId: 'W1', txid: 'tx1' }])
+    })
+  })
+
   it('stops asking about an asset with no rate', async function () {
     await withFixture(async fixture => {
       await saveTxs(fixture.driver, [makeTx('tx1', NOON)])

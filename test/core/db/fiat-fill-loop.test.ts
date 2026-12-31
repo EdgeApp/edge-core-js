@@ -14,6 +14,7 @@ import { hideProperties } from '../../../src/io/hidden-properties'
 import { makeNodeSqlDriverFactory } from '../../../src/io/node/node-sql-driver'
 import { fakeUser } from '../../fake/fake-user'
 import { findTestDatabase } from '../../fake/wallet-cache-rows'
+import { waitFor } from './db-fixtures'
 
 /**
  * The loop that fills fiat amounts while an account is logged in.
@@ -127,6 +128,40 @@ describe('fiat fill loop', function () {
 
     const next = await login(context)
     expect(next.transactions.localSettings.defaultIsoFiat).equals('iso:USD')
+    await next.logout()
+  })
+
+  it('corrects an old multiplier at the next login', async function () {
+    reply = body => ({
+      ...body,
+      crypto: body.crypto.map((row: any) => ({ ...row, rate: 2 }))
+    })
+    const { context } = await setup()
+    const account = await login(context)
+    await addTxs(account, 1)
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    const readAmount = async (account: EdgeAccount): Promise<unknown> => {
+      const { driver } = await findTestDatabase(account)
+      const [row] = await driver.query<{ fiat_amount: number | null }>(
+        'SELECT fiat_amount FROM tx_asset_idx'
+      )
+      return row.fiat_amount
+    }
+    await waitFor(async () => (await readAmount(account)) != null, 'the amount')
+    const right = await readAmount(account)
+
+    // As if the plugin had said something else until now:
+    const { driver } = await findTestDatabase(account)
+    await driver.batch([
+      { sql: "UPDATE token SET multiplier = '7'" },
+      { sql: 'UPDATE tx_asset_idx SET fiat_amount = 12345' }
+    ])
+    await account.logout()
+
+    const next = await login(context)
+    await waitFor(async () => (await readAmount(next)) === right, 'the fix')
     await next.logout()
   })
 

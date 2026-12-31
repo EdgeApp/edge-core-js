@@ -228,6 +228,33 @@ async function registerTokens(
   return tokens.length > 0
 }
 
+/**
+ * Corrects the stored multipliers that disagree with the plugins'.
+ *
+ * `registerTokens` looks only at assets with a blank amount, so an asset that
+ * is priced throughout would keep amounts worked out with the old multiplier.
+ * This blanks those.
+ */
+async function correctTokens(
+  driver: EdgeSqlDriver,
+  lookup: TokenLookup
+): Promise<void> {
+  const rows = await driver.query<{
+    plugin_id: string
+    token_id: string
+    multiplier: string
+  }>('SELECT plugin_id, token_id, multiplier FROM token')
+
+  const tokens: EdgeTokenRow[] = []
+  for (const row of rows) {
+    const tokenId = row.token_id === '' ? null : row.token_id
+    const token = lookup(row.plugin_id, tokenId)
+    if (token == null || token.multiplier === row.multiplier) continue
+    tokens.push({ pluginId: row.plugin_id, tokenId, ...token })
+  }
+  await saveTokens(driver, tokens)
+}
+
 export interface FillResult {
   /** Rates fetched and stored. */
   rates: number
@@ -267,17 +294,26 @@ export async function fillFiatAmounts(opts: {
   /** Resolves the assets that need registering. */
   lookupToken?: TokenLookup
   /**
+   * Compares every stored multiplier with `lookupToken` first. The answers
+   * only change with the plugins' tokens, so not every pass needs this.
+   */
+  checkTokens?: boolean
+  /**
    * Requests the server has no rate for. Kept by the caller between passes,
    * so the same question is not asked every time.
    */
   missing?: Set<string>
 }): Promise<FillResult> {
   const { driver, rateDriver, fetch, server, lookupToken, missing } = opts
-  const { cacheOnly = false } = opts
+  const { cacheOnly = false, checkTokens = false } = opts
   const { now = Math.floor(Date.now() / 1000), limit = GAP_LIMIT } = opts
 
   const fiatCode = await readDefaultIsoFiat(driver)
   if (fiatCode == null) return { rates: 0, changed: [], complete: true }
+
+  if (lookupToken != null && checkTokens) {
+    await correctTokens(driver, lookupToken)
+  }
 
   // Which rows are blank, so the event carries only what changed.
   let before = await readBlankAssets(driver)
