@@ -45,6 +45,18 @@ describe('React Native SQL driver', function () {
     ).deep.equals(['A', 'B'])
   })
 
+  it('passes the fence of a plugin query in the order the bridge reads it', async function () {
+    const { calls, driver } = await setup()
+    const scope = { pluginId: 'bitcoin', walletPrefix: 'p_abc_' }
+    await driver.queryScoped({ ...scope, walletId: 'W1' }, 'SELECT ?', [5])
+    await driver.queryScoped({ ...scope, walletId: null }, 'SELECT 1')
+
+    expect(calls.slice(1)).deep.equals([
+      ['sqlQueryScoped', 7, 'bitcoin', 'p_abc_', 'W1', 'SELECT ?', '[5]'],
+      ['sqlQueryScoped', 7, 'bitcoin', 'p_abc_', null, 'SELECT 1', undefined]
+    ])
+  })
+
   it('opens only the device-wide databases without a key', async function () {
     const opened: unknown[] = []
     const bridge: any = {
@@ -73,7 +85,12 @@ describe('React Native SQL driver', function () {
       async () => await driver.query('SELECT 1'),
       async () => await driver.exec([]),
       async () => await driver.batch([]),
-      async () => await driver.attach('a', 'b')
+      async () => await driver.attach('a', 'b'),
+      async () =>
+        await driver.queryScoped(
+          { pluginId: 'a', walletPrefix: 'p_a_', walletId: null },
+          'SELECT 1'
+        )
     ]) {
       await expectRejection(use(), 'Error: This database is closed')
     }
