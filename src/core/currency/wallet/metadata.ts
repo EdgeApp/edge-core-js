@@ -1,6 +1,10 @@
 import { asNumber, asObject, asOptional, asString, Cleaner } from 'cleaners'
 
-import { EdgeMetadata, EdgeMetadataChange } from '../../../types/types'
+import {
+  EdgeAssetAction,
+  EdgeMetadata,
+  EdgeMetadataChange
+} from '../../../types/types'
 
 export const asEdgeMetadata: Cleaner<EdgeMetadata> = raw => {
   const { exchangeAmount, ...clean } = asDiskMetadata(raw)
@@ -82,6 +86,17 @@ export function listMetadataFields(change: EdgeMetadataChange = {}): string[] {
     ...Object.entries(exchangeAmount)
       .filter(([, amount]) => amount !== undefined)
       .map(([fiatCode]) => `${EXCHANGE_AMOUNT_FIELD}${fiatCode}`)
+  ]
+}
+
+/** The same, along with the asset's action if that is there too. */
+export function listAssetFields(
+  change?: EdgeMetadataChange,
+  assetAction?: EdgeAssetAction
+): string[] {
+  return [
+    ...listMetadataFields(change),
+    ...(assetAction != null ? ['assetAction'] : [])
   ]
 }
 

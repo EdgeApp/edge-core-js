@@ -14,6 +14,7 @@ import {
   JsonObject
 } from '../../../types/types'
 import { makeJsonFile } from '../../../util/file-helpers'
+import { filterUndefined } from '../../../util/filter-undefined'
 import { snooze } from '../../../util/snooze'
 import { fetchAppIdInfo } from '../../account/lobby-api'
 import {
@@ -1193,15 +1194,6 @@ const flushedWallets = new WeakMap<EdgeSqlDriver, Set<string>>()
 function getFlushedWallets(driver: EdgeSqlDriver): Set<string> {
   const out = flushedWallets.get(driver) ?? new Set<string>()
   flushedWallets.set(driver, out)
-  return out
-}
-
-/** Leaves out keys that are present with no value. */
-function filterUndefined<T extends object>(value: T): Partial<T> {
-  const out: Partial<T> = {}
-  for (const key of Object.keys(value) as Array<keyof T>) {
-    if (value[key] !== undefined) out[key] = value[key]
-  }
   return out
 }
 

@@ -54,14 +54,15 @@ export interface TxMetaExtras {
   /**
    * What a dirty row changed. The rest of its document is a copy of the file
    * as it was then, which another device may have changed since. Left out when
-   * the whole document is new.
+   * the whole document is new. An empty list means that every edit is saved,
+   * and the row only waits for its other parts to be merged into the file.
    */
   edits?: TxMetaEdits
 }
 
 /** The parts of a metadata file that an edit touched. */
 export type TxMetaEdits = ReturnType<typeof asTxMetaEdits>
-const asTxMetaEdits = asObject({
+export const asTxMetaEdits = asObject({
   /**
    * The edited fields of each asset, by `tokens` key. A field is a name from
    * `EdgeMetadata`, `exchangeAmount.` and a fiat code, or `assetAction`.
@@ -70,7 +71,8 @@ const asTxMetaEdits = asObject({
   savedAction: asBoolean
 })
 
-const asEditsHolder = asObject({ edits: asOptional(asTxMetaEdits) })
+/** What a row changed, or no list when that is everything. */
+export const asEditsHolder = asObject({ edits: asOptional(asTxMetaEdits) })
 
 /**
  * Reads what a dirty row changed, or `undefined` when that is everything.
