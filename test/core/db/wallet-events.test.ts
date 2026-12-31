@@ -1595,51 +1595,66 @@ describe('one-shot metadata mirror', function () {
     }
   })
 
-  it('comes back for a file the disk would not read', async function () {
+  it('comes back only for a file the disk would not read', async function () {
     this.timeout(15000)
     const { world, walletId } = await makeDeviceWithFiles()
 
-    // One file will not read this session, from any layer of the repo:
+    // One file will not read, from any layer of the repo:
     let refused: string | undefined
+    let isBroken = true
+    const reads = new Set<string>()
     fakeWorldTestConfig.onRead = path => {
       if (!path.includes('transaction/')) return
       const name = path.slice(path.lastIndexOf('/'))
+      reads.add(name)
       refused ??= name
-      if (name === refused) throw new Error('The fake disk is busy')
+      if (isBroken && name === refused) throw new Error('The fake disk is busy')
     }
-    logs.length = 0
-    const first = await setup(world, 'phone')
-    const count = async (account: EdgeAccount): Promise<number> => {
-      const { driver } = await findTestDatabase(account)
-      const [row] = await driver.query<{ n: number }>(
-        'SELECT count(*) AS n FROM tx_meta WHERE wallet_id = ?',
-        [walletId]
-      )
-      return row.n
+    const login = async (rowCount: number): Promise<void> => {
+      reads.clear()
+      logs.length = 0
+      const { account } = await setup(world, 'phone')
+      try {
+        await waitFor(
+          async () => (await mirrored(account, walletId)) === 1,
+          'the mirror'
+        )
+        const { driver } = await findTestDatabase(account)
+        const count = async (): Promise<number> => {
+          const [row] = await driver.query<{ n: number }>(
+            'SELECT count(*) AS n FROM tx_meta WHERE wallet_id = ?',
+            [walletId]
+          )
+          return row.n
+        }
+        await waitFor(async () => (await count()) === rowCount, 'the rows')
+        await new Promise(resolve => setTimeout(resolve, 100))
+        expect(await count()).equals(rowCount)
+      } finally {
+        await account.logout()
+      }
     }
-    try {
-      await waitFor(async () => (await count(first.account)) === 2, 'two rows')
-      await new Promise(resolve => setTimeout(resolve, 50))
-      expect(await mirrored(first.account, walletId)).equals(0)
-      const lines = logs.filter(line => line.includes('would not read'))
-      expect(lines.length).equals(1)
-      expect(lines[0]).includes('1 metadata files')
-      expect(lines[0]).includes('The fake disk is busy')
-    } finally {
-      fakeWorldTestConfig.onRead = undefined
-      await first.account.logout()
-    }
+    const warnings = (): string[] =>
+      logs.filter(line => line.includes('would not read'))
 
-    const next = await setup(world, 'phone')
-    try {
-      await waitFor(
-        async () => (await mirrored(next.account, walletId)) === 1,
-        'the finished mirror'
-      )
-      expect(await count(next.account)).equals(3)
-    } finally {
-      await next.account.logout()
-    }
+    await login(2)
+    expect(reads.size).equals(3)
+    expect(warnings().length).equals(1)
+    expect(warnings()[0]).includes('1 metadata files')
+    expect(warnings()[0]).includes('The fake disk is busy')
+
+    // For as long as it is broken, a login tries that file and no other:
+    await login(2)
+    expect([...reads]).deep.equals([refused])
+    expect(warnings().length).equals(1)
+
+    isBroken = false
+    await login(3)
+    expect([...reads]).deep.equals([refused])
+
+    // Now that it is in, there is nothing to come back for:
+    await login(3)
+    expect(reads.size).equals(0)
   })
 
   it('leaves a newer row alone', async function () {
