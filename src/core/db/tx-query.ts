@@ -528,7 +528,7 @@ function toTransactions(driver: EdgeSqlDriver, rows: PageRow[]): EdgeTx[] {
       const tx = asEdgeTxText(row.chain_doc)
       // What the user wrote, which is stored apart and belongs on the way
       // out -- a reader wants one transaction, not two halves of one.
-      if (row.meta_doc != null) mergeTxMeta(tx, row.meta_doc)
+      addMetadata(driver, tx, row)
       addFiatAmounts(tx, row)
       out.push(tx)
     } catch (error: unknown) {
@@ -540,6 +540,29 @@ function toTransactions(driver: EdgeSqlDriver, rows: PageRow[]): EdgeTx[] {
     }
   }
   return out
+}
+
+/**
+ * Lays the user's metadata over a transaction, if it can be read.
+ *
+ * A row that another version of the app wrote can stay until this one is
+ * updated. The chain's half is good without it.
+ */
+function addMetadata(
+  driver: EdgeSqlDriver,
+  tx: EdgeTx,
+  row: { txid: string; wallet_id: string; meta_doc: string | null }
+): void {
+  if (row.meta_doc == null) return
+  try {
+    mergeTxMeta(tx, row.meta_doc)
+  } catch (error: unknown) {
+    badRowLogs.get(driver)?.(
+      `Cannot read the metadata of transaction ${row.txid} in wallet ${
+        row.wallet_id
+      }: ${String(error)}`
+    )
+  }
 }
 
 /** What `fiatColumns` selects. */
@@ -647,7 +670,11 @@ export async function readTx(
   )
   if (rows.length === 0) return undefined
   const out = asEdgeTxText(rows[0].doc)
-  if (rows[0].meta_doc != null) mergeTxMeta(out, rows[0].meta_doc)
+  addMetadata(driver, out, {
+    txid,
+    wallet_id: walletId,
+    meta_doc: rows[0].meta_doc
+  })
   addFiatAmounts(out, rows[0])
   return out
 }

@@ -912,4 +912,36 @@ describe('query metadata', function () {
       await driver.close()
     }
   })
+
+  it('lists a transaction whose metadata is unreadable', async function () {
+    const driver = await makeDb(makeSeries(3))
+    try {
+      const messages: string[] = []
+      logUnreadableTxs(driver, message => messages.push(message))
+      await driver.exec([
+        {
+          sql: `INSERT INTO tx_meta (wallet_id, txid, doc)
+                VALUES ('W1', 'tx001', jsonb(?))`,
+          params: [
+            JSON.stringify({
+              txid: 'tx001',
+              internal: 'maybe',
+              creationDate: 1800000000,
+              tokens: { '': { metadata: { name: 'Private Name' } } }
+            })
+          ]
+        }
+      ])
+
+      expect(await txids(driver, {})).deep.equals(['tx002', 'tx001', 'tx000'])
+      const tx = await readTx(driver, 'W1', 'tx001')
+      expect(tx?.nativeAmounts).deep.equals(new Map([[null, '-100']]))
+      expect(tx?.tokenData.size).equals(0)
+      expect(messages.length).equals(1)
+      expect(messages[0]).includes('metadata of transaction tx001')
+      expect(messages[0]).not.includes('Private Name')
+    } finally {
+      await driver.close()
+    }
+  })
 })
