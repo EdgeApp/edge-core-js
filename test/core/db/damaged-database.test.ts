@@ -283,6 +283,37 @@ describe('damaged account database', function () {
     await next.close()
   })
 
+  it('is rebuilt when nothing can say how many rows there were', async function () {
+    const database = await openAccountDatabase(io, walletInfo)
+    await addUnsavedMetadata(database, 100)
+    await database.close()
+    // The last row's id is in the table and in the index of its key:
+    const pages = [
+      ...(await pagesBehind(
+        'SELECT sum(length(doc)) FROM tx_meta NOT INDEXED'
+      )),
+      ...(await pagesBehind(
+        `SELECT max(rowid), count(txid)
+           FROM tx_meta INDEXED BY sqlite_autoindex_tx_meta_1`
+      ))
+    ]
+    damagePages(readFileSync(file), [...new Set(pages)])
+    await io.disklet.setText(markPath, '')
+
+    let reads = 0
+    failStatements(sql => {
+      if (sql.includes('rowid BETWEEN')) ++reads
+      return undefined
+    })
+    const next = await openAccountDatabase(io, walletInfo)
+    // The search gives up, where halving every range would take hours:
+    expect(reads).equals(5000)
+    expect(next.storage).equals('file')
+    expect(await readTxids(next.driver)).deep.equals([])
+    expect(next.openWarnings.join()).includes('0 metadata edits rescued')
+    await next.close()
+  })
+
   it('does not hold up the writes behind one that meets it', async function () {
     const database = await openAccountDatabase(io, walletInfo)
     await saveTxs(
