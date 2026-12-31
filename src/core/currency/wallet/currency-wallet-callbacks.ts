@@ -485,7 +485,6 @@ export function makeCurrencyWalletCallbacks(
         goodEvents.push(txEvent)
       }
       if (goodEvents.length === 0) return
-      const allTxs = goodEvents.map(txEvent => txEvent.transaction)
 
       // Grab stuff from redux:
       const { state } = input.props
@@ -495,17 +494,22 @@ export function makeCurrencyWalletCallbacks(
       const txidHashes: TxidHashes = {}
       const txFileNames: TxFileNames = {}
       const keys: TxEventKey[] = []
+      const reportedTxs: EdgeTransaction[] = []
       for (const txEvent of goodEvents) {
         const { isNew, transaction: tx } = txEvent
         const { txid } = tx
 
         // Verify that something has changed:
         const reduxTx = mergeTx(tx, reduxTxs[txid])
-        if (compare(reduxTx, reduxTxs[txid]) && tx.metadata == null) continue
+        if (compare(reduxTx, reduxTxs[txid]) && tx.metadata == null) {
+          reportedTxs.push(tx)
+          continue
+        }
 
         // Engines that count confirmations report every recent transaction at
         // each block. The core works its own count out from the height, which
-        // changes in a moment, so an event now would only repeat the old one:
+        // changes in a moment, so an event now would only repeat the old one.
+        // The count is not stored either, so there is nothing to write:
         if (
           tx.metadata == null &&
           isCountChange(reduxTx, reduxTxs[txid]) &&
@@ -514,6 +518,7 @@ export function makeCurrencyWalletCallbacks(
         ) {
           continue
         }
+        reportedTxs.push(tx)
 
         // Ensure the transaction has metadata:
         const { creationDate, fileName, txidHash } = deriveFileNameFields(
@@ -549,6 +554,8 @@ export function makeCurrencyWalletCallbacks(
         txidHashes[txidHash] = { date: reduxTx.date, txid }
       }
 
+      if (reportedTxs.length === 0) return
+
       // One action for all of them, since every wallet in the account runs its
       // reducers and pixies for each:
       if (Object.keys(txFileNames).length > 0) {
@@ -561,13 +568,13 @@ export function makeCurrencyWalletCallbacks(
       // Redux first, since `saveTx` looks the transaction up there:
       input.props.dispatch({
         type: 'CURRENCY_ENGINE_CHANGED_TXS',
-        payload: { txs: allTxs, walletId, txidHashes }
+        payload: { txs: reportedTxs, walletId, txidHashes }
       })
 
       // Then the database, and only then the events, which carry what was
       // written read back with its metadata. A batch still retrying emits
       // when it lands:
-      writeToDatabase(queue, pluginId, allTxs)
+      writeToDatabase(queue, pluginId, reportedTxs)
         .then(async () => {
           if (keys.length === 0) return
           const database = findAccountDatabase(input, accountId)

@@ -239,6 +239,15 @@ describe('wallet events', function () {
       await new Promise(resolve => setTimeout(resolve, 100))
       expect(events.map(tx => tx.confirmations)).deep.equals([6])
 
+      // Nothing it would store has changed, so the count alone is not written:
+      let writes = 0
+      txWriteQueueConfig.beforeSave = () => {
+        ++writes
+      }
+      await fixture.changeSettings({ txs: { a: makeTx(7) } })
+      await new Promise(resolve => setTimeout(resolve, 100))
+      expect(writes).equals(0)
+
       // Anything else that changes is still reported:
       events.length = 0
       await fixture.changeSettings({
@@ -246,6 +255,7 @@ describe('wallet events', function () {
       })
       await waitFor(() => events.length > 0, 'the fee')
       expect(events.map(tx => tx.networkFee)).deep.equals(['7'])
+      expect(writes).greaterThan(0)
     } finally {
       currencyInfo.requiredConfirmations = undefined
       await fixture.account.logout()
