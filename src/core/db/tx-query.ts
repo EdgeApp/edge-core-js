@@ -142,8 +142,8 @@ function toTokenKey(tokenId: string | null): string {
 }
 
 /**
- * `alias` qualifies every column, because the page query joins the index
- * against `tx_chain` and the two share most of their column names.
+ * `alias` qualifies every column of `tx_asset_idx`, for a query that gives the
+ * table one.
  */
 function buildWhere(query: EdgeAccountTxQuery, alias = ''): WhereClause {
   const parts: string[] = []
