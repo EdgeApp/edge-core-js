@@ -11,9 +11,27 @@ import {
   WalletCacheRow,
   walletCacheStatement
 } from '../../../src/core/db/wallet-store'
-import { EdgeAddress, EdgeBalanceMap } from '../../../src/types/types'
+import { EdgeAddress, EdgeBalanceMap, EdgeTx } from '../../../src/types/types'
 
 /** Short ways to put one thing in a database, or read one back. */
+
+/** A complete transaction, for a test to change the parts it is about. */
+export function makeTx(overrides: Partial<EdgeTx> = {}): EdgeTx {
+  return {
+    walletId: 'wallet',
+    txid: 'tx',
+    pluginId: 'fakecoin',
+    date: '2026-01-01T00:00:00.000Z',
+    blockHeight: 1,
+    isSend: false,
+    nativeAmounts: new Map([[null, '1']]),
+    networkFees: new Map(),
+    ourReceiveAddresses: [],
+    memos: [],
+    tokenData: new Map(),
+    ...overrides
+  }
+}
 
 export async function saveWalletRows(
   driver: EdgeSqlDriver,
