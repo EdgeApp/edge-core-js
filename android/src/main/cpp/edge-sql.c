@@ -396,10 +396,16 @@ static int bindParams(
     failDb(error, db);
     return status;
   }
-  sqlite3_bind_text(iterator, 1, paramsJson, -1, SQLITE_STATIC);
+  /* An unbound list reads as an empty one, so a failure here has to count. */
+  status = sqlite3_bind_text(iterator, 1, paramsJson, -1, SQLITE_STATIC);
+  if (status != SQLITE_OK) {
+    failDb(error, db);
+    sqlite3_finalize(iterator);
+    return status;
+  }
 
   int index = 1;
-  while (sqlite3_step(iterator) == SQLITE_ROW) {
+  while ((status = sqlite3_step(iterator)) == SQLITE_ROW) {
     const char *type = (const char *)sqlite3_column_text(iterator, 0);
     if (type == NULL || strcmp(type, "null") == 0) {
       sqlite3_bind_null(statement, index);
@@ -419,8 +425,10 @@ static int bindParams(
     }
     ++index;
   }
+  /* Before the finalize, which would replace the message: */
+  if (status != SQLITE_DONE) failDb(error, db);
   sqlite3_finalize(iterator);
-  return SQLITE_OK;
+  return status == SQLITE_DONE ? SQLITE_OK : status;
 }
 
 /* --- Statement lists --------------------------------------------------- */
@@ -429,6 +437,15 @@ typedef struct {
   char *sql;
   char *params;
 } EdgeStatement;
+
+static void freeStatements(EdgeStatement *list, int count) {
+  if (list == NULL) return;
+  for (int i = 0; i < count; ++i) {
+    sqlite3_free(list[i].sql);
+    sqlite3_free(list[i].params);
+  }
+  sqlite3_free(list);
+}
 
 /*
  * Reads `[{ "sql": ..., "params": [...] }, ...]` into an array.
@@ -459,7 +476,12 @@ static int readStatements(
     failDb(error, db);
     return status;
   }
-  sqlite3_bind_text(iterator, 1, statementsJson, -1, SQLITE_STATIC);
+  status = sqlite3_bind_text(iterator, 1, statementsJson, -1, SQLITE_STATIC);
+  if (status != SQLITE_OK) {
+    failDb(error, db);
+    sqlite3_finalize(iterator);
+    return status;
+  }
 
   int capacity = 8;
   EdgeStatement *list = sqlite3_malloc(capacity * (int)sizeof(EdgeStatement));
@@ -469,7 +491,7 @@ static int readStatements(
     return SQLITE_NOMEM;
   }
 
-  while (sqlite3_step(iterator) == SQLITE_ROW) {
+  while ((status = sqlite3_step(iterator)) == SQLITE_ROW) {
     if (*count == capacity) {
       capacity *= 2;
       EdgeStatement *grown =
@@ -490,19 +512,17 @@ static int readStatements(
             : copyString((const char *)sqlite3_column_text(iterator, 1));
     ++*count;
   }
+  if (status != SQLITE_DONE) {
+    failDb(error, db);
+    sqlite3_finalize(iterator);
+    freeStatements(list, *count);
+    *count = 0;
+    return status;
+  }
   sqlite3_finalize(iterator);
 
   *out = list;
   return SQLITE_OK;
-}
-
-static void freeStatements(EdgeStatement *list, int count) {
-  if (list == NULL) return;
-  for (int i = 0; i < count; ++i) {
-    sqlite3_free(list[i].sql);
-    sqlite3_free(list[i].params);
-  }
-  sqlite3_free(list);
 }
 
 /* Runs every statement, appending each one's change count to `out`. */
