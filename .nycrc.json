@@ -5,7 +5,8 @@
     "src/core/account/account-cache-saver.ts",
     "src/core/currency/wallet/wallet-cache-*.ts",
     "src/core/currency/wallet/currency-wallet-db-read.ts",
-    "src/core/storage/read-only-disklet.ts"
+    "src/core/storage/read-only-disklet.ts",
+    "src/io/react-native/damage-databases.ts"
   ],
   "require": ["sucrase/register"],
   "all": true,

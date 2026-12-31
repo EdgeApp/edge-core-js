@@ -11,8 +11,14 @@ import {
   makeLoginRequestText,
   parseReply
 } from './core/login/login-fetch'
+import { damageDatabases } from './io/react-native/damage-databases'
 import { EdgeCoreBridge } from './io/react-native/react-native-webview'
-import { EdgeContextProps, EdgeFakeWorldProps } from './types/exports'
+import {
+  EdgeContextProps,
+  EdgeDatabaseDamage,
+  EdgeDatabaseDamageResult,
+  EdgeFakeWorldProps
+} from './types/exports'
 import { asMessagesPayload } from './types/server-cleaners'
 import {
   EdgeApiSigner,
@@ -237,6 +243,16 @@ export async function fetchLoginMessages(
       return out
     })
   })
+}
+
+/**
+ * Damages the account databases on this device, for tests.
+ * Rejects unless the app was built with the native `EDGE_CORE_TESTING` flag.
+ */
+export async function damageAccountDatabases(
+  mode: EdgeDatabaseDamage
+): Promise<EdgeDatabaseDamageResult> {
+  return await damageDatabases(EdgeCoreModule, mode)
 }
 
 /**

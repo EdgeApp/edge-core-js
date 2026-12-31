@@ -25,6 +25,13 @@ android {
     targetSdk = safeExtGet('targetSdkVersion', 34)
     versionCode = 1
     versionName = '1.0'
+
+    // Compiles in the calls that damage databases for tests. Only an app's
+    // own test builds should ever set this:
+    buildConfigField "boolean", "EDGE_CORE_TESTING", "${safeExtGet('edgeCoreTesting', false)}"
+  }
+  buildFeatures {
+    buildConfig = true
   }
   lintOptions {
     abortOnError = false
