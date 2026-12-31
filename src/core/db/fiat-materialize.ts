@@ -3,7 +3,7 @@ import {
   EdgeSqlStatement,
   makeDriverSerializer
 } from './db-driver'
-import { DEFAULT_FIAT_SQL, userFiatAmount } from './db-schema'
+import { DEFAULT_FIAT_SQL, settingStatement, userFiatAmount } from './db-schema'
 import { RATE_SCHEMA, RATE_TOLERANCE } from './rate-cache'
 
 /**
@@ -95,11 +95,7 @@ async function replaceDefaultIsoFiat(
    * happens in the background.
    */
   await driver.batch([
-    {
-      sql: `INSERT INTO setting (key, value) VALUES ('defaultIsoFiat', ?)
-            ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-      params: [fiatCode]
-    },
+    settingStatement('defaultIsoFiat', fiatCode),
     {
       sql: `UPDATE tx_asset_idx SET fiat_amount = NULL, fiat_is_user = 0`
     },
