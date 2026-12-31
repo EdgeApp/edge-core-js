@@ -290,6 +290,32 @@ describe('transaction write queue', function () {
     queue.stop()
   })
 
+  it('settles without waiting for what is pushed later', async function () {
+    const { driver, queue } = await setup()
+    const { batch } = driver
+    driver.batch = async statements => {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      return await batch(statements)
+    }
+
+    // A sync that always has another batch behind the one being written:
+    const state = { syncing: true }
+    let count = 0
+    const sync = async (): Promise<void> => {
+      while (state.syncing) await queue.push([makeTx(`sync${count++}`)])
+    }
+    const syncs = Promise.all([sync(), sync(), sync()])
+
+    const push = queue.push([makeTx('mine')])
+    expect(await queue.settled()).equals(true)
+    expect(count).lessThan(10)
+    expect(await storedTxids(driver)).includes('mine')
+    await push
+    state.syncing = false
+    await syncs
+    queue.stop()
+  })
+
   it('leaves a write that fails during a reset or after a logout', async function () {
     const { driver, queue, errors } = await setup()
     const retries: number[] = []
