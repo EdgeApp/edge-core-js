@@ -6,7 +6,10 @@ import {
   TransactionAsset,
   TransactionFile
 } from '../../../../src/core/currency/wallet/currency-wallet-cleaners'
-import { mergeUnsavedFile } from '../../../../src/core/currency/wallet/currency-wallet-files'
+import {
+  addRowParts,
+  mergeUnsavedFile
+} from '../../../../src/core/currency/wallet/currency-wallet-files'
 import { TxMetaEdits } from '../../../../src/core/db/meta-writer'
 
 /**
@@ -136,5 +139,70 @@ describe('mergeUnsavedFile', function () {
     })
     expect(merged?.tokens.get('theirs')?.metadata).deep.equals(theirs)
     expect(merged?.tokens.get('mine')?.metadata).deep.equals(mine)
+  })
+})
+
+describe('addRowParts', function () {
+  const savedAction = { actionType: 'stake', pluginId: 'mine', stakeAssets: [] }
+  const row = makeFile({
+    feeRateUsed: { satPerVByte: 1 },
+    savedAction,
+    secret: 'mine',
+    tokens: {
+      '': { metadata: { name: 'Mine' } },
+      mine: { metadata: { name: 'My token' } }
+    }
+  })
+
+  it('returns the same file when it has every part', function () {
+    const file = makeFile({
+      feeRateUsed: {},
+      savedAction: { ...savedAction, pluginId: 'theirs' },
+      secret: 'theirs',
+      tokens: {
+        '': { metadata: {} },
+        mine: { metadata: {} },
+        theirs: { metadata: {} }
+      }
+    })
+    expect(addRowParts(file, row)).equals(file)
+    expect(addRowParts(file, makeFile())).equals(file)
+    expect(addRowParts(file, undefined)).equals(file)
+  })
+
+  it('adds only the missing parts', function () {
+    const file = makeFile({
+      feeRateUsed: { satPerVByte: 2 },
+      tokens: { '': { metadata: { name: 'Theirs' } } }
+    })
+    const out = addRowParts(file, row)
+    expect(out.feeRateUsed).deep.equals({ satPerVByte: 2 })
+    expect(out.secret).equals('mine')
+    expect(out.savedAction).deep.equals(row.savedAction)
+    expect(out.tokens.get(null)?.metadata.name).equals('Theirs')
+    expect(out.tokens.get('mine')?.metadata.name).equals('My token')
+  })
+
+  it('adds an asset when nothing else is missing', function () {
+    const file = makeFile({ feeRateUsed: {}, savedAction, secret: 'theirs' })
+    const out = addRowParts(file, row)
+    expect([...out.tokens.keys()]).deep.equals([null, 'mine'])
+    expect(out.secret).equals('theirs')
+  })
+
+  it('leaves the assets of a legacy file as they are', function () {
+    const raw = {
+      currencies: { ETH: { metadata: { name: 'Theirs' } } },
+      feeRateUsed: {},
+      savedAction,
+      tokens: { mine: { metadata: {} } }
+    }
+    const file = makeFile({ ...raw, secret: 'theirs' })
+    expect(addRowParts(file, row)).equals(file)
+
+    // Other parts do not bring the row's copy of an asset along:
+    const out = addRowParts(makeFile(raw), row)
+    expect(out.secret).equals('mine')
+    expect([...out.tokens.keys()]).deep.equals(['mine'])
   })
 })

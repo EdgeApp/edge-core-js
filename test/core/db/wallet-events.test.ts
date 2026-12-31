@@ -3,6 +3,7 @@ import { afterEach, describe, it } from 'mocha'
 
 import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-saver'
 import { TX_SLICE_SIZE } from '../../../src/core/currency/wallet/tx-report-queue'
+import { openAccountDatabases } from '../../../src/core/db/account-database'
 import { EdgeSqlValue } from '../../../src/core/db/db-driver'
 import { txMetaMirrorConfig } from '../../../src/core/db/tx-meta-mirror'
 import { MAX_LIMIT } from '../../../src/core/db/tx-query'
@@ -15,6 +16,7 @@ import {
   EdgeCurrencyWallet,
   EdgeFakeWorld,
   EdgeLogEvent,
+  EdgeMetadataChange,
   EdgeTokenMap,
   EdgeTransaction,
   makeFakeEdgeWorld
@@ -118,6 +120,26 @@ async function metaRow(
     name: doc.tokens?.['']?.metadata?.name,
     fileDirty: doc.fileDirty
   }
+}
+
+/** What the row of transaction `a` holds, and whether its file has it. */
+async function readNames(
+  account: EdgeAccount,
+  walletId: string
+): Promise<{ name: unknown; notes: unknown; dirty: number } | undefined> {
+  const { driver } = await findTestDatabase(account)
+  const [row] = await driver.query<{
+    name: string | null
+    notes: string | null
+    dirty: number
+  }>(
+    `SELECT doc ->> '$.tokens."".metadata.name' AS name,
+            doc ->> '$.tokens."".metadata.notes' AS notes,
+            file_dirty AS dirty
+       FROM tx_meta WHERE wallet_id = ? AND txid = 'a'`,
+    [walletId]
+  )
+  return row
 }
 
 describe('wallet events', function () {
@@ -917,6 +939,10 @@ describe('wallet events', function () {
       await wallet.saveTx(tx)
       expect(writes.length).equals(1)
       expect(await readRow()).deep.equals(before)
+
+      // A version that can read the row then knows that the file is newer:
+      const { savedEdits } = await findTestDatabase(account)
+      expect(savedEdits.has(wallet.id, 'a')).equals(true)
     } finally {
       fakeWorldTestConfig.failWrite = undefined
       fakeWorldTestConfig.onWrite = undefined
@@ -964,6 +990,1157 @@ describe('wallet events', function () {
     } finally {
       driver.query = query
       fakeWorldTestConfig.onWrite = undefined
+      await account.logout()
+    }
+  })
+
+  it('does not lay an older edit over a transaction saved past it', async function () {
+    this.timeout(30000)
+    // Whether the app stays open until the database works again:
+    for (const isRestarted of [false, true]) {
+      const fixture = await setup(undefined, 'phone')
+      const { wallet, world } = fixture
+      let { account } = fixture
+      let isBroken = false
+      const { driver } = await findTestDatabase(account)
+      const { batch, query } = driver
+      try {
+        await fixture.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+        const tx = await waitForTx(wallet, 'a')
+        await wallet.sync()
+
+        // An edit that only the row has:
+        fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+        const edit = wallet.saveTxMetadata({
+          txid: 'a',
+          tokenId: null,
+          metadata: { name: 'Older', notes: 'Older' }
+        })
+        expect(await edit.then(() => 'saved', String)).includes('refuses')
+        fakeWorldTestConfig.failWrite = undefined
+
+        // The database stops working, so nothing can say it is there:
+        const check = (sql: string): void => {
+          if (isBroken && sql.includes('tx_meta')) {
+            throw new Error('disk I/O error')
+          }
+        }
+        driver.query = async (sql: string, params?: any): Promise<any> => {
+          check(sql)
+          return await query.call(driver, sql, params)
+        }
+        driver.batch = async statements => {
+          for (const { sql } of statements) check(sql)
+          return await batch.call(driver, statements)
+        }
+        isBroken = true
+        await wallet.saveTx({ ...tx, metadata: { name: 'Newer' } })
+        isBroken = false
+
+        let next = wallet
+        if (isRestarted) {
+          await account.logout()
+          const login = await setup(world, 'phone')
+          account = login.account
+          next = login.wallet
+        }
+        await next.sync()
+        await waitFor(async () => {
+          const row = await metaRow(account, wallet.id, 'a')
+          return row?.name === 'Newer' && row.fileDirty === 0
+        }, 'the newer row')
+        const { metadata } = await waitForTx(next, 'a')
+        expect(metadata?.notes).equals(undefined)
+
+        // The next edit is newer than all of it, and stays that way:
+        fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+        const last = next.saveTxMetadata({
+          txid: 'a',
+          tokenId: null,
+          metadata: { name: 'Newest' }
+        })
+        expect(await last.then(() => 'saved', String)).includes('refuses')
+        fakeWorldTestConfig.failWrite = undefined
+        await account.logout()
+        account = (await setup(world, 'phone')).account
+        await waitFor(async () => {
+          const row = await metaRow(account, wallet.id, 'a')
+          return row?.name === 'Newest' && row.fileDirty === 0
+        }, 'the newest row')
+      } finally {
+        isBroken = false
+        fakeWorldTestConfig.failWrite = undefined
+        await account.logout()
+      }
+    }
+  })
+
+  /** Runs a query that meets damage, so the next login rebuilds the file. */
+  async function meetDamage(account: EdgeAccount): Promise<void> {
+    const { driver } = await findTestDatabase(account)
+    await driver.exec([
+      { sql: 'CREATE TABLE broken (id)' },
+      {
+        sql: `CREATE TRIGGER damage BEFORE INSERT ON broken BEGIN
+                SELECT RAISE(ABORT, 'database disk image is malformed');
+              END`
+      }
+    ])
+    const damage = driver.exec([{ sql: 'INSERT INTO broken VALUES (1)' }])
+    expect(await damage.then(() => 'saved', String)).includes('malformed')
+  }
+
+  async function checkRescuedEdit(isListBusy: boolean): Promise<void> {
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    const edit = async (
+      wallet: EdgeCurrencyWallet,
+      metadata: EdgeMetadataChange
+    ): Promise<string> =>
+      await wallet
+        .saveTxMetadata({ txid: 'a', tokenId: null, metadata })
+        .then(() => 'saved', String)
+    const waitForRow = async (name: string): Promise<void> => {
+      await waitFor(async () => {
+        const row = await metaRow(account, walletId, 'a')
+        return row?.name === name && row.fileDirty === 0
+      }, `the row for ${name}`)
+    }
+    try {
+      await first.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      await waitForTx(wallet, 'a')
+      await wallet.sync()
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      expect(await edit(wallet, { name: 'Older', notes: 'Older' })).includes(
+        'refuses'
+      )
+      fakeWorldTestConfig.failWrite = undefined
+
+      // A query meets damage, so the next login wants to replace the file:
+      await meetDamage(account)
+      await account.logout()
+
+      // It cannot, so the edit goes into its file from a temporary one:
+      fakeWorldTestConfig.onDeleteSqlDatabase = name => {
+        if (!name.includes('temporary')) throw new Error('Not permitted')
+      }
+      const second = await setup(world, 'phone')
+      account = second.account
+      expect((await findTestDatabase(account)).storage).equals('temporary')
+      await second.wallet.sync()
+      await waitForRow('Older')
+      await second.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      await waitForTx(second.wallet, 'a')
+      expect(await edit(second.wallet, { name: 'Newer' })).equals('saved')
+      await second.wallet.sync()
+
+      // The damaged file still has it, now and once it can be replaced:
+      for (const storage of ['temporary', 'file']) {
+        await account.logout()
+        if (storage === 'file') {
+          fakeWorldTestConfig.onDeleteSqlDatabase = undefined
+        }
+        const list =
+          isListBusy && storage === 'temporary' ? holdSavedEdits() : undefined
+        const next = await setup(world, 'phone')
+        account = next.account
+        expect((await findTestDatabase(account)).storage).equals(storage)
+        if (list != null) {
+          await list.waitForSync(next.wallet)
+          expect((await metaRow(account, walletId, 'a'))?.fileDirty).equals(1)
+          fakeWorldTestConfig.onRead = undefined
+        }
+        await next.wallet.sync()
+        await waitForRow('Newer')
+      }
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onDeleteSqlDatabase = undefined
+      fakeWorldTestConfig.onRead = undefined
+      await account.logout()
+    }
+  }
+
+  it('does not lay a rescued edit over a newer one', async function () {
+    this.timeout(30000)
+    await checkRescuedEdit(false)
+  })
+
+  it('holds a rescued edit until the list of newer ones reads', async function () {
+    this.timeout(30000)
+    await checkRescuedEdit(true)
+  })
+
+  /** Makes the device refuse to read the list of saved edits. */
+  function holdSavedEdits(): {
+    waitForSync: (wallet: EdgeCurrencyWallet) => Promise<void>
+  } {
+    let reads = 0
+    fakeWorldTestConfig.onRead = path => {
+      if (!path.startsWith('savedEdits/')) return
+      ++reads
+      throw new Error('EIO')
+    }
+    return {
+      /** Waits until a sync has looked for the list, and had time to act. */
+      async waitForSync(wallet) {
+        const last = reads
+        await wallet.sync()
+        await waitFor(async () => reads > last, 'a read of the saved edits')
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+    }
+  }
+
+  /** What the log says about a list of saved edits that will not read. */
+  function findWarnings(): string[] {
+    return logs.filter(line => line.includes('cannot read the saved edits'))
+  }
+
+  /** Logs in on a temporary database, leaving the account file alone. */
+  async function loginTemporary(
+    world: EdgeFakeWorld,
+    walletId: string,
+    txs: object
+  ): Promise<{ account: EdgeAccount; wallet: EdgeCurrencyWallet }> {
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      device: 'phone',
+      temporaryDatabase: true
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const wallet = await account.waitForCurrencyWallet(walletId)
+    expect((await findTestDatabase(account)).storage).equals('temporary')
+    await account.currencyConfig.fakecoin.changeUserSettings({ txs })
+    await waitForTx(wallet, 'a')
+    return { account, wallet }
+  }
+
+  async function checkOutOfReach(
+    isListBusy: boolean,
+    /** Runs while the list will not read. */
+    whileBusy?: (
+      wallet: EdgeCurrencyWallet,
+      account: EdgeAccount,
+      world: EdgeFakeWorld
+    ) => Promise<void>,
+    expected: object = { name: 'Newer', notes: 'Older', dirty: 0 },
+    /** Gives the file something newer while the older edit is out of reach. */
+    saveNewer: (
+      wallet: EdgeCurrencyWallet,
+      account: EdgeAccount
+    ) => Promise<unknown> = async wallet => {
+      await wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Newer' }
+      })
+    }
+  ): Promise<void> {
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    try {
+      await first.changeSettings({
+        txs: { a: { nativeAmount: '1' }, b: { nativeAmount: '1' } }
+      })
+      await waitForTx(wallet, 'a')
+      await wallet.sync()
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      const older = wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Older', notes: 'Older' }
+      })
+      expect(await older.then(() => 'saved', String)).includes('refuses')
+      fakeWorldTestConfig.failWrite = undefined
+      await account.logout()
+
+      // This login knows nothing about the edit before its own:
+      const second = await loginTemporary(world, walletId, {
+        a: { nativeAmount: '1' },
+        b: { nativeAmount: '1' }
+      })
+      account = second.account
+      await saveNewer(second.wallet, account)
+      await second.wallet.sync()
+      await account.logout()
+
+      // Only what it did not change is left of the older one:
+      const list = isListBusy ? holdSavedEdits() : undefined
+      const next = await setup(world, 'phone')
+      account = next.account
+      expect((await findTestDatabase(account)).storage).equals('file')
+      if (list != null) {
+        // The older edit waits for the list, however often the wallet syncs:
+        for (let i = 0; i < 2; ++i) await list.waitForSync(next.wallet)
+        expect((await metaRow(account, walletId, 'a'))?.fileDirty).equals(1)
+
+        // Another edit does not, and does not give up on the list either:
+        await next.wallet.saveTxMetadata({
+          txid: 'b',
+          tokenId: null,
+          metadata: { name: 'Other' }
+        })
+        expect(await metaRow(account, walletId, 'b')).deep.equals({
+          name: 'Other',
+          fileDirty: 0
+        })
+        await list.waitForSync(next.wallet)
+        await whileBusy?.(next.wallet, account, world)
+        fakeWorldTestConfig.onRead = undefined
+      }
+      await next.wallet.sync()
+      await waitFor(
+        async () =>
+          JSON.stringify(await readNames(account, walletId)) ===
+          JSON.stringify(expected),
+        'the merged row'
+      )
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onRead = undefined
+      await account.logout()
+    }
+  }
+
+  /** Whether the app stays open until the list reads again. */
+  async function checkMissedFile(isRestarted: boolean): Promise<void> {
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    const txs = { a: { nativeAmount: '1' } }
+    try {
+      await first.changeSettings({ txs })
+      await waitForTx(wallet, 'a')
+      await wallet.sync()
+      await account.logout()
+
+      // An edit that the account file has not seen goes on the list:
+      const second = await loginTemporary(world, walletId, txs)
+      account = second.account
+      await second.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Listed' }
+      })
+      await second.wallet.sync()
+      await account.logout()
+
+      // The next one reaches only its row, and the list will not read:
+      const list = holdSavedEdits()
+      const next = await setup(world, 'phone')
+      account = next.account
+      expect((await findTestDatabase(account)).storage).equals('file')
+      await list.waitForSync(next.wallet)
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      const newer = next.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Newer' }
+      })
+      expect(await newer.then(() => 'saved', String)).includes('refuses')
+      fakeWorldTestConfig.failWrite = undefined
+      expect(await metaRow(account, walletId, 'a')).deep.equals({
+        name: 'Newer',
+        fileDirty: 1
+      })
+
+      // Once the list reads again, it has nothing older to put back:
+      let { wallet: last } = next
+      if (isRestarted) await account.logout()
+      fakeWorldTestConfig.onRead = undefined
+      if (isRestarted) {
+        const login = await setup(world, 'phone')
+        account = login.account
+        last = login.wallet
+      }
+      await last.sync()
+      await waitFor(
+        async () => (await metaRow(account, walletId, 'a'))?.fileDirty === 0,
+        'the flush'
+      )
+      expect((await metaRow(account, walletId, 'a'))?.name).equals('Newer')
+      expect((await waitForTx(last, 'a')).metadata?.name).equals('Newer')
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onRead = undefined
+      await account.logout()
+    }
+  }
+
+  it('keeps a newer edit that misses its file while the list will not read', async function () {
+    this.timeout(30000)
+    await checkMissedFile(false)
+  })
+
+  it('keeps that edit past a logout too', async function () {
+    this.timeout(30000)
+    await checkMissedFile(true)
+  })
+
+  it('saves a waiting row whose transaction has no file', async function () {
+    this.timeout(30000)
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    const txs = { a: { nativeAmount: '1' }, b: { nativeAmount: '1' } }
+    try {
+      await first.changeSettings({ txs })
+      const tx = await waitForTx(wallet, 'a')
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      const sent = wallet.saveTx({
+        ...tx,
+        metadata: { name: 'Sent' },
+        txSecret: 'open sesame'
+      })
+      expect(await sent.then(() => 'saved', String)).includes('refuses')
+      fakeWorldTestConfig.failWrite = undefined
+      await account.logout()
+
+      // Something else is on the list, which then will not read:
+      const second = await loginTemporary(world, walletId, txs)
+      account = second.account
+      await second.wallet.saveTxMetadata({
+        txid: 'b',
+        tokenId: null,
+        metadata: { name: 'Other' }
+      })
+      await second.wallet.sync()
+      await account.logout()
+
+      const list = holdSavedEdits()
+      const next = await setup(world, 'phone')
+      account = next.account
+      await list.waitForSync(next.wallet)
+      await waitFor(
+        async () => (await metaRow(account, walletId, 'a'))?.fileDirty === 0,
+        'the flush'
+      )
+      expect((await metaRow(account, walletId, 'a'))?.name).equals('Sent')
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onRead = undefined
+      await account.logout()
+    }
+  })
+
+  it('saves a sent name beside what another device has saved', async function () {
+    this.timeout(30000)
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    const txs = { a: { nativeAmount: '1' } }
+    try {
+      await first.changeSettings({ txs })
+      const tx = await waitForTx(wallet, 'a')
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      const sent = wallet.saveTx({ ...tx, metadata: { name: 'Sent' } })
+      expect(await sent.then(() => 'saved', String)).includes('refuses')
+      fakeWorldTestConfig.failWrite = undefined
+      await account.logout()
+
+      // The tablet makes the file, with a name for a token only:
+      const tablet = await setup(world, 'tablet')
+      account = tablet.account
+      await tablet.changeSettings({ txs })
+      await waitForTx(tablet.wallet, 'a')
+      await tablet.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: 'badf00d5',
+        metadata: { name: 'Token' }
+      })
+      await tablet.wallet.sync()
+      await account.logout()
+
+      const last = await setup(world, 'phone')
+      account = last.account
+      await last.wallet.sync()
+      const readRow = async (): Promise<object | undefined> => {
+        const { driver } = await findTestDatabase(account)
+        const [row] = await driver.query<{ names: string; dirty: number }>(
+          `SELECT json_array(doc ->> '$.tokens."".metadata.name',
+                             doc ->> '$.tokens.badf00d5.metadata.name') AS names,
+                  file_dirty AS dirty
+             FROM tx_meta WHERE wallet_id = ? AND txid = 'a'`,
+          [walletId]
+        )
+        return row
+      }
+      await waitFor(
+        async () => (await readNames(account, walletId))?.dirty === 0,
+        'the flush'
+      )
+      expect(await readRow()).deep.equals({
+        names: '["Sent","Token"]',
+        dirty: 0
+      })
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      await account.logout()
+    }
+  })
+
+  it('leaves the edits of a synced file out of a waiting row', async function () {
+    this.timeout(30000)
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    const txs = { a: { nativeAmount: '1' } }
+    try {
+      await first.changeSettings({ txs })
+      const tx = await waitForTx(wallet, 'a')
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      const sent = wallet.saveTx({ ...tx, metadata: { name: 'Sent' } })
+      expect(await sent.then(() => 'saved', String)).includes('refuses')
+      fakeWorldTestConfig.failWrite = undefined
+      await account.logout()
+
+      // The file is made without that, and with a token's name:
+      const second = await loginTemporary(world, walletId, txs)
+      account = second.account
+      await second.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: 'badf00d5',
+        metadata: { name: 'Token' }
+      })
+      await second.wallet.sync()
+      await account.logout()
+
+      const list = holdSavedEdits()
+      const next = await setup(world, 'phone')
+      account = next.account
+      await list.waitForSync(next.wallet)
+      await next.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { notes: 'Mine' }
+      })
+      const { driver } = await findTestDatabase(account)
+      const [row] = await driver.query<{ tokens: string }>(
+        `SELECT doc ->> '$.edits.tokens' AS tokens
+           FROM tx_meta WHERE wallet_id = ? AND txid = 'a'`,
+        [walletId]
+      )
+      expect(JSON.parse(row.tokens)).deep.equals({ '': ['name'] })
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onRead = undefined
+      await account.logout()
+    }
+  })
+
+  it('keeps the secret of a transaction whose edits are replaced', async function () {
+    this.timeout(30000)
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    const txs = { a: { nativeAmount: '1' } }
+    try {
+      await first.changeSettings({ txs })
+      const tx = await waitForTx(wallet, 'a')
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      const sent = wallet.saveTx({
+        ...tx,
+        metadata: { name: 'Sent' },
+        txSecret: 'open sesame'
+      })
+      expect(await sent.then(() => 'saved', String)).includes('refuses')
+
+      // Saving it again without the secret does not lose that:
+      const again = wallet.saveTx({ ...tx, metadata: { name: 'Again' } })
+      expect(await again.then(() => 'saved', String)).includes('refuses')
+      fakeWorldTestConfig.failWrite = undefined
+      await account.logout()
+
+      // The file is made by a login that knows of none of it:
+      const second = await loginTemporary(world, walletId, txs)
+      account = second.account
+      await second.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: 'badf00d5',
+        metadata: { name: 'Token' }
+      })
+      await second.wallet.sync()
+      await account.logout()
+
+      // This replaces the only edit that the row has:
+      const list = holdSavedEdits()
+      const third = await setup(world, 'phone')
+      account = third.account
+      await list.waitForSync(third.wallet)
+      await third.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Mine' }
+      })
+      expect(await readNames(account, walletId)).deep.equals({
+        name: 'Mine',
+        notes: null,
+        dirty: 1
+      })
+      await account.logout()
+      fakeWorldTestConfig.onRead = undefined
+
+      const fourth = await setup(world, 'phone')
+      account = fourth.account
+      await fourth.wallet.sync()
+      await waitFor(
+        async () => (await readNames(account, walletId))?.dirty === 0,
+        'the flush'
+      )
+      await fourth.wallet.sync()
+      await account.logout()
+
+      // Another device only has the file:
+      const last = await setup(world, 'tablet')
+      account = last.account
+      await last.changeSettings({ txs })
+      await waitFor(
+        async () => (await readNames(account, walletId))?.name === 'Mine',
+        'the synced file'
+      )
+      const { txSecret } = await waitForTx(last.wallet, 'a')
+      expect(txSecret).equals('open sesame')
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onRead = undefined
+      await account.logout()
+    }
+  })
+
+  it('leaves a newer name alone once its own edits are saved', async function () {
+    this.timeout(30000)
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    const txs = { a: { nativeAmount: '1' } }
+    try {
+      // The file has the secret, and the row an edit that misses the file:
+      await first.changeSettings({ txs })
+      const tx = await waitForTx(wallet, 'a')
+      await wallet.saveTx({
+        ...tx,
+        metadata: { name: 'Sent' },
+        txSecret: 'open sesame'
+      })
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      const older = wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Older' }
+      })
+      expect(await older.then(() => 'saved', String)).includes('refuses')
+      fakeWorldTestConfig.failWrite = undefined
+      await account.logout()
+
+      // A newer edit of the same field then reaches the file:
+      const second = await loginTemporary(world, walletId, txs)
+      account = second.account
+      await second.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Newer' }
+      })
+      await second.wallet.sync()
+      await account.logout()
+
+      // Another device changes it before this one syncs again:
+      const tablet = await setup(world, 'tablet')
+      account = tablet.account
+      await tablet.changeSettings({ txs })
+      await waitFor(
+        async () => (await readNames(account, walletId))?.name === 'Newer',
+        'the file on the tablet'
+      )
+      await waitForTx(tablet.wallet, 'a')
+      await tablet.wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Theirs' }
+      })
+      await tablet.wallet.sync()
+      await account.logout()
+
+      // The file has all that the row holds, so nothing is left to upload:
+      const uploads: string[] = []
+      fakeWorldTestConfig.onWrite = path => {
+        if (path.includes('changes/transaction/')) uploads.push(path)
+      }
+      const last = await setup(world, 'phone')
+      account = last.account
+      await last.wallet.sync()
+      await waitFor(async () => {
+        const row = await readNames(account, walletId)
+        return row?.name === 'Theirs' && row.dirty === 0
+      }, 'the newer name')
+      await last.wallet.sync()
+      expect((await readNames(account, walletId))?.name).equals('Theirs')
+      expect(uploads).deep.equals([])
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onWrite = undefined
+      await account.logout()
+    }
+  })
+
+  it('notes an edit made past a rescued row', async function () {
+    this.timeout(30000)
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    const { id: walletId } = wallet
+    const txs = { a: { nativeAmount: '1' } }
+    const edit = async (
+      wallet: EdgeCurrencyWallet,
+      metadata: EdgeMetadataChange
+    ): Promise<string> =>
+      await wallet
+        .saveTxMetadata({ txid: 'a', tokenId: null, metadata })
+        .then(() => 'saved', String)
+    try {
+      await first.changeSettings({ txs })
+      await waitForTx(wallet, 'a')
+      await wallet.sync()
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      expect(await edit(wallet, { name: 'Older', notes: 'Older' })).includes(
+        'refuses'
+      )
+      fakeWorldTestConfig.failWrite = undefined
+      await meetDamage(account)
+      await account.logout()
+
+      const second = await loginTemporary(world, walletId, txs)
+      account = second.account
+      expect(await edit(second.wallet, { name: 'Newer' })).equals('saved')
+      await second.wallet.sync()
+      await account.logout()
+
+      // The damaged file stays while its edit waits for the list, so it still
+      // has the older notes after this:
+      const list = holdSavedEdits()
+      const third = await setup(world, 'phone')
+      account = third.account
+      expect((await findTestDatabase(account)).storage).equals('temporary')
+      await list.waitForSync(third.wallet)
+      await third.changeSettings({ txs })
+      await waitForTx(third.wallet, 'a')
+      expect(await edit(third.wallet, { notes: 'Mine' })).equals('saved')
+      await account.logout()
+      fakeWorldTestConfig.onRead = undefined
+
+      const last = await setup(world, 'phone')
+      account = last.account
+      expect((await findTestDatabase(account)).storage).equals('file')
+      await last.wallet.sync()
+      await waitFor(
+        async () => (await readNames(account, walletId))?.dirty === 0,
+        'the clean row'
+      )
+      expect(await readNames(account, walletId)).deep.equals({
+        name: 'Newer',
+        notes: 'Mine',
+        dirty: 0
+      })
+    } finally {
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onRead = undefined
+      await account.logout()
+    }
+  })
+
+  it('leaves a row waiting when nothing takes its place', async function () {
+    this.timeout(30000)
+    await checkOutOfReach(
+      true,
+      async (wallet, account) => {
+        // The list reads again, but the synced file does not:
+        fakeWorldTestConfig.onRead = path => {
+          if (path.includes('transaction/')) throw new Error('EIO')
+        }
+        await wallet.saveTxMetadata({ txid: 'a', tokenId: null } as any)
+        expect(await readNames(account, wallet.id)).deep.equals({
+          name: 'Older',
+          notes: 'Older',
+          dirty: 1
+        })
+      },
+      { name: 'Newer', notes: 'Newer', dirty: 0 },
+      async wallet => {
+        await wallet.saveTxMetadata({
+          txid: 'a',
+          tokenId: null,
+          metadata: { name: 'Newer', notes: 'Newer' }
+        })
+      }
+    )
+  })
+
+  it('notes a transaction saved over a row it could not read', async function () {
+    this.timeout(60000)
+    const whole = { name: 'Newer', notes: null, dirty: 0 }
+
+    // The read fails, or finds something this version cannot use:
+    for (const isRowThere of [false, true]) {
+      await checkOutOfReach(
+        false,
+        undefined,
+        whole,
+        async (wallet, account) => {
+          const tx = await waitForTx(wallet, 'a')
+          const { driver } = await findTestDatabase(account)
+          const { query } = driver
+          if (isRowThere) {
+            await driver.exec([
+              {
+                sql: `INSERT OR REPLACE INTO tx_meta (wallet_id, txid, doc)
+                      VALUES (?, 'a',
+                              jsonb('{"internal":"maybe","fileDirty":1}'))`,
+                params: [wallet.id]
+              }
+            ])
+          } else {
+            driver.query = async (sql: string, params?: any): Promise<any> => {
+              if (sql.includes('FROM tx_meta')) {
+                throw new Error('disk I/O error')
+              }
+              return await query.call(driver, sql, params)
+            }
+          }
+          await wallet.saveTx({ ...tx, metadata: { name: 'Newer' } })
+          driver.query = query
+        }
+      )
+    }
+  })
+
+  it('notes an edit that reaches its file only later', async function () {
+    this.timeout(30000)
+    await checkOutOfReach(
+      false,
+      undefined,
+      undefined,
+      async (wallet, account) => {
+        fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+        const edit = wallet.saveTxMetadata({
+          txid: 'a',
+          tokenId: null,
+          metadata: { name: 'Newer' }
+        })
+        expect(await edit.then(() => 'saved', String)).includes('refuses')
+        fakeWorldTestConfig.failWrite = undefined
+        await wallet.sync()
+        await waitFor(
+          async () => (await metaRow(account, wallet.id, 'a'))?.fileDirty === 0,
+          'the flush'
+        )
+      }
+    )
+  })
+
+  it('lists an edit at the next sync when the list fails to save', async function () {
+    this.timeout(30000)
+    await checkOutOfReach(false, undefined, undefined, async wallet => {
+      const isList = (path: string): boolean => path.startsWith('savedEdits/')
+      let refusals = 0
+      fakeWorldTestConfig.failWrite = path => {
+        if (!isList(path)) return false
+        ++refusals
+        return true
+      }
+      const writes: string[] = []
+      fakeWorldTestConfig.onWrite = path => {
+        if (isList(path)) writes.push(path)
+      }
+      try {
+        await wallet.saveTxMetadata({
+          txid: 'a',
+          tokenId: null,
+          metadata: { name: 'Newer' }
+        })
+        expect(refusals).greaterThan(0)
+        fakeWorldTestConfig.failWrite = undefined
+        await wallet.sync()
+        await waitFor(() => writes.length > 0, 'the list')
+      } finally {
+        fakeWorldTestConfig.failWrite = undefined
+        fakeWorldTestConfig.onWrite = undefined
+      }
+    })
+  })
+
+  it('keeps what comes with a transaction when its file fails', async function () {
+    this.timeout(15000)
+    const fixture = await setup()
+    const { account, wallet } = fixture
+    const { driver } = await findTestDatabase(account)
+    const { query } = driver
+    const readRow = async (): Promise<unknown> => {
+      const [row] = await query.call(
+        driver,
+        `SELECT doc ->> '$.secret' AS secret, file_dirty AS dirty
+           FROM tx_meta WHERE txid = 'a' AND wallet_id = ?`,
+        [wallet.id]
+      )
+      return row
+    }
+    try {
+      await fixture.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      const tx = await waitForTx(wallet, 'a')
+      let failures = 1
+      driver.query = async (sql: string, params?: any): Promise<any> => {
+        if (sql.includes('FROM tx_meta') && failures-- > 0) {
+          throw new Error('disk I/O error')
+        }
+        return await query.call(driver, sql, params)
+      }
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      const sent = wallet.saveTx({ ...tx, txSecret: 'open sesame' })
+      expect(await sent.then(() => 'saved', String)).includes('refuses')
+      expect(await readRow()).deep.equals({ secret: 'open sesame', dirty: 1 })
+
+      // Saving it again without the secret does not lose what the row holds:
+      failures = 1
+      const again = wallet.saveTx({ ...tx, metadata: { name: 'Again' } })
+      expect(await again.then(() => 'saved', String)).includes('refuses')
+      expect(failures).lessThan(1)
+      expect(await readRow()).deep.equals({ secret: 'open sesame', dirty: 1 })
+      expect((await metaRow(account, wallet.id, 'a'))?.name).equals('Again')
+
+      fakeWorldTestConfig.failWrite = undefined
+      const writes: string[] = []
+      fakeWorldTestConfig.onWrite = path => {
+        if (path.includes('transaction/')) writes.push(path)
+      }
+      await wallet.sync()
+      await waitFor(() => writes.length > 0, 'the file')
+      await waitFor(
+        async () => (await metaRow(account, wallet.id, 'a'))?.fileDirty === 0,
+        'the clean row'
+      )
+      expect(await readRow()).deep.equals({ secret: 'open sesame', dirty: 0 })
+    } finally {
+      driver.query = query
+      fakeWorldTestConfig.failWrite = undefined
+      fakeWorldTestConfig.onWrite = undefined
+      await account.logout()
+    }
+  })
+
+  it('keeps an edit made while the account file was out of reach', async function () {
+    this.timeout(30000)
+    await checkOutOfReach(false)
+  })
+
+  it('keeps that edit when the list of it reads only later', async function () {
+    this.timeout(30000)
+    await checkOutOfReach(true)
+  })
+
+  it('says so when the list turns out to be damaged only later', async function () {
+    this.timeout(30000)
+    logs.length = 0
+    await checkOutOfReach(
+      true,
+      async (wallet, account, world) => {
+        expect(findWarnings()).has.lengthOf(1)
+        expect(findWarnings()[0]).includes('unsaved edits that wait for it: 1')
+
+        // Another run of the app on this device puts the damage there:
+        const { name = '' } = await findTestDatabase(account)
+        await world.makeEdgeContext({
+          ...contextOptions,
+          device: 'phone',
+          extraFiles: { [`savedEdits/${name}.json`]: '{' }
+        })
+      },
+      // Nothing says any more that the file is newer:
+      { name: 'Older', notes: 'Older', dirty: 0 }
+    )
+    expect(findWarnings()).has.lengthOf(2)
+    expect(findWarnings()[1]).includes(
+      'unsaved edits that may replace newer ones: 1'
+    )
+  })
+
+  it('says so in a login on a temporary database too', async function () {
+    this.timeout(30000)
+    const first = await setup(undefined, 'phone')
+    const { wallet, world } = first
+    let { account } = first
+    try {
+      const { name = '' } = await findTestDatabase(account)
+      await account.logout()
+      await world.makeEdgeContext({
+        ...contextOptions,
+        device: 'phone',
+        extraFiles: { [`savedEdits/${name}.json`]: '{' }
+      })
+
+      logs.length = 0
+      holdSavedEdits()
+      const second = await loginTemporary(world, wallet.id, {
+        a: { nativeAmount: '1' }
+      })
+      account = second.account
+      expect(findWarnings()).has.lengthOf(1)
+      expect(findWarnings()[0]).includes('EIO')
+
+      // Now the device reads the file, and there is no list in it:
+      fakeWorldTestConfig.onRead = undefined
+      await second.wallet.sync()
+      await waitFor(() => findWarnings().length > 1, 'the second warning')
+      expect(findWarnings()).has.lengthOf(2)
+      expect(findWarnings()[1]).not.includes('EIO')
+    } finally {
+      fakeWorldTestConfig.onRead = undefined
+      await account.logout()
+    }
+  })
+
+  it('changes only what was edited in a file that may be newer', async function () {
+    this.timeout(30000)
+    await checkOutOfReach(
+      true,
+      async (wallet, account) => {
+        const edit = async (notes: string): Promise<string> =>
+          await wallet
+            .saveTxMetadata({ txid: 'a', tokenId: null, metadata: { notes } })
+            .then(() => 'saved', String)
+        const waiting = { name: 'Older', notes: 'Older', dirty: 1 }
+
+        // An edit that cannot reach the file is refused, not left in doubt:
+        fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+        expect(await edit('Refused')).includes('refuses')
+        fakeWorldTestConfig.failWrite = undefined
+        const { onRead } = fakeWorldTestConfig
+        fakeWorldTestConfig.onRead = path => {
+          onRead?.(path)
+          if (path.includes('transaction/')) throw new Error('EIO')
+        }
+        expect(await edit('Refused')).includes('Cannot read the metadata')
+        fakeWorldTestConfig.onRead = onRead
+        expect(await readNames(account, wallet.id)).deep.equals(waiting)
+
+        // Readers see one that does, and the older name goes on waiting:
+        expect(await edit('Mine')).equals('saved')
+        expect(await readNames(account, wallet.id)).deep.equals({
+          ...waiting,
+          notes: 'Mine'
+        })
+        expect((await waitForTx(wallet, 'a')).metadata?.notes).equals('Mine')
+      },
+      { name: 'Newer', notes: 'Mine', dirty: 0 }
+    )
+  })
+
+  it('ends a waiting row once all of its edits are replaced', async function () {
+    this.timeout(30000)
+    const metadata = { name: 'Mine', notes: 'Mine' }
+    const saved = { ...metadata, dirty: 0 }
+    await checkOutOfReach(
+      true,
+      async (wallet, account) => {
+        await wallet.saveTxMetadata({ txid: 'a', tokenId: null, metadata })
+        expect(await readNames(account, wallet.id)).deep.equals(saved)
+      },
+      saved
+    )
+  })
+
+  it('keeps an edit apart from a row when the list reads meanwhile', async function () {
+    this.timeout(30000)
+    await checkOutOfReach(
+      true,
+      async wallet => {
+        const [{ savedEdits }] = [...openAccountDatabases.values()]
+        const { settle } = savedEdits
+        savedEdits.settle = async (driver, ref) => {
+          savedEdits.settle = settle
+          await settle(driver, ref)
+          fakeWorldTestConfig.onRead = undefined
+          expect(await savedEdits.read()).has.lengthOf(1)
+        }
+        await wallet.saveTxMetadata({
+          txid: 'a',
+          tokenId: null,
+          metadata: { notes: 'Mine' }
+        })
+      },
+      { name: 'Newer', notes: 'Mine', dirty: 0 }
+    )
+  })
+
+  it('leaves a waiting row alone when a transaction is saved again', async function () {
+    this.timeout(30000)
+    await checkOutOfReach(true, async (wallet, account) => {
+      const tx = await waitForTx(wallet, 'a')
+      await wallet.saveTx({ ...tx, metadata: { name: 'Again' } })
+      expect(await readNames(account, wallet.id)).deep.equals({
+        name: 'Older',
+        notes: 'Older',
+        dirty: 1
+      })
+    })
+  })
+
+  it('keeps an unreadable edit when its row could not be read either', async function () {
+    this.timeout(15000)
+    const fixture = await setup()
+    const { account, wallet } = fixture
+    const { driver } = await findTestDatabase(account)
+    const { query } = driver
+    const readRow = async (): Promise<unknown> =>
+      await query.call(
+        driver,
+        `SELECT json(doc) AS doc FROM tx_meta
+          WHERE txid = 'a' AND wallet_id = ?`,
+        [wallet.id]
+      )
+    try {
+      await fixture.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      const tx = await waitForTx(wallet, 'a')
+      await driver.exec([
+        {
+          sql: `INSERT INTO tx_meta (wallet_id, txid, doc) VALUES
+                  (?, 'a', jsonb('{"internal":"maybe","fileDirty":1}'))`,
+          params: [wallet.id]
+        }
+      ])
+      const before = await readRow()
+
+      // Only one read fails, so a write could replace the row:
+      let failures = 1
+      driver.query = async (sql: string, params?: any): Promise<any> => {
+        if (sql.includes('FROM tx_meta') && failures-- > 0) {
+          throw new Error('disk I/O error')
+        }
+        return await query.call(driver, sql, params)
+      }
+      const save = async (): Promise<string> =>
+        await wallet
+          .saveTx({ ...tx, metadata: { name: 'Newer' } })
+          .then(() => 'saved', String)
+      fakeWorldTestConfig.failWrite = path => path.includes('transaction/')
+      expect(await save()).includes('refuses')
+      expect(await readRow()).deep.equals(before)
+
+      failures = 1
+      fakeWorldTestConfig.failWrite = undefined
+      expect(await save()).equals('saved')
+      expect(await readRow()).deep.equals(before)
+    } finally {
+      driver.query = query
+      fakeWorldTestConfig.failWrite = undefined
       await account.logout()
     }
   })

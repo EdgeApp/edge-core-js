@@ -18,6 +18,7 @@ import {
   EdgeSqlDriver,
   isDamagedDatabaseError
 } from '../../../src/core/db/db-driver'
+import { savedEditsConfig } from '../../../src/core/db/saved-edits'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import { EdgeLog, EdgeWalletInfo, makeFakeEdgeWorld } from '../../../src/index'
 import {
@@ -213,6 +214,7 @@ describe('account database of a deleted account', function () {
 describe('account database open policy', function () {
   const walletInfo = fakeStorageWallet(0x31)
   const name = accountDatabaseName(walletInfo.id)
+  const savedPath = `savedEdits/${name}.json`
 
   /** A device whose account file fails its first `failures` opens. */
   function makeIo(opts: { error: string; failures: number }): {
@@ -317,6 +319,237 @@ describe('account database open policy', function () {
     await next.close()
   })
 
+  it('says that the saved edits could not be read', async function () {
+    const broken = { error: 'file is not a database', failures: 1 }
+    const full = { error: 'database or disk is full', failures: 1 }
+    const cases = [
+      { storage: 'file', opts: { error: '', failures: 0 } },
+      { storage: 'file', opts: broken },
+      { storage: 'temporary', opts: full },
+      { storage: 'none', opts: { ...full, failures: Infinity } }
+    ]
+    for (const { storage, opts } of cases) {
+      const { io } = makeIo(opts)
+      if (storage === 'none') {
+        io.makeSqlDriver = async () => {
+          throw new Error(opts.error)
+        }
+      }
+      await io.disklet.setText(savedPath, 'garbage')
+      const database = await openAccountDatabase(io, walletInfo)
+      expect(database.storage).equals(storage)
+      const warnings = database.openWarnings.filter(warning =>
+        warning.includes('cannot read the saved edits')
+      )
+      expect(warnings, storage).has.lengthOf(1)
+      expect(await io.disklet.getText(savedPath)).equals('garbage')
+      await database.close()
+    }
+  })
+
+  it('counts the edits that may be older than their files', async function () {
+    const { io } = makeIo({ error: '', failures: 0 })
+    const database = await openAccountDatabase(io, walletInfo)
+    await database.driver.exec([
+      {
+        sql: `INSERT INTO tx_meta (wallet_id, txid, doc) VALUES
+                ('wallet', 'unsaved', jsonb('{"tokens":{},"fileDirty":true}')),
+                ('wallet', 'synced', jsonb('{"tokens":{}}'))`
+      }
+    ])
+    await database.close()
+
+    await io.disklet.setText(savedPath, 'garbage')
+    const next = await openAccountDatabase(io, walletInfo)
+    expect(next.openWarnings.join()).includes(
+      'unsaved edits that may replace newer ones: 1'
+    )
+    await next.close()
+
+    // A list that may be readable later is worth waiting for:
+    const { getData, getText } = io.disklet
+    const disklet = {
+      ...io.disklet,
+      async getData(path: string) {
+        if (path === savedPath) throw new Error('EIO')
+        return await getData(path)
+      },
+      async getText(path: string) {
+        if (path === savedPath) throw new Error('EIO')
+        return await getText(path)
+      }
+    }
+    const last = await openAccountDatabase({ ...io, disklet }, walletInfo)
+    expect(last.openWarnings.join()).includes(
+      'cannot read the saved edits: Error: EIO; unsaved edits that wait for it: 1'
+    )
+    expect(last.savedEdits.isKnown('wallet', 'unsaved')).equals(false)
+    await last.close()
+  })
+
+  it('settles the rows before anyone reads them', async function () {
+    const { io } = makeIo({ error: '', failures: 0 })
+    const { makeSqlDriver } = io
+    if (makeSqlDriver == null) throw new Error('No addon')
+    const prepare = async (): Promise<void> => {
+      const database = await openAccountDatabase(io, walletInfo)
+      await database.driver.exec([
+        {
+          sql: `INSERT OR REPLACE INTO tx_meta (wallet_id, txid, doc)
+                VALUES ('w', 'a', jsonb(?))`,
+          params: [
+            JSON.stringify({
+              txid: 'a',
+              internal: true,
+              creationDate: 1500000000,
+              currencies: {},
+              tokens: { '': { metadata: { name: 'Older' } } },
+              edits: { tokens: { '': ['name'] }, savedAction: false },
+              fileDirty: 1
+            })
+          ]
+        }
+      ])
+      await database.savedEdits.note({ walletId: 'w', txid: 'a' })
+      await database.close()
+    }
+
+    await prepare()
+    const database = await openAccountDatabase(io, walletInfo)
+    expect(
+      await database.driver.query('SELECT txid, file_dirty FROM tx_meta')
+    ).deep.equals([{ txid: 'a', file_dirty: 0 }])
+    expect(database.savedEdits.has('w', 'a')).equals(false)
+    await database.close()
+
+    // A failure leaves the file in use, unless it is damage:
+    for (const error of [
+      'disk I/O error',
+      'database disk image is malformed'
+    ]) {
+      await prepare()
+      let failures = 1
+      io.makeSqlDriver = async (file, key) => {
+        const driver = await makeSqlDriver(file, key)
+        return {
+          ...driver,
+          async query(sql, params) {
+            if (sql.includes('AND txid = ?') && failures-- > 0) {
+              throw new Error(error)
+            }
+            return await driver.query(sql, params)
+          }
+        }
+      }
+      const next = await openAccountDatabase(io, walletInfo)
+      io.makeSqlDriver = makeSqlDriver
+      const isDamage = error.includes('malformed')
+      const warnings = next.openWarnings.join()
+      expect(next.storage).equals('file')
+      expect(warnings.includes('cannot drop outdated edits')).equals(!isDamage)
+      expect(warnings.includes('recreating a damaged')).equals(isDamage)
+      expect(next.savedEdits.has('w', 'a')).equals(!isDamage)
+      await next.close()
+    }
+  })
+
+  it('does not warn about a list that reads while opening', async function () {
+    const { io } = makeIo({ error: '', failures: 0 })
+    const { disklet, makeSqlDriver } = io
+    if (makeSqlDriver == null) throw new Error('No addon')
+    const first = await openAccountDatabase(io, walletInfo)
+    await first.savedEdits.note({ walletId: 'w', txid: 'a' })
+    await first.close()
+
+    let isBusy = true
+    const check = (): void => {
+      if (isBusy) throw new Error('EIO')
+    }
+    const next = await openAccountDatabase(
+      {
+        ...io,
+        disklet: {
+          ...disklet,
+          async getData(path) {
+            check()
+            return await disklet.getData(path)
+          },
+          async getText(path) {
+            check()
+            return await disklet.getText(path)
+          }
+        },
+        async makeSqlDriver(file, key) {
+          isBusy = false
+          return await makeSqlDriver(file, key)
+        }
+      },
+      walletInfo
+    )
+    expect(next.openWarnings.join()).not.includes('saved edits')
+    await next.close()
+  })
+
+  it('keeps a damaged file while its edits wait for the list', async function () {
+    const { io, deleted } = makeIo({ error: '', failures: 0 })
+    const { disklet, makeSqlDriver } = io
+    if (makeSqlDriver == null) throw new Error('No addon')
+    const first = await openAccountDatabase(io, walletInfo)
+    await first.driver.exec([
+      {
+        sql: `INSERT INTO tx_meta (wallet_id, txid, doc) VALUES
+                ('w', 'unsaved', jsonb('{"tokens":{},"fileDirty":true}'))`
+      }
+    ])
+    await first.savedEdits.note({ walletId: 'w', txid: 'other' })
+    await first.close()
+
+    // From here on, neither the file nor the list ever gets better:
+    const check = (path: string): void => {
+      if (path === savedPath) throw new Error('EIO')
+    }
+    const broken: EdgeInternalIo = {
+      ...io,
+      disklet: {
+        ...disklet,
+        async getData(path) {
+          check(path)
+          return await disklet.getData(path)
+        },
+        async getText(path) {
+          check(path)
+          return await disklet.getText(path)
+        }
+      },
+      async makeSqlDriver(file, key) {
+        const driver = await makeSqlDriver(file, key)
+        if (file !== name || deleted.includes(name)) return driver
+        let queries = 0
+        return {
+          ...driver,
+          async query(sql, params) {
+            if (++queries > 1) return await driver.query(sql, params)
+            throw new Error('database disk image is malformed')
+          }
+        }
+      }
+    }
+    for (let i = 1; i <= savedEditsConfig.maxFailures; ++i) {
+      const isLast = i === savedEditsConfig.maxFailures
+      const next = await openAccountDatabase(broken, walletInfo)
+      expect(next.storage).equals(isLast ? 'file' : 'temporary')
+      expect(deleted.includes(name)).equals(isLast)
+      expect(next.savedEdits.isKnown('w', 'unsaved')).equals(isLast)
+      expect(next.openWarnings.join()).includes(
+        isLast ? 'may replace newer ones: 1' : 'wait for it: 1'
+      )
+      expect(await next.driver.query('SELECT txid FROM tx_meta')).deep.equals([
+        { txid: 'unsaved' }
+      ])
+      await next.close()
+    }
+  })
+
   it('removes the file of a deleted account at logout', async function () {
     const { io, deleted } = makeIo({ error: '', failures: 0 })
     const ai = { props: { io, log: fakeLog().log } }
@@ -368,6 +601,106 @@ describe('account database open policy', function () {
     deleteAccountDatabaseOnLogout(ai, 'login0', walletInfo)
     await new Promise(resolve => setTimeout(resolve, 10))
     expect(errors.join()).includes('Operation not permitted')
+  })
+
+  it('removes the saved edits along with that file', async function () {
+    const cases = [
+      { storage: 'file', failures: 0 },
+      { storage: 'temporary', failures: 1 },
+      { storage: 'none', failures: Infinity }
+    ]
+    // A list that will not read has two more files beside it:
+    const pendingPath = `savedEdits/${name}.pending.json`
+    const failuresPath = `savedEdits/${name}.failures.json`
+    for (const { storage, failures } of cases) {
+      for (const isLoggedOut of [false, true]) {
+        const { io } = makeIo({ error: 'disk is full', failures })
+        await io.disklet.setText(savedPath, '')
+        const { getData, getText } = io.disklet
+        io.disklet.getData = async path => {
+          if (path === savedPath) throw new Error('EIO')
+          return await getData(path)
+        }
+        io.disklet.getText = async path => {
+          if (path === savedPath) throw new Error('EIO')
+          return await getText(path)
+        }
+        if (storage === 'none') {
+          io.makeSqlDriver = async () => {
+            throw new Error('disk is full')
+          }
+        }
+        const { log, errors } = fakeLog()
+        const ai = { props: { io, log } }
+        const database = await openAccountDatabaseOnce(ai, walletInfo, 'login0')
+        if (database == null) throw new Error('The account logged out')
+        expect(database.storage).equals(storage)
+        const { ownSavedEdits = database.savedEdits } = database
+        await ownSavedEdits.note({ walletId: 'wallet', txid: 'a' })
+        const other = 'savedEdits/other.json'
+        await io.disklet.setText(other, '')
+        expect(await io.disklet.list('savedEdits')).has.keys(
+          savedPath,
+          pendingPath,
+          failuresPath,
+          other
+        )
+
+        // The server can finish deleting the login before or after a logout:
+        if (isLoggedOut) closeAccountDatabase(ai, 'login0')
+        deleteAccountDatabaseOnLogout(ai, 'login0', walletInfo)
+        if (!isLoggedOut) closeAccountDatabase(ai, 'login0')
+        await new Promise(resolve => setTimeout(resolve, 10))
+        expect(
+          await io.disklet.list('savedEdits'),
+          `${storage}, logged out first: ${String(isLoggedOut)}`
+        ).deep.equals({ [other]: 'file' })
+        expect(errors).deep.equals([])
+      }
+    }
+  })
+
+  it('removes the saved edits when the database will not go', async function () {
+    for (const failing of ['close', 'delete', 'delete after a logout']) {
+      const { io } = makeIo({ error: '', failures: 0 })
+      const { log, errors } = fakeLog()
+      const ai = { props: { io, log } }
+      const database = await openAccountDatabaseOnce(ai, walletInfo, 'login0')
+      if (database == null) throw new Error('The account logged out')
+      await database.savedEdits.note({ walletId: 'wallet', txid: 'a' })
+      const fail = async (): Promise<never> => {
+        throw new Error('Operation not permitted')
+      }
+      if (failing === 'close') database.close = fail
+      else io.deleteSqlDatabase = fail
+
+      const isLoggedOut = failing === 'delete after a logout'
+      if (isLoggedOut) closeAccountDatabase(ai, 'login0')
+      deleteAccountDatabaseOnLogout(ai, 'login0', walletInfo)
+      if (!isLoggedOut) closeAccountDatabase(ai, 'login0')
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(await io.disklet.list('savedEdits'), failing).deep.equals({})
+      expect(errors.join(), failing).includes('Operation not permitted')
+    }
+  })
+
+  it('says so if neither the file nor its saved edits go', async function () {
+    const { io } = makeIo({ error: '', failures: 0 })
+    io.deleteSqlDatabase = async () => {
+      throw new Error('Operation not permitted')
+    }
+    const { log, errors } = fakeLog()
+    const ai = { props: { io, log } }
+    await openAccountDatabaseOnce(ai, walletInfo, 'login0')
+    io.disklet.delete = async () => {
+      throw new Error('Read only')
+    }
+    deleteAccountDatabaseOnLogout(ai, 'login0', walletInfo)
+    closeAccountDatabase(ai, 'login0')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(errors).has.lengthOf(2)
+    expect(errors.join()).includes('Operation not permitted')
+    expect(errors.join()).includes('Read only')
   })
 
   it('logs a file it could not remove at logout', async function () {
