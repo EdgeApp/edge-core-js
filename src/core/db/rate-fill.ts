@@ -185,12 +185,13 @@ export type TokenLookup = (
  *
  * Only those, because a plugin can list thousands of tokens and an account
  * holds a handful. A row whose multiplier disagrees with the plugin's is
- * corrected on the way.
+ * corrected on the way, which can blank more amounts. Returns whether it wrote
+ * anything.
  */
 async function registerTokens(
   driver: EdgeSqlDriver,
   lookup: TokenLookup
-): Promise<void> {
+): Promise<boolean> {
   const rows = await driver.query<{
     plugin_id: string
     token_id: string
@@ -218,6 +219,7 @@ async function registerTokens(
     tokens.push({ pluginId: row.plugin_id, tokenId, ...token })
   }
   await saveTokens(driver, tokens)
+  return tokens.length > 0
 }
 
 export interface FillResult {
@@ -275,7 +277,9 @@ export async function fillFiatAmounts(opts: {
   let before = await readBlankAssets(driver)
   if (before.length === 0) return { rates: 0, changed: [], complete: true }
 
-  if (lookupToken != null) await registerTokens(driver, lookupToken)
+  if (lookupToken != null && (await registerTokens(driver, lookupToken))) {
+    before = await readBlankAssets(driver)
+  }
   let filled = countFilled(await materializeFiat(driver, { now }))
 
   let complete = true

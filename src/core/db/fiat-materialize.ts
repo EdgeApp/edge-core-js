@@ -1,4 +1,8 @@
-import { EdgeSqlDriver, makeDriverSerializer } from './db-driver'
+import {
+  EdgeSqlDriver,
+  EdgeSqlStatement,
+  makeDriverSerializer
+} from './db-driver'
 import { DEFAULT_FIAT_SQL, userFiatAmount } from './db-schema'
 import { RATE_SCHEMA, RATE_TOLERANCE } from './rate-cache'
 
@@ -228,8 +232,8 @@ export interface EdgeTokenRow {
  * Written from the running plugins rather than derived, because only they
  * know. Nothing else in the schema depends on this table -- the transaction
  * index deliberately does not read it, so a transaction can be indexed before
- * its tokens are registered, and a denomination correction cannot
- * retroactively change what is stored.
+ * its tokens are registered. The exception is a looked-up fiat amount, which a
+ * corrected multiplier blanks.
  */
 export async function saveTokens(
   driver: EdgeSqlDriver,
@@ -237,18 +241,45 @@ export async function saveTokens(
 ): Promise<void> {
   if (tokens.length === 0) return
   await driver.batch(
-    tokens.map(token => ({
-      sql: `INSERT INTO token (plugin_id, token_id, currency_code, multiplier)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (plugin_id, token_id) DO UPDATE SET
-              currency_code = excluded.currency_code,
-              multiplier = excluded.multiplier`,
-      params: [
-        token.pluginId,
-        token.tokenId ?? '',
-        token.currencyCode,
-        token.multiplier
-      ]
-    }))
+    tokens.flatMap(token => [
+      blankRepricedStatement(token),
+      {
+        sql: `INSERT INTO token (plugin_id, token_id, currency_code, multiplier)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT (plugin_id, token_id) DO UPDATE SET
+                currency_code = excluded.currency_code,
+                multiplier = excluded.multiplier`,
+        params: [
+          token.pluginId,
+          token.tokenId ?? '',
+          token.currencyCode,
+          token.multiplier
+        ]
+      }
+    ])
   )
+}
+
+/**
+ * Blanks a token's looked-up amounts if its multiplier is about to change.
+ *
+ * Goes in the same batch as the new multiplier, and ahead of it, since it
+ * compares with the one being replaced. The next fill works the amounts out
+ * again. What the user typed does not depend on a multiplier, so that stays.
+ * A multiplier that stays the same costs one lookup and no row of the index.
+ */
+export function blankRepricedStatement(
+  token: Pick<EdgeTokenRow, 'pluginId' | 'tokenId' | 'multiplier'>
+): EdgeSqlStatement {
+  const { pluginId, tokenId, multiplier } = token
+  return {
+    sql: `UPDATE tx_asset_idx SET fiat_amount = NULL
+           WHERE plugin_id = ?1
+             AND token_id = (
+               SELECT token_id FROM token
+                WHERE plugin_id = ?1 AND token_id = ?2 AND multiplier <> ?3
+             )
+             AND fiat_is_user = 0 AND fiat_amount IS NOT NULL`,
+    params: [pluginId, tokenId ?? '', multiplier]
+  }
 }
