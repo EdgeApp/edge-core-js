@@ -71,9 +71,12 @@ async function historyImported(
 }
 
 /** What a read has done after a moment: still waiting, an error, or txids. */
-async function peek(wallet: EdgeCurrencyWallet): Promise<string> {
+async function peek(
+  wallet: EdgeCurrencyWallet,
+  tokenId: string | null = null
+): Promise<string> {
   return await Promise.race([
-    wallet.getTransactions({ tokenId: null }).then(
+    wallet.getTransactions({ tokenId }).then(
       txs => txs.map(tx => tx.txid).join(),
       (error: unknown) => String(error)
     ),
@@ -701,6 +704,76 @@ describe('engine history', function () {
       fakePluginTestConfig.failGetTransactions = undefined
       await waitFor(async () => await historyImported(account, wallet.id))
       expect(await readToken()).equals('old2')
+    } finally {
+      await account.logout()
+    }
+  })
+
+  it('makes the first read of a new token wait for its history', async function () {
+    this.timeout(15000)
+    engineHistoryConfig.firstRetryMs = 20
+    fakePluginTestConfig.engineHistory = [
+      { txid: 'old1', nativeAmount: '10' },
+      { txid: 'old2', nativeAmount: '5', tokenId: 'badf00d5' }
+    ]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const first = await login(world, 'phone')
+    await waitForTxids(first.wallet, ['old1'])
+
+    // A token the engine is never asked about has nothing to wait for:
+    expect(await peek(first.wallet, 'badf00d5')).equals('')
+
+    // The engine takes a while to answer for the new token, and the rest of
+    // the wallet reads as before:
+    const list = createEngineGate()
+    fakePluginTestConfig.getTransactionsGate = list.gate
+    await first.wallet.changeEnabledTokenIds(['badf00d5'])
+    expect(await peek(first.wallet, 'badf00d5')).equals('waiting')
+    expect(await peek(first.wallet)).equals('old1')
+    list.release()
+    await waitFor(
+      async () => (await peek(first.wallet, 'badf00d5')) === 'old2',
+      'the token history'
+    )
+    await new Promise(resolve => setTimeout(resolve, 200))
+    await first.account.logout()
+
+    // Once stored, neither needs an engine:
+    const engineGate = createEngineGate()
+    fakePluginTestConfig.engineGate = engineGate.gate
+    const next = await login(world, 'phone')
+    try {
+      expect(await peek(next.wallet)).equals('old1')
+      expect(await peek(next.wallet, 'badf00d5')).equals('old2')
+    } finally {
+      engineGate.release()
+      await next.account.logout()
+    }
+  })
+
+  it('rejects a read of a new token the engine cannot answer for', async function () {
+    this.timeout(15000)
+    engineHistoryConfig.firstRetryMs = 20
+    fakePluginTestConfig.engineHistory = [
+      { txid: 'old1', nativeAmount: '10' },
+      { txid: 'old2', nativeAmount: '5', tokenId: 'badf00d5' }
+    ]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, wallet } = await login(world, 'phone')
+    try {
+      await waitForTxids(wallet, ['old1'])
+      fakePluginTestConfig.failGetTransactions = { tokenId: 'badf00d5' }
+      await wallet.changeEnabledTokenIds(['badf00d5'])
+      expect(await peek(wallet, 'badf00d5')).includes(
+        'cannot list its transactions'
+      )
+      expect(await peek(wallet)).equals('old1')
+
+      fakePluginTestConfig.failGetTransactions = undefined
+      await waitFor(
+        async () => (await peek(wallet, 'badf00d5')) === 'old2',
+        'the token history'
+      )
     } finally {
       await account.logout()
     }

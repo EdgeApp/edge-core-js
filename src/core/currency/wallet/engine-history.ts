@@ -1,4 +1,4 @@
-import { asArray, asJSON, asString } from 'cleaners'
+import { asArray, asJSON, asMaybe, asString } from 'cleaners'
 
 import {
   EdgeCurrencyEngine,
@@ -8,6 +8,7 @@ import {
 } from '../../../types/types'
 import { findAccountDatabase } from '../../db/account-database'
 import { EdgeSqlDriver } from '../../db/db-driver'
+import { settingStatement } from '../../db/db-schema'
 import { TxWriteQueue } from '../../db/tx-write-queue'
 import { upsertWalletRow } from '../../db/wallet-store'
 import { walletQueue } from './currency-wallet-callbacks'
@@ -15,11 +16,36 @@ import { CurrencyWalletInput } from './currency-wallet-pixie'
 
 /** What history reads wait for. */
 export interface EngineHistoryStatus {
+  /** Every asset that was asked about is in. */
   imported: boolean
   /** Why it is not imported, while the import keeps failing. */
   error?: unknown
-  /** The assets that are whole anyway, when only some of them failed. */
+  /** The assets that are whole. Left out of an import that covers them all. */
   storedTokenIds?: EdgeTokenId[]
+}
+
+/** Adds what one import found to what the ones before it did. */
+export function mergeHistoryStatus(
+  last: EngineHistoryStatus | undefined,
+  status: EngineHistoryStatus
+): EngineHistoryStatus {
+  if (status.imported && status.storedTokenIds == null) return status
+  const storedTokenIds = [
+    ...new Set([
+      ...(last?.storedTokenIds ?? []),
+      ...(status.storedTokenIds ?? [])
+    ])
+  ]
+  return { ...status, storedTokenIds }
+}
+
+/** True once a read of this asset has nothing left to wait for. */
+export function isAssetImported(
+  status: EngineHistoryStatus,
+  tokenId: EdgeTokenId
+): boolean {
+  const { imported, storedTokenIds } = status
+  return storedTokenIds == null ? imported : storedTokenIds.includes(tokenId)
 }
 
 export const engineHistoryConfig = {
@@ -137,8 +163,16 @@ export async function importEngineHistory(
       )
     }
 
-    if (errors.length === 0 && row?.history_imported === 1) {
-      return { imported: true }
+    const storedKeys = asMaybe(asAssetKeys)(row?.imported_assets) ?? []
+    const newKeys = answeredTokenIds
+      .map(tokenId => tokenId ?? '')
+      .filter(key => !storedKeys.includes(key))
+    if (
+      errors.length === 0 &&
+      newKeys.length === 0 &&
+      row?.history_imported === 1
+    ) {
+      return { imported: true, storedTokenIds: tokenIds }
     }
     const settled = await queue.settled()
     if (errors.length > 0) {
@@ -152,11 +186,24 @@ export async function importEngineHistory(
       throw new Error('The wallet history could not be stored yet')
     }
     if (queue.resetCount !== resetCount) return await startOver()
+
+    // Before the flag, which says that this list can be trusted:
+    if (newKeys.length > 0) {
+      await driver.exec([
+        settingStatement(
+          importedAssetsKey(walletId),
+          JSON.stringify([...storedKeys, ...newKeys])
+        )
+      ])
+    }
   }
 
-  if (row?.history_imported === 1) return { imported: true }
-  await upsertWalletRow(driver, walletId, { pluginId, historyImported: true })
-  return { imported: true }
+  if (row?.history_imported !== 1) {
+    await upsertWalletRow(driver, walletId, { pluginId, historyImported: true })
+  }
+  return row?.table_version == null
+    ? { imported: true, storedTokenIds: tokenIds }
+    : { imported: true }
 }
 
 interface StoredTx {
@@ -193,19 +240,29 @@ async function readStoredTxs(
 }
 
 /**
- * True once the database can answer for a wallet's whole history.
+ * True once the database can answer for the whole history of an asset.
  *
  * Before that, a reader has to wait for the engine, or it would take an
  * import that has not happened yet for a wallet with no transactions. An
  * engine that declares tables does so before it imports, so the tables being
- * there proves nothing.
+ * there proves nothing. Once it has imported, it has every asset. Any other
+ * engine is asked about each token as the user enables it.
  */
 export async function isHistoryStored(
   driver: EdgeSqlDriver,
-  walletId: string
+  walletId: string,
+  tokenId: EdgeTokenId
 ): Promise<boolean> {
   const row = await readHistoryRow(driver, walletId)
-  return row?.history_imported === 1
+  if (row?.history_imported !== 1) return false
+  if (row.table_version != null) return true
+  const assetKeys = asMaybe(asAssetKeys)(row.imported_assets) ?? []
+  return assetKeys.includes(tokenId ?? '')
+}
+
+/** The setting that lists the assets a wallet's engine has answered for. */
+function importedAssetsKey(walletId: string): string {
+  return `importedAssets:${walletId}`
 }
 
 const asAssetKeys = asJSON(asArray(asString))
@@ -213,6 +270,7 @@ const asAssetKeys = asJSON(asArray(asString))
 interface HistoryRow {
   table_version: number | null
   history_imported: number
+  imported_assets: string | null
 }
 
 async function readHistoryRow(
@@ -220,8 +278,10 @@ async function readHistoryRow(
   walletId: string
 ): Promise<HistoryRow | undefined> {
   const [row] = await driver.query<HistoryRow>(
-    'SELECT table_version, history_imported FROM wallet WHERE wallet_id = ?',
-    [walletId]
+    `SELECT table_version, history_imported,
+            (SELECT value FROM setting WHERE key = ?) AS imported_assets
+       FROM wallet WHERE wallet_id = ?`,
+    [importedAssetsKey(walletId), walletId]
   )
   return row
 }
