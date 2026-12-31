@@ -31,7 +31,7 @@ describe('flushDirtyTxMeta', function () {
     try {
       expect(database?.storage).equals('none')
       // Every query is refused, so asking one would reject:
-      await flushDirtyTxMeta(input)
+      await flushDirtyTxMeta(input, () => {})
     } finally {
       closeAccountDatabase(input, 'login0')
     }

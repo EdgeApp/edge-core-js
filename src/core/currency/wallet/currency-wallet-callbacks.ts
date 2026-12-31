@@ -639,7 +639,7 @@ export function watchCurrencyWallet(
         copied = copied && reloaded
       } else if (status !== lastStatus) {
         // A sync that brought nothing is still a chance to retry a write:
-        await flushDirtyTxMeta(input)
+        await flushDirtyTxMeta(input, reportMetadata)
       }
     } catch (error: unknown) {
       copied = false
