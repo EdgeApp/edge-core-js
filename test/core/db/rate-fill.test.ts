@@ -641,4 +641,33 @@ describe('rate fill', function () {
       expect(result.complete).equals(false)
     })
   })
+
+  it('starts each page of gaps where the last one ended', async function () {
+    this.timeout(15000)
+    await withFixture(async fixture => {
+      // Dense enough that one rate covers a page and more:
+      await saveTxs(
+        fixture.driver,
+        Array.from({ length: 1100 }, (_, i) => makeTx(`tx${i}`, NOON - i))
+      )
+      const pages: Array<{ sql: string; params: any }> = []
+      const driver: EdgeSqlDriver = {
+        ...fixture.driver,
+        async query(sql: string, params?: any): Promise<any> {
+          if (sql.includes('LIMIT ?')) pages.push({ sql, params })
+          return await fixture.driver.query(sql, params)
+        }
+      }
+      const gaps = await findRateGaps(driver, { now: NOON + 365 * DAY })
+      expect(gaps.length).equals(1)
+      expect(pages.length).equals(3)
+      const plan = await fixture.driver.query<{ detail: string }>(
+        `EXPLAIN QUERY PLAN ${pages[1].sql}`,
+        pages[1].params
+      )
+      expect(plan.map(row => row.detail).join()).matches(
+        /SEARCH i USING INDEX tx_asset_date_idx/
+      )
+    })
+  })
 })

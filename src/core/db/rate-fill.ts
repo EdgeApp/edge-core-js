@@ -100,7 +100,9 @@ export async function findRateGaps(
   /*
    * Newest first, because that is what a user is looking at. Read a page at a
    * time until there is enough to ask about, so rows nobody has a rate for
-   * cannot fill the only page and hide everything older than them.
+   * cannot fill the only page and hide everything older than them. The date
+   * is also compared by itself, because the negated one matches no index, and
+   * every page would read all the newer rows again.
    *
    * An asset with no `token` row is left out: without its multiplier a rate
    * cannot be turned into an amount.
@@ -115,13 +117,20 @@ export async function findRateGaps(
           ${
             last == null
               ? ''
-              : 'AND (-i.effective_date, i.plugin_id, i.token_id) > (?, ?, ?)'
+              : `AND i.effective_date <= ?
+                 AND (-i.effective_date, i.plugin_id, i.token_id) > (?, ?, ?)`
           }
         ORDER BY i.effective_date DESC, i.plugin_id, i.token_id
         LIMIT ?`,
       last == null
         ? [GAP_LIMIT]
-        : [-last.effective_date, last.plugin_id, last.token_id, GAP_LIMIT]
+        : [
+            last.effective_date,
+            -last.effective_date,
+            last.plugin_id,
+            last.token_id,
+            GAP_LIMIT
+          ]
     )
     last = rows[rows.length - 1]
 
