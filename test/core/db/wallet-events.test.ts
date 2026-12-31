@@ -124,6 +124,7 @@ describe('wallet events', function () {
     txMetaMirrorConfig.beforeChunk = undefined
     fakePluginTestConfig.engineGate = undefined
     fakePluginTestConfig.engineHeight = undefined
+    fakePluginTestConfig.onEngineCallbacks = undefined
     accountCacheSaverConfig.throttleMs = 5000
   })
 
@@ -1193,6 +1194,30 @@ describe('wallet events', function () {
     } finally {
       engineGate.release()
       await next.account.logout()
+    }
+  })
+
+  it('announces no height at startup when nothing was read', async function () {
+    const heights: number[] = []
+    fakePluginTestConfig.engineHeight = 100
+    fakePluginTestConfig.onEngineCallbacks = (walletId, callbacks) => {
+      const { onBlockHeightChanged } = callbacks
+      Object.assign(callbacks, {
+        onBlockHeightChanged(height: number) {
+          heights.push(height)
+          onBlockHeightChanged(height)
+        }
+      })
+    }
+    const { account, wallet } = await setup()
+    try {
+      // This waits for the engine:
+      await wallet.dumpData()
+      await new Promise(resolve => setTimeout(resolve, 50))
+      // The fake engine reports a height of its own as it is created:
+      expect(heights).not.includes(100)
+    } finally {
+      await account.logout()
     }
   })
 
