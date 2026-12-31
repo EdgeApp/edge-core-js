@@ -268,6 +268,97 @@ describe('engine history', function () {
     }
   })
 
+  /** Makes the next deletes of the rows a resync set aside fail. */
+  async function failAsideDeletes(
+    account: EdgeAccount,
+    count: number
+  ): Promise<{ failed: () => number; rows: () => Promise<string[]> }> {
+    const { driver } = await findTestDatabase(account)
+    const { batch } = driver
+    let failed = 0
+    driver.batch = async statements => {
+      const isDelete =
+        statements.length === 1 &&
+        statements[0].sql.includes('DELETE FROM tx_aside')
+      if (isDelete && failed < count) {
+        ++failed
+        throw new Error('The fake disk is full')
+      }
+      return await batch(statements)
+    }
+    return {
+      failed: () => failed,
+      rows: async () => {
+        const rows = await driver.query<{ txid: string }>(
+          'SELECT txid FROM tx_aside'
+        )
+        return rows.map(row => row.txid)
+      }
+    }
+  }
+
+  it('drops the old rows later if a resync could not', async function () {
+    this.timeout(15000)
+    fakePluginTestConfig.engineHistory = [{ txid: 'old1', nativeAmount: '10' }]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const first = await login(world, 'phone')
+    await waitForTxids(first.wallet, ['old1'])
+    const walletId = first.wallet.id
+    await waitFor(
+      async () => await historyImported(first.account, walletId),
+      'the history import'
+    )
+
+    // The first try and one retry both fail:
+    txWriteQueueConfig.firstRetryMs = 20
+    const aside = await failAsideDeletes(first.account, 2)
+    await first.wallet.resyncBlockchain()
+    expect(await aside.rows()).deep.equals(['old1'])
+    await waitFor(
+      async () => (await aside.rows()).length === 0,
+      'the old rows to go'
+    )
+    expect(aside.failed()).equals(2)
+    await new Promise(resolve => setTimeout(resolve, 200))
+    await first.account.logout()
+
+    // So the next login has nothing to put back:
+    fakePluginTestConfig.engineHistory = undefined
+    const next = await login(world, 'phone')
+    try {
+      expect(await next.wallet.getTransactions({ tokenId: null })).deep.equals(
+        []
+      )
+    } finally {
+      await next.account.logout()
+    }
+  })
+
+  it('does not put back rows an earlier resync left', async function () {
+    this.timeout(15000)
+    fakePluginTestConfig.engineHistory = [{ txid: 'old1', nativeAmount: '10' }]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, wallet } = await login(world, 'phone')
+    try {
+      await waitForTxids(wallet, ['old1'])
+      txWriteQueueConfig.firstRetryMs = 5000
+      const aside = await failAsideDeletes(account, 1)
+      await wallet.resyncBlockchain()
+      expect(await aside.rows()).deep.equals(['old1'])
+
+      // The next one is refused, and restores only what it took itself:
+      fakePluginTestConfig.failResync = true
+      expect(await wallet.resyncBlockchain().catch(String)).contains(
+        'not implemented'
+      )
+      expect(await wallet.getTransactions({ tokenId: null })).deep.equals([])
+      expect(await aside.rows()).deep.equals([])
+    } finally {
+      fakePluginTestConfig.failResync = undefined
+      await account.logout()
+    }
+  })
+
   it('puts the rows back after the app stops during a resync', async function () {
     this.timeout(15000)
     fakePluginTestConfig.engineHistory = [{ txid: 'old1', nativeAmount: '10' }]
