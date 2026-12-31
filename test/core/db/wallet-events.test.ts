@@ -262,6 +262,37 @@ describe('wallet events', function () {
     }
   })
 
+  it('reports a higher count for a transaction no reader waits on', async function () {
+    const { currencyInfo } = fakeCurrencyPlugin
+    currencyInfo.requiredConfirmations = 10
+    const fixture = await setup()
+    const { events, wallet } = fixture
+
+    // Old enough for the core to call it confirmed, so no later height
+    // announces it:
+    const makeTx = (confirmations: number): object => ({
+      nativeAmount: '1',
+      blockHeight: 50,
+      confirmations
+    })
+    try {
+      await fixture.changeSettings({ blockHeight: 100 })
+      await waitFor(() => wallet.blockHeight === 100, 'the height')
+      await fixture.changeSettings({ txs: { a: makeTx(5) } })
+      await waitFor(() => events.length > 0, 'the first event')
+      expect(events.map(tx => tx.confirmations)).deep.equals(['confirmed'])
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      events.length = 0
+      await fixture.changeSettings({ txs: { a: makeTx(6) } })
+      await waitFor(() => events.length > 0, 'the higher count')
+      expect(events.map(tx => tx.txid)).deep.equals(['a'])
+    } finally {
+      currencyInfo.requiredConfirmations = undefined
+      await fixture.account.logout()
+    }
+  })
+
   it('says nothing about a read that a logout cuts off', async function () {
     this.timeout(15000)
     const changes = {
