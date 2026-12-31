@@ -1267,6 +1267,9 @@ export async function flushDirtyTxMeta(
   // A sync can finish after logout, with nothing left to flush from:
   const database = findAccountDatabase(input, accountId)
   if (database == null) return
+  // With no storage there are no unsaved rows, and asking for some would
+  // report the failed open again at every sync:
+  if (database.storage === 'none') return
 
   const flushed = getFlushedWallets(database.driver)
   if (flushed.has(walletId)) return
