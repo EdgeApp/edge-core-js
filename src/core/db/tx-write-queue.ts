@@ -41,7 +41,8 @@ export interface TxWriteQueue {
 
   /**
    * Waits until everything pushed so far is stored, or has failed once.
-   * Returns false when a batch is still not stored.
+   * Returns false when a batch is still not stored. Batches pushed later do
+   * not extend the wait.
    *
    * A caller that wants its write visible waits here. One that is retrying
    * could take minutes, and the caller's own work must not hang on that.
@@ -139,7 +140,7 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
   let resetCount = 0
   /** What has landed since each reset the caller has yet to settle. */
   const landedSince = new Set<EdgeTx[]>()
-  let waiters: Array<(stored: boolean) => void> = []
+  let waiters: Array<{ jobs: Job[]; resolve: (stored: boolean) => void }> = []
   let wake: (() => void) | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -156,7 +157,16 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
   function wakeWaiters(stored: boolean): void {
     const woken = waiters
     waiters = []
-    for (const waiter of woken) waiter(stored)
+    for (const waiter of woken) waiter.resolve(stored)
+  }
+
+  /** Wakes whoever was waiting only for jobs that have left the queue. */
+  function wakeSettled(): void {
+    const woken = waiters.filter(
+      waiter => !waiter.jobs.some(job => jobs.includes(job))
+    )
+    waiters = waiters.filter(waiter => !woken.includes(waiter))
+    for (const waiter of woken) waiter.resolve(!damaged)
   }
 
   /** Writes one batch, returning the transactions that landed. */
@@ -260,6 +270,7 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
         changed(written.map(tx => ({ walletId: tx.walletId, txid: tx.txid })))
       }
       if (job.landed || job.task != null) job.resolve()
+      wakeSettled()
     }
     running = false
     wakeWaiters(!state.stopped && !damaged)
@@ -282,7 +293,7 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
       if (state.stopped || retrying || damaged) return false
       if (jobs.length === 0) return true
       return await new Promise<boolean>(resolve => {
-        waiters.push(resolve)
+        waiters.push({ jobs: [...jobs], resolve })
       })
     },
 
