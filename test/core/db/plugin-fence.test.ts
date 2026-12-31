@@ -697,6 +697,23 @@ describe('plugin SQL fence', function () {
     }
   })
 
+  it('refuses a value too large to bind', async function () {
+    this.timeout(15000)
+    const { driver, a } = await setup()
+    try {
+      // Dropping the value would run the query with a NULL in its place:
+      const error: unknown = await a.runSql`
+        SELECT ${'x'.repeat(65 * 1024 * 1024)} IS NULL AS lost`.then(
+        rows => rows,
+        error => error
+      )
+      expect(String(error)).includes('too big')
+      expect(await a.runSql`SELECT ${'x'} AS x`).deep.equals([{ x: 'x' }])
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('refuses an answer with too many rows', async function () {
     this.timeout(30000)
     const { driver, a } = await setup()
