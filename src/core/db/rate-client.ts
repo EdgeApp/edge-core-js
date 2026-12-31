@@ -1,8 +1,6 @@
 import {
   asArray,
   asDate,
-  asEither,
-  asNull,
   asNumber,
   asObject,
   asOptional,
@@ -84,7 +82,7 @@ const asRatesReply = asObject({
       isoDate: asDate,
       asset: asObject({
         pluginId: asString,
-        tokenId: asOptional(asEither(asString, asNull), null)
+        tokenId: asOptional(asString, null)
       }),
       rate: asOptional(asNumber)
     })
