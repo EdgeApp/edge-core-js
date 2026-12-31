@@ -74,13 +74,10 @@ const NULLABLE_SORTS = new Set([
  */
 const TRANSACTION_SORTS = new Set(['effective_date', 'block_height'])
 
-interface PageRow {
+interface PageRow extends FiatColumns {
   wallet_id: string
   txid: string
   sort_key: number | string
-  /** `{ [tokenId]: amount }`, over every asset whose amount is known. */
-  fiat_amounts: string
-  iso_fiat: string | null
   chain_doc: string | null
   meta_doc: string | null
 }
@@ -481,11 +478,7 @@ function buildPageQuery(query: EdgeAccountTxQuery): BuiltPage {
   const sql = `
     SELECT
       page.wallet_id, page.txid, page.sort_key,
-      (SELECT json_group_object(fiat.token_id, fiat.fiat_amount)
-         FROM tx_asset_idx fiat
-        WHERE fiat.wallet_id = page.wallet_id AND fiat.txid = page.txid
-          AND fiat.fiat_amount IS NOT NULL) AS fiat_amounts,
-      ${DEFAULT_FIAT_SQL} AS iso_fiat,
+      ${fiatColumns('page')},
       json(c.doc) AS chain_doc,
       json(m.doc) AS meta_doc
     FROM (
@@ -552,6 +545,21 @@ function toTransactions(driver: EdgeSqlDriver, rows: PageRow[]): EdgeTx[] {
   return out
 }
 
+/** What `fiatColumns` selects. */
+interface FiatColumns {
+  /** `{ [tokenId]: amount }`, over every asset whose amount is known. */
+  fiat_amounts: string
+  iso_fiat: string | null
+}
+
+/** The columns `addFiatAmounts` reads, for the transaction `table` is on. */
+const fiatColumns = (table: string): string =>
+  `(SELECT json_group_object(fiat.token_id, fiat.fiat_amount)
+      FROM tx_asset_idx fiat
+     WHERE fiat.wallet_id = ${table}.wallet_id AND fiat.txid = ${table}.txid
+       AND fiat.fiat_amount IS NOT NULL) AS fiat_amounts,
+   ${DEFAULT_FIAT_SQL} AS iso_fiat`
+
 /**
  * Attaches the fiat amounts, which live on the index rows rather than in the
  * document.
@@ -559,10 +567,7 @@ function toTransactions(driver: EdgeSqlDriver, rows: PageRow[]): EdgeTx[] {
  * An asset with no rate yet is left out entirely, which is what makes "not
  * yet known" distinguishable from zero.
  */
-function addFiatAmounts(
-  tx: EdgeTx,
-  row: { fiat_amounts: string; iso_fiat: string | null }
-): void {
+function addFiatAmounts(tx: EdgeTx, row: FiatColumns): void {
   const fiatAmounts = asFiatAmounts(row.fiat_amounts)
   if (fiatAmounts.size === 0 || row.iso_fiat == null) return
   tx.fiatAmounts = fiatAmounts
@@ -632,18 +637,11 @@ export async function readTx(
   walletId: string,
   txid: string
 ): Promise<EdgeTx | undefined> {
-  const rows = await driver.query<{
-    doc: string
-    fiat_amounts: string
-    iso_fiat: string | null
-    meta_doc: string | null
-  }>(
+  const rows = await driver.query<
+    FiatColumns & { doc: string; meta_doc: string | null }
+  >(
     `SELECT json(c.doc) AS doc, json(m.doc) AS meta_doc,
-            (SELECT json_group_object(fiat.token_id, fiat.fiat_amount)
-               FROM tx_asset_idx fiat
-              WHERE fiat.wallet_id = c.wallet_id AND fiat.txid = c.txid
-                AND fiat.fiat_amount IS NOT NULL) AS fiat_amounts,
-            ${DEFAULT_FIAT_SQL} AS iso_fiat
+            ${fiatColumns('c')}
        FROM tx_chain c
        LEFT JOIN tx_meta m
               ON m.wallet_id = c.wallet_id AND m.txid = c.txid
