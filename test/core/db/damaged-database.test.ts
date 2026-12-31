@@ -18,8 +18,9 @@ import { EdgeInternalIo, EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { makeTxWriteQueue } from '../../../src/core/db/tx-write-queue'
 import { saveTxs } from '../../../src/core/db/tx-writer'
 import { makeNodeSqlDriverFactory } from '../../../src/io/node/node-sql-driver'
-import { EdgeTx, EdgeWalletInfo } from '../../../src/types/types'
+import { EdgeWalletInfo } from '../../../src/types/types'
 import { expectRejection } from '../../expect-rejection'
+import { makeTx } from './db-fixtures'
 
 /**
  * An account file whose pages are damaged past the ones an open reads.
@@ -39,22 +40,6 @@ const walletInfo: EdgeWalletInfo = {
 }
 const name = accountDatabaseName(walletInfo.id)
 const markPath = `damagedDatabases/${name}.txt`
-
-function makeTx(txid: string): EdgeTx {
-  return {
-    walletId: 'wallet',
-    txid,
-    pluginId: 'fakecoin',
-    date: '2026-01-01T00:00:00.000Z',
-    blockHeight: 1,
-    isSend: false,
-    nativeAmounts: new Map([[null, '1']]),
-    networkFees: new Map(),
-    ourReceiveAddresses: [],
-    memos: [],
-    tokenData: new Map()
-  }
-}
 
 describe('damaged account database', function () {
   this.timeout(15000)
@@ -160,7 +145,7 @@ describe('damaged account database', function () {
     const database = await openAccountDatabase(io, walletInfo)
     await saveTxs(
       database.driver,
-      Array.from({ length: 200 }, (_, i) => makeTx(`tx${i}`))
+      Array.from({ length: 200 }, (_, i) => makeTx({ txid: `tx${i}` }))
     )
     await addUnsavedMetadata(database, 3)
     await database.close()
@@ -176,7 +161,7 @@ describe('damaged account database', function () {
     expect(next.openWarnings.join()).includes('3 metadata edits rescued')
     expect(deleted).deep.equals([name])
     expect(await readTxids(next.driver)).deep.equals(['tx0', 'tx1', 'tx2'])
-    await saveTxs(next.driver, [makeTx('new')])
+    await saveTxs(next.driver, [makeTx({ txid: 'new' })])
     expect(
       await next.driver.query(
         'SELECT txid, length(doc) > 0 AS ok FROM tx_chain'
@@ -197,7 +182,7 @@ describe('damaged account database', function () {
     const database = await openAccountDatabase(io, walletInfo)
     await saveTxs(
       database.driver,
-      Array.from({ length: 200 }, (_, i) => makeTx(`chain${i}`))
+      Array.from({ length: 200 }, (_, i) => makeTx({ txid: `chain${i}` }))
     )
     await addUnsavedMetadata(database, count)
     await database.close()
@@ -248,7 +233,7 @@ describe('damaged account database', function () {
     const database = await openAccountDatabase(io, walletInfo)
     await saveTxs(
       database.driver,
-      Array.from({ length: 200 }, (_, i) => makeTx(`tx${i}`))
+      Array.from({ length: 200 }, (_, i) => makeTx({ txid: `tx${i}` }))
     )
     await database.close()
     // A write to an old transaction reads its document:
@@ -268,8 +253,8 @@ describe('damaged account database', function () {
       walletId: 'wallet'
     })
     const pushes = Promise.all([
-      queue.push([makeTx('tx0')]),
-      queue.push([makeTx('tx0')])
+      queue.push([makeTx({ txid: 'tx0' })]),
+      queue.push([makeTx({ txid: 'tx0' })])
     ])
     expect(await queue.settled()).equals(false)
     await pushes
