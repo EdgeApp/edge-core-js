@@ -7,6 +7,7 @@ import { makeLocalBridge } from 'yaob'
 
 import { fiatFillConfig } from '../../../src/core/account/account-pixie'
 import { makeFakeWorld } from '../../../src/core/core'
+import { saveRates } from '../../../src/core/db/rate-cache'
 import { saveTxs } from '../../../src/core/db/tx-writer'
 import { EdgeAccount, EdgeContext, makeNodeIo } from '../../../src/index'
 import { hideProperties } from '../../../src/io/hidden-properties'
@@ -270,6 +271,49 @@ describe('fiat fill loop', function () {
     expect(account.transactions.fiatBackfilling).equals(false)
     await wait(100)
     expect(changes).deep.equals([])
+    await account.logout()
+  })
+
+  it('fills from the cache while it backs off from the server', async function () {
+    fiatFillConfig.interval = 50
+    fiatFillConfig.maxInterval = 60 * 1000
+    reply = () => {
+      throw new Error('Server on fire')
+    }
+    const { context } = await setup()
+    const account = await login(context)
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    await addTxs(account, 1)
+    const { changed, driver, rateDriver } = await findTestDatabase(account)
+    if (rateDriver == null) throw new Error('No rate cache')
+    changed([{ walletId: account.activeWalletIds[0], txid: 'old0' }])
+    for (let i = 0; i < 500; ++i) {
+      if (requests >= 5) break
+      await wait(10)
+    }
+    expect(requests).equals(5)
+
+    // The next request is more than a second away. A rate that another account
+    // on this device fetched is there already:
+    const [{ date }] = await driver.query<{ date: number }>(
+      'SELECT effective_date AS date FROM tx_asset_idx'
+    )
+    await saveRates(rateDriver, [
+      {
+        pluginId: 'fakecoin',
+        tokenId: null,
+        fiatCode: 'iso:USD',
+        bucket: date,
+        rate: 2
+      }
+    ])
+    changed([{ walletId: account.activeWalletIds[0], txid: 'old0' }])
+    await wait(700)
+    const page = await account.transactions.queryTxs({})
+    expect(page.transactions[0].fiatAmounts?.get(null)).is.a('number')
+    expect(requests).equals(5)
     await account.logout()
   })
 })

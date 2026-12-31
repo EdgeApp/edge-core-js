@@ -218,8 +218,8 @@ export interface FillResult {
   changed: Array<{ walletId: string; txid: string }>
   /**
    * False when a later pass may fill more: this one asked for as much as it
-   * is allowed to, the server refused part of it, or the user picked another
-   * currency while it ran.
+   * is allowed to, or was not allowed to ask, the server refused part of it,
+   * or the user picked another currency while it ran.
    */
   complete: boolean
 }
@@ -242,6 +242,8 @@ export async function fillFiatAmounts(opts: {
   server: string
   now?: number
   limit?: number
+  /** Fills what the cache can answer, and leaves the server alone. */
+  cacheOnly?: boolean
   onError?: (error: unknown) => void
   /** Told when a pass finds something to fetch, before it does. */
   onFetch?: () => void
@@ -254,6 +256,7 @@ export async function fillFiatAmounts(opts: {
   missing?: Set<string>
 }): Promise<FillResult> {
   const { driver, rateDriver, fetch, server, lookupToken, missing } = opts
+  const { cacheOnly = false } = opts
   const { now = Math.floor(Date.now() / 1000), limit = GAP_LIMIT } = opts
 
   const fiatCode = await readDefaultIsoFiat(driver)
@@ -269,7 +272,9 @@ export async function fillFiatAmounts(opts: {
   let complete = true
   let rateCount = 0
   const requests = await findRateGaps(driver, { now, limit, missing })
-  if (requests.length > 0) {
+  if (requests.length > 0 && cacheOnly) {
+    complete = false
+  } else if (requests.length > 0) {
     opts.onFetch?.()
     if (requests.length >= limit) complete = false
 
