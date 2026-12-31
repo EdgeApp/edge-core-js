@@ -37,14 +37,6 @@ export interface TxFileJsons {
   [txidHash: string]: TransactionFile
 }
 
-/** Maps from txid hash to creation date. */
-export interface TxidHashes {
-  [txidHash: string]: {
-    date: number
-    txid?: string
-  }
-}
-
 export interface MergedTransaction {
   blockHeight: number
   chainAction?: EdgeTxAction
@@ -97,7 +89,6 @@ export interface CurrencyWalletState {
   readonly seenTxCheckpoint: string | null
   readonly stakingStatus: EdgeStakingStatus
   readonly syncStatus: EdgeSyncStatus
-  readonly txidHashes: TxidHashes
   readonly txs: { [txid: string]: MergedTransaction }
   readonly unactivatedTokenIds: string[]
   readonly walletInfo: EdgeWalletInfoFull
@@ -575,25 +566,6 @@ const currencyWalletInner = buildReducer<
     return state
   },
 
-  txidHashes(state = {}, action) {
-    switch (action.type) {
-      case 'CURRENCY_ENGINE_CHANGED_TXS': {
-        return mergeTxidHashes(state, action.payload.txidHashes)
-      }
-      case 'CURRENCY_WALLET_FILE_NAMES_LOADED': {
-        const { txFileNames } = action.payload
-        const newTxidHashes: TxidHashes = {}
-        for (const txidHash of Object.keys(txFileNames)) {
-          newTxidHashes[txidHash] = {
-            date: txFileNames[txidHash].creationDate
-          }
-        }
-        return mergeTxidHashes(state, newTxidHashes)
-      }
-    }
-    return state
-  },
-
   txs(state = {}, action, next): { [txid: string]: MergedTransaction } {
     switch (action.type) {
       case 'CHANGE_MERGE_TX': {
@@ -643,22 +615,6 @@ const currencyWalletInner = buildReducer<
     return state
   }
 })
-
-function mergeTxidHashes(a: TxidHashes, b: TxidHashes): TxidHashes {
-  const out: TxidHashes = { ...a }
-  for (const hash of Object.keys(b)) {
-    const oldItem = out[hash]
-    const newItem = b[hash]
-    out[hash] =
-      oldItem == null
-        ? newItem
-        : {
-            date: Math.min(newItem.date, oldItem.date),
-            txid: newItem.txid ?? oldItem.txid
-          }
-  }
-  return out
-}
 
 export const currencyWalletReducer = filterReducer<
   CurrencyWalletState,
