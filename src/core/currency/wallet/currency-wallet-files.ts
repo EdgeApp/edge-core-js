@@ -133,7 +133,7 @@ function fixLegacyFile(
   return out
 }
 
-function deriveFileNameFields(
+export function deriveFileNameFields(
   state: RootState,
   walletId: string,
   txid: string,

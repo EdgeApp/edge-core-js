@@ -381,6 +381,14 @@ export type RootAction =
       }
     }
   | {
+      // Called when an engine reports transactions that have no metadata yet.
+      type: 'CURRENCY_WALLET_FILES_NAMED'
+      payload: {
+        txFileNames: TxFileNames
+        walletId: string
+      }
+    }
+  | {
       // Called when a currency wallet's file names have been loaded from disk.
       type: 'CURRENCY_WALLET_FILE_NAMES_LOADED'
       payload: {
