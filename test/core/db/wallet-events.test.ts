@@ -752,6 +752,101 @@ describe('wallet events', function () {
     }
   })
 
+  it('never saves an edit over a file it cannot read', async function () {
+    this.timeout(15000)
+    const fixture = await setup(undefined, 'phone')
+    const { account, wallet } = fixture
+    const isTxFile = (path: string): boolean => path.includes('transaction/')
+    const edit = async (metadata: object): Promise<string> =>
+      await wallet
+        .saveTxMetadata({ txid: 'a', tokenId: null, metadata })
+        .then(() => 'saved', String)
+    const expectEdited = async (): Promise<void> => {
+      const { metadata, txSecret } = await waitForTx(wallet, 'a')
+      expect(metadata).includes({ name: 'Bob', notes: 'Food' })
+      expect(txSecret).equals('open sesame')
+    }
+    try {
+      await fixture.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      const tx = await waitForTx(wallet, 'a')
+      await wallet.saveTx({ ...tx, txSecret: 'open sesame' })
+      expect(await edit({ name: 'Bob', notes: 'Rent' })).equals('saved')
+      await wallet.sync()
+
+      const writes: string[] = []
+      fakeWorldTestConfig.onWrite = path => {
+        if (isTxFile(path)) writes.push(path)
+      }
+      const busy = (path: string): void => {
+        if (isTxFile(path)) throw new Error('The fake disk is busy')
+      }
+      fakeWorldTestConfig.onRead = busy
+      expect(await edit({ notes: 'Food' })).includes('The fake disk is busy')
+
+      // Readers see the edit, on top of everything the row had:
+      await expectEdited()
+      expect((await metaRow(account, wallet.id, 'a'))?.fileDirty).equals(1)
+
+      // Saving the transaction again is no edit, and leaves the file alone:
+      await wallet.saveTx(tx)
+      expect(writes).deep.equals([])
+
+      // The disk works again, so the flush merges the edit into the file:
+      fakeWorldTestConfig.onRead = undefined
+      await wallet.sync()
+      await waitFor(
+        async () => (await metaRow(account, wallet.id, 'a'))?.fileDirty === 0,
+        'the flush'
+      )
+      expect(writes.length).greaterThan(0)
+      await expectEdited()
+    } finally {
+      fakeWorldTestConfig.onRead = undefined
+      fakeWorldTestConfig.onWrite = undefined
+      await account.logout()
+    }
+  })
+
+  it('never saves an edit over a file from a newer version', async function () {
+    this.timeout(15000)
+    const fixture = await setup()
+    const { account, wallet } = fixture
+    try {
+      await fixture.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      await waitForTx(wallet, 'a')
+      const edit = async (name: string): Promise<void> => {
+        await wallet.saveTxMetadata({
+          txid: 'a',
+          tokenId: null,
+          metadata: { name }
+        })
+      }
+      await edit('Bob')
+      const [path] = Object.keys(await wallet.disklet.list('transaction'))
+      const file = JSON.parse(await wallet.disklet.getText(path))
+      const newer = JSON.stringify({
+        ...file,
+        savedAction: { actionType: '?' }
+      })
+      await wallet.disklet.setText(path, newer)
+
+      const error = await edit('Alice').catch(String)
+      expect(error).includes('Cannot read the metadata to change')
+      expect(await wallet.disklet.getText(path)).equals(newer)
+      expect(await metaRow(account, wallet.id, 'a')).deep.equals({
+        name: 'Alice',
+        fileDirty: 1
+      })
+
+      // The flush leaves it alone as well:
+      await wallet.sync()
+      await new Promise(resolve => setTimeout(resolve, 100))
+      expect(await wallet.disklet.getText(path)).equals(newer)
+    } finally {
+      await account.logout()
+    }
+  })
+
   it('keeps what another device synced under an unsaved edit', async function () {
     this.timeout(15000)
     const fixture = await setup(undefined, 'phone')

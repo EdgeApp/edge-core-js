@@ -24,6 +24,7 @@ import { EdgeSqlDriver, makeSerializer } from '../../db/db-driver'
 import {
   LegacyAssetKeys,
   readDirtyTxMeta,
+  readTxMetaDoc,
   readTxMetaEdits,
   saveSyncedTxMetas,
   saveTxMetas,
@@ -449,6 +450,40 @@ export async function findTxFileError(
   }
 }
 
+/**
+ * Reads a transaction's metadata file before it is replaced.
+ *
+ * `error` means there is a file that must not be written over: the disk would
+ * not read it, or it holds something this version does not understand. A file
+ * that is not even JSON holds nothing to keep, and counts as missing.
+ */
+async function loadSyncedTxFile(
+  input: CurrencyWalletInput,
+  fileName: string,
+  txidHash: string
+): Promise<{ file?: TransactionFile; error?: string }> {
+  const { state, walletId } = input.props
+  const disklet = getStorageWalletDisklet(state, walletId)
+  const path = `transaction/${fileName}`
+
+  try {
+    const listing = await disklet.list(path)
+    if (listing[path] !== 'file') {
+      return { error: await findTxFileError(input, txidHash) }
+    }
+    const raw = parseJson(await disklet.getText(path))
+    return raw == null ? {} : { file: asTransactionFile(raw) }
+  } catch (error: unknown) {
+    return { error: `${path}: ${String(error)}` }
+  }
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch (error: unknown) {}
+}
+
 /** Says once per copy that some metadata files did not reach their rows. */
 export function logTxFileErrors(
   input: CurrencyWalletInput,
@@ -588,18 +623,19 @@ export function mergeUnsavedFile(
 }
 
 /**
- * Reads the file an unsaved row holds.
+ * Reads the file a metadata row holds, if there is a row.
  *
- * A row that is gone has nothing left to save. One this version cannot read
- * still holds an edit that exists nowhere else, so it has to stay as it is.
+ * An unsaved row that is gone has nothing left to save. One this version
+ * cannot read still holds an edit that exists nowhere else, so it has to stay
+ * as it is.
  */
-function readUnsavedFile(row: { doc: unknown } | undefined): {
+function readRowFile(doc: unknown): {
   file?: TransactionFile
   error?: unknown
 } {
-  if (row == null) return {}
+  if (doc == null) return {}
   try {
-    return { file: asTransactionFile(row.doc) }
+    return { file: asTransactionFile(doc) }
   } catch (error: unknown) {
     return { error }
   }
@@ -775,7 +811,6 @@ export async function updateCurrencyWalletTxMetadata(
   savedAction?: EdgeTxAction
 ): Promise<void> {
   const { dispatch, state, walletId } = input.props
-  const disklet = getStorageWalletDisklet(state, walletId)
   const database = getAccountDatabase(input, input.props.walletState.accountId)
   const { driver } = database
 
@@ -806,7 +841,7 @@ export async function updateCurrencyWalletTxMetadata(
   const newFile = await queueMetadataChange(input, async () => {
     // Get the old data if it exists:
     const [unsaved] = await readDirtyTxMeta(driver, walletId, txid)
-    const { file: unsavedFile, error: unsavedError } = readUnsavedFile(unsaved)
+    const { file: unsavedFile, error: unsavedError } = readRowFile(unsaved?.doc)
     if (unsavedError != null) {
       // This edit would take the place of one that is nowhere else:
       logUnreadableRow(input, txid, unsavedError)
@@ -816,11 +851,14 @@ export async function updateCurrencyWalletTxMetadata(
       )
     }
     const unsavedEdits = readTxMetaEdits(unsaved?.doc)
-    const oldFile = mergeUnsavedFile(
-      await transactionFile.load(disklet, `transaction/${fileName}`),
-      unsavedFile,
-      unsavedEdits
-    )
+    const synced = await loadSyncedTxFile(input, fileName, txidHash)
+    let oldFile = mergeUnsavedFile(synced.file, unsavedFile, unsavedEdits)
+    if (synced.error != null) {
+      if (!hasChange) return
+      // The row has a copy of the file, for readers to see until the edit can
+      // be merged into the file itself:
+      oldFile ??= readRowFile(await readTxMetaDoc(driver, walletId, txid)).file
+    }
 
     // Merge with old file
     const newFile: TransactionFile = {
@@ -872,7 +910,7 @@ export async function updateCurrencyWalletTxMetadata(
             savedAction:
               savedAction != null || unsavedEdits?.savedAction === true
           }
-    await writeTxMetadataFile(input, fileName, newFile, edits)
+    await writeTxMetadataFile(input, fileName, newFile, edits, synced.error)
     return newFile
   })
   if (newFile == null) return
@@ -1103,8 +1141,9 @@ export async function isTxFileSaved(
   const fileName = input.props.walletState.fileNames[txidHash]?.fileName
   if (fileName == null) return false
 
-  const file = await transactionFile.load(disklet, `transaction/${fileName}`)
-  if (file != null) return true
+  // A file that will not read is still there, and must not be replaced:
+  const { file, error } = await loadSyncedTxFile(input, fileName, txidHash)
+  if (file != null || error != null) return true
 
   // Older wallets keep this name in the legacy folder:
   const legacyFile = await legacyTransactionFile.load(
@@ -1157,7 +1196,9 @@ async function writeTxMetadataFile(
   fileName: string,
   txFile: TransactionFile,
   /** What changed in the file, if it is not new as a whole. */
-  edits?: TxMetaEdits
+  edits?: TxMetaEdits,
+  /** Why the file there now must stay, which leaves the edit in its row. */
+  fileError?: string
 ): Promise<void> {
   const { state, walletId } = input.props
   const { accountId } = input.props.walletState
@@ -1175,11 +1216,17 @@ async function writeTxMetadataFile(
     )
   }
 
+  // `flushDirtyTxMeta` merges the edit into the file once it can be read:
+  if (fileError != null) {
+    await saveRow({ fileDirty: true, edits })
+    throw new Error(`Cannot read the metadata to change: ${fileError}`)
+  }
+
   // An older edit still waiting for its file has to give way before the file
   // is written. If it stayed, `flushDirtyTxMeta` would later write it over
   // this one, so an edit that cannot replace it is refused:
   const [unsaved] = await readDirtyTxMeta(driver, walletId, txFile.txid)
-  const { error: unsavedError } = readUnsavedFile(unsaved)
+  const { error: unsavedError } = readRowFile(unsaved?.doc)
   if (unsavedError != null) {
     // Only a transaction saved as a whole gets here. It has to reach its file,
     // and the row keeps the edit that nothing can read yet:
@@ -1249,7 +1296,7 @@ async function flushTxMetaFiles(
       // An edit ahead of this one in the queue may have changed the row, or
       // saved the file itself:
       const [row] = await readDirtyTxMeta(database.driver, walletId, txid)
-      const { file: unsaved, error: unsavedError } = readUnsavedFile(row)
+      const { file: unsaved, error: unsavedError } = readRowFile(row?.doc)
       // Trying this row again cannot help until the app is updated:
       if (unsavedError != null) logUnreadableRow(input, txid, unsavedError)
       if (unsaved == null) return
@@ -1262,16 +1309,14 @@ async function flushTxMetaFiles(
 
       // A file that is there but will not read may hold another device's
       // changes, so leave it for a later try:
-      const synced = await transactionFile.load(
-        disklet,
-        `transaction/${fileName}`
-      )
-      if (synced == null && (await findTxFileError(input, txidHash)) != null) {
+      const synced = await loadSyncedTxFile(input, fileName, txidHash)
+      if (synced.error != null) {
         saved = false
         return
       }
       const file =
-        mergeUnsavedFile(synced, unsaved, readTxMetaEdits(row.doc)) ?? unsaved
+        mergeUnsavedFile(synced.file, unsaved, readTxMetaEdits(row.doc)) ??
+        unsaved
       try {
         await transactionFile.save(disklet, 'transaction/' + fileName, file)
       } catch (error: unknown) {

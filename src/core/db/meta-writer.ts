@@ -245,3 +245,16 @@ export async function readDirtyTxMeta(
   )
   return rows.map(row => ({ txid: row.txid, doc: JSON.parse(row.doc) }))
 }
+
+/** The document of one transaction's metadata row, if it has one. */
+export async function readTxMetaDoc(
+  driver: EdgeSqlDriver,
+  walletId: string,
+  txid: string
+): Promise<unknown> {
+  const [row] = await driver.query<{ doc: string }>(
+    'SELECT json(doc) AS doc FROM tx_meta WHERE wallet_id = ? AND txid = ?',
+    [walletId, txid]
+  )
+  return row == null ? undefined : JSON.parse(row.doc)
+}
