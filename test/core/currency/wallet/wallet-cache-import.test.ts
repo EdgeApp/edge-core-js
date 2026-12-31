@@ -172,8 +172,11 @@ describe('wallet cache import', function () {
       extraFiles
     })
 
-    // The imported rows boot this very login warm, engines held:
+    // The imported rows boot this very login warm, engines held. The account's
+    // own files are held too: once they load, the saver rightly clears the
+    // state of a wallet they do not mention.
     const { gate, release } = createEngineGate()
+    fakePluginTestConfig.builtinTokensGate = gate
     fakePluginTestConfig.engineGate = gate
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
     const wallet = await account.waitForCurrencyWallet(a)
