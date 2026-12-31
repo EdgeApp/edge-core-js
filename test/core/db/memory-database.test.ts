@@ -138,6 +138,8 @@ describe('memory transaction database', function () {
   })
 
   it('returns a whole history unless told to stop', async function () {
+    // Saving this many transactions takes about two seconds on a small server:
+    this.timeout(15000)
     const walletId = Buffer.alloc(32, 0x11).toString('base64')
     const db = await makeMemoryTxDatabase({ walletId, pluginId: 'bitcoin' })
     const txs: EdgeTx[] = []
