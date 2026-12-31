@@ -9,7 +9,7 @@ import {
 
 import { EdgeFetchFunction } from '../../types/types'
 import { timeout } from '../../util/promise'
-import { EdgeRateRow, RATE_TOLERANCE, toleranceForAge } from './rate-cache'
+import { DAY, EdgeRateRow, toleranceForAge } from './rate-cache'
 
 /**
  * Fetching rates.
@@ -65,7 +65,7 @@ export function rateRequestKey(request: EdgeRateRequest): string {
  */
 export function rateRequestDate(date: number, now: number): number {
   const age = now - date
-  if (age < RATE_TOLERANCE[1].olderThan) return rateBucket(date, now)
+  if (age < DAY) return rateBucket(date, now)
   const tolerance = toleranceForAge(age)
   return Math.round(date / tolerance) * tolerance
 }
