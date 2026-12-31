@@ -65,7 +65,7 @@ describe('bundled addon', function () {
  */
 describe('addon install script', function () {
   /** Runs the script in a package of its own, with a stand-in `node-gyp`. */
-  function install(nodeGyp: string, prebuilt: boolean): string {
+  function install(nodeGyp: string, prebuilt?: Buffer): string {
     const root = mkdtempSync(join(tmpdir(), 'edge-addon-'))
     try {
       const prebuilds = join(
@@ -80,9 +80,9 @@ describe('addon install script', function () {
           join(root, 'scripts', name)
         )
       }
-      if (prebuilt) {
+      if (prebuilt != null) {
         mkdirSync(prebuilds, { recursive: true })
-        writeFileSync(join(prebuilds, 'edge_sql.node'), 'prebuilt')
+        writeFileSync(join(prebuilds, 'edge_sql.node'), prebuilt)
       }
       writeFileSync(join(root, 'node-gyp.js'), nodeGyp)
       execFileSync(process.execPath, [join(root, 'scripts/install-addon.js')], {
@@ -90,7 +90,9 @@ describe('addon install script', function () {
         stdio: 'ignore'
       })
       const out = join(prebuilds, 'edge_sql.node')
-      return existsSync(out) ? readFileSync(out, 'utf8') : 'none'
+      if (!existsSync(out)) return 'none'
+      const found = readFileSync(out)
+      return prebuilt?.equals(found) === true ? 'prebuilt' : String(found)
     } finally {
       rmSync(root, { force: true, recursive: true })
     }
@@ -102,15 +104,23 @@ describe('addon install script', function () {
     writeFileSync('build/Release/edge_sql.node', 'compiled')`
 
   it('uses the prebuilt addon', function () {
-    expect(install(compiles, true)).equals('prebuilt')
+    const addon = join(__dirname, '../../../build/Release/edge_sql.node')
+    expect(install(compiles, readFileSync(addon))).equals('prebuilt')
+  })
+
+  it('compiles one when the prebuilt addon does not load here', function () {
+    const foreign = Buffer.from('for another C library')
+    expect(install(compiles, foreign)).equals('compiled')
+    // With no compiler either, the install still succeeds:
+    expect(install('process.exit(1)', foreign)).equals('prebuilt')
   })
 
   it('compiles one when there is none for this machine', function () {
-    expect(install(compiles, false)).equals('compiled')
+    expect(install(compiles)).equals('compiled')
   })
 
   it('succeeds without one when it cannot compile', function () {
-    expect(install('process.exit(1)', false)).equals('none')
+    expect(install('process.exit(1)')).equals('none')
   })
 
   it('replaces the compile npm would run by itself', function () {

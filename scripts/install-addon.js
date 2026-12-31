@@ -1,13 +1,12 @@
 const { execFileSync } = require('child_process')
-const { existsSync } = require('fs')
 const { join } = require('path')
 
 /**
  * Makes the Node addon available after an install, and never fails one.
  *
  * Only Node uses the addon: an app that bundles this package for React Native
- * has its own copy of the same code. So a machine with a prebuilt addon uses
- * that, one without tries to compile it, and one with no compiler loses SQL
+ * has its own copy of the same code. So a machine with a prebuilt addon that
+ * loads uses that, one without tries to compile it, and one with no compiler loses SQL
  * in Node rather than the whole install.
  *
  * npm compiles any package with a `binding.gyp` itself, and fails the install
@@ -22,7 +21,20 @@ const prebuilt = join(
   'edge_sql.node'
 )
 
-if (!existsSync(prebuilt)) {
+/**
+ * The platform and processor do not settle it: a prebuilt addon can also want
+ * a newer C library than this machine has, or another one altogether.
+ */
+function loads(path) {
+  try {
+    require(path)
+    return true
+  } catch (error) {
+    return false
+  }
+}
+
+if (!loads(prebuilt)) {
   try {
     // npm says where its own copy of node-gyp is:
     const nodeGyp = process.env.npm_config_node_gyp
