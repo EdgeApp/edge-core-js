@@ -5,6 +5,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { makeLocalBridge } from 'yaob'
 
+import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-saver'
 import { fiatFillConfig } from '../../../src/core/account/account-pixie'
 import { makeFakeWorld } from '../../../src/core/core'
 import { saveRates } from '../../../src/core/db/rate-cache'
@@ -12,6 +13,10 @@ import { saveTxs } from '../../../src/core/db/tx-writer'
 import { EdgeAccount, EdgeContext, makeNodeIo } from '../../../src/index'
 import { hideProperties } from '../../../src/io/hidden-properties'
 import { makeNodeSqlDriverFactory } from '../../../src/io/node/node-sql-driver'
+import {
+  createEngineGate,
+  fakePluginTestConfig
+} from '../../fake/fake-currency-plugin'
 import { fakeUser } from '../../fake/fake-user'
 import { findTestDatabase } from '../../fake/wallet-cache-rows'
 import { makeTx, waitFor } from './db-fixtures'
@@ -40,6 +45,8 @@ describe('fiat fill loop', function () {
     rmSync(path, { force: true, recursive: true })
     fiatFillConfig.interval = 30 * 1000
     fiatFillConfig.maxInterval = 10 * 60 * 1000
+    accountCacheSaverConfig.throttleMs = 5000
+    fakePluginTestConfig.builtinTokensGate = undefined
   })
 
   async function setup(): Promise<{
@@ -103,6 +110,42 @@ describe('fiat fill loop', function () {
   const wait = async (ms: number): Promise<void> =>
     await new Promise(resolve => setTimeout(resolve, ms))
 
+  /** Reads the amount of the one transaction a test has stored. */
+  async function readAmount(account: EdgeAccount): Promise<number | null> {
+    const { driver } = await findTestDatabase(account)
+    const [row] = await driver.query<{ fiat_amount: number | null }>(
+      'SELECT fiat_amount FROM tx_asset_idx'
+    )
+    return row.fiat_amount
+  }
+
+  /** Waits until the next login can start before the builtin tokens load. */
+  async function waitForCache(account: EdgeAccount): Promise<void> {
+    await account.waitForAllWallets()
+    const { driver } = await findTestDatabase(account)
+    await waitFor(async () => {
+      const [row] = await driver.query<{ count: number }>(
+        'SELECT count(*) AS count FROM wallet WHERE cached = 1'
+      )
+      return row.count === account.activeWalletIds.length
+    }, 'the wallet cache')
+  }
+
+  /** Waits for one whole pass that starts after this call. */
+  async function waitForPass(account: EdgeAccount): Promise<void> {
+    const { driver } = await findTestDatabase(account)
+    const { query } = driver
+    let passes = 0
+    driver.query = async (sql, params) => {
+      // The first thing a pass reads:
+      if (sql.includes("key = 'defaultIsoFiat'")) ++passes
+      return await query(sql, params)
+    }
+    // A pass can read it twice, so the third read belongs to another one:
+    await waitFor(() => passes >= 3, 'a pass')
+    driver.query = query
+  }
+
   it('prices a transaction, and knows the currency at the next login', async function () {
     reply = body => ({
       ...body,
@@ -142,13 +185,6 @@ describe('fiat fill loop', function () {
     await account.transactions.changeLocalSettings({
       defaultIsoFiat: 'iso:USD'
     })
-    const readAmount = async (account: EdgeAccount): Promise<unknown> => {
-      const { driver } = await findTestDatabase(account)
-      const [row] = await driver.query<{ fiat_amount: number | null }>(
-        'SELECT fiat_amount FROM tx_asset_idx'
-      )
-      return row.fiat_amount
-    }
     await waitFor(async () => (await readAmount(account)) != null, 'the amount')
     const right = await readAmount(account)
 
@@ -161,6 +197,40 @@ describe('fiat fill loop', function () {
     await account.logout()
 
     const next = await login(context)
+    await waitFor(async () => (await readAmount(next)) === right, 'the fix')
+    await next.logout()
+  })
+
+  it('corrects an old token multiplier once the builtin tokens load', async function () {
+    accountCacheSaverConfig.throttleMs = 50
+    reply = body => ({
+      ...body,
+      crypto: body.crypto.map((row: any) => ({ ...row, rate: 2 }))
+    })
+    const { context } = await setup()
+    const account = await login(context)
+    await addTxs(account, 1, 'badf00d5')
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    await waitFor(async () => (await readAmount(account)) != null, 'the amount')
+    const right = await readAmount(account)
+    await waitForCache(account)
+    const { driver } = await findTestDatabase(account)
+    await driver.batch([
+      { sql: "UPDATE token SET multiplier = '7' WHERE token_id = 'badf00d5'" },
+      { sql: 'UPDATE tx_asset_idx SET fiat_amount = 12345' }
+    ])
+    await account.logout()
+
+    // The first passes cannot tell that the multiplier is wrong:
+    const { gate, release } = createEngineGate()
+    fakePluginTestConfig.builtinTokensGate = gate
+    const next = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await waitForPass(next)
+    expect(await readAmount(next)).equals(12345)
+
+    release()
     await waitFor(async () => (await readAmount(next)) === right, 'the fix')
     await next.logout()
   })
@@ -245,7 +315,11 @@ describe('fiat fill loop', function () {
   })
 
   /** Stores transactions two days apart, so each needs a rate of its own. */
-  async function addTxs(account: EdgeAccount, count: number): Promise<void> {
+  async function addTxs(
+    account: EdgeAccount,
+    count: number,
+    tokenId: string | null = null
+  ): Promise<void> {
     const { driver } = await findTestDatabase(account)
     const now = Date.now()
     await saveTxs(
@@ -257,7 +331,7 @@ describe('fiat fill loop', function () {
         date: new Date(now - (i + 40) * 48 * 60 * 60 * 1000).toISOString(),
         blockHeight: 1,
         isSend: false,
-        nativeAmounts: new Map([[null, '100']]),
+        nativeAmounts: new Map([[tokenId, '100']]),
         networkFees: new Map(),
         ourReceiveAddresses: [],
         memos: [],
