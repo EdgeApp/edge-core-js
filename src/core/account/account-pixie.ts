@@ -543,7 +543,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
     async function fill(onError: (error: unknown) => void): Promise<boolean> {
       let progress = false
       // Passes run back to back while there is progress to make, so a long
-      // history does not wait out the interval between one and the next:
+      // history does not wait out the interval between one and the next. One
+      // the server refused any part of ends it, so the task can back off:
       // eslint-disable-next-line no-unmodified-loop-condition -- `destroy` sets it
       while (!destroyed) {
         const { accountId, io, state } = input.props
@@ -551,6 +552,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         if (database.rateDriver == null) return progress
 
         const missingBefore = missing.size
+        let failed = false
         const result = await fillFiatAmounts({
           driver: database.driver,
           rateDriver: database.rateDriver,
@@ -558,7 +560,10 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           server: state.ratesServer,
           lookupToken,
           missing,
-          onError,
+          onError(error) {
+            failed = true
+            onError(error)
+          },
           onFetch: () => database.fiatBackfill.set(true)
         })
         // The account may have logged out during the pass:
@@ -568,7 +573,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
 
         const advanced = result.rates > 0 || missing.size > missingBefore
         progress = progress || advanced || result.changed.length > 0
-        if (result.complete || !advanced) return progress
+        if (result.complete || failed || !advanced) return progress
       }
       return progress
     }
