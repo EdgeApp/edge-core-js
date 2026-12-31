@@ -625,7 +625,8 @@ export function mergeUnsavedFile(
 }
 
 /**
- * Reads the file a metadata row holds, if there is a row.
+ * Reads the file a metadata row holds, and what the row changed in it, if
+ * there is a row.
  *
  * An unsaved row that is gone has nothing left to save. One this version
  * cannot read still holds an edit that exists nowhere else, so it has to stay
@@ -633,11 +634,12 @@ export function mergeUnsavedFile(
  */
 function readRowFile(doc: unknown): {
   file?: TransactionFile
+  edits?: TxMetaEdits
   error?: unknown
 } {
   if (doc == null) return {}
   try {
-    return { file: asTransactionFile(doc) }
+    return { file: asTransactionFile(doc), edits: readTxMetaEdits(doc) }
   } catch (error: unknown) {
     return { error }
   }
@@ -840,7 +842,11 @@ export async function updateCurrencyWalletTxMetadata(
   const newFile = await queueMetadataChange(input, async () => {
     // Get the old data if it exists:
     const [unsaved] = await readDirtyTxMeta(driver, walletId, txid)
-    const { file: unsavedFile, error: unsavedError } = readRowFile(unsaved?.doc)
+    const {
+      file: unsavedFile,
+      edits: unsavedEdits,
+      error: unsavedError
+    } = readRowFile(unsaved?.doc)
     if (unsavedError != null) {
       // This edit would take the place of one that is nowhere else:
       logUnreadableRow(input, txid, unsavedError)
@@ -849,7 +855,6 @@ export async function updateCurrencyWalletTxMetadata(
         `Cannot edit transaction ${txid}: an earlier edit cannot be read`
       )
     }
-    const unsavedEdits = readTxMetaEdits(unsaved?.doc)
     const synced = await loadSyncedTxFile(input, fileName, txidHash)
     let oldFile = mergeUnsavedFile(synced.file, unsavedFile, unsavedEdits)
     if (synced.error != null) {
@@ -1298,7 +1303,11 @@ async function flushTxMetaFiles(
       // An edit ahead of this one in the queue may have changed the row, or
       // saved the file itself:
       const [row] = await readDirtyTxMeta(database.driver, walletId, txid)
-      const { file: unsaved, error: unsavedError } = readRowFile(row?.doc)
+      const {
+        file: unsaved,
+        edits,
+        error: unsavedError
+      } = readRowFile(row?.doc)
       // Trying this row again cannot help until the app is updated:
       if (unsavedError != null) logUnreadableRow(input, txid, unsavedError)
       if (unsaved == null) return
@@ -1316,9 +1325,7 @@ async function flushTxMetaFiles(
         saved = false
         return
       }
-      const file =
-        mergeUnsavedFile(synced.file, unsaved, readTxMetaEdits(row.doc)) ??
-        unsaved
+      const file = mergeUnsavedFile(synced.file, unsaved, edits) ?? unsaved
       try {
         await transactionFile.save(disklet, 'transaction/' + fileName, file)
       } catch (error: unknown) {

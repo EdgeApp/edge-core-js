@@ -1,8 +1,8 @@
 import {
   asArray,
   asBoolean,
-  asMaybe,
   asObject,
+  asOptional,
   asString,
   uncleaner
 } from 'cleaners'
@@ -69,9 +69,16 @@ const asTxMetaEdits = asObject({
   savedAction: asBoolean
 })
 
-/** Reads what a dirty row changed, or `undefined` when that is everything. */
+const asEditsHolder = asObject({ edits: asOptional(asTxMetaEdits) })
+
+/**
+ * Reads what a dirty row changed, or `undefined` when that is everything.
+ *
+ * Throws for a list it cannot read. Taking that for a row with no list would
+ * lay the whole document over what other devices have synced since.
+ */
 export function readTxMetaEdits(doc: unknown): TxMetaEdits | undefined {
-  return asMaybe(asObject({ edits: asTxMetaEdits }))(doc)?.edits
+  return asEditsHolder(doc).edits
 }
 
 /**
