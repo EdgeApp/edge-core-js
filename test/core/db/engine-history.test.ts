@@ -98,6 +98,7 @@ describe('engine history', function () {
     engineHistoryConfig.firstRetryMs = 1000
     txWriteQueueConfig.beforeSave = undefined
     txWriteQueueConfig.firstRetryMs = 1000
+    txWriteQueueConfig.maxRetryMs = 30000
   })
 
   it('stores what the engine already held', async function () {
@@ -332,6 +333,27 @@ describe('engine history', function () {
     } finally {
       await next.account.logout()
     }
+  })
+
+  it('stops trying to drop the old rows at logout', async function () {
+    this.timeout(15000)
+    fakePluginTestConfig.engineHistory = [{ txid: 'old1', nativeAmount: '10' }]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, wallet } = await login(world, 'phone')
+    await waitForTxids(wallet, ['old1'])
+
+    txWriteQueueConfig.firstRetryMs = 10
+    txWriteQueueConfig.maxRetryMs = 10
+    const aside = await failAsideDeletes(account, Infinity)
+    await wallet.resyncBlockchain()
+    await waitFor(() => aside.failed() > 2, 'some retries')
+    await account.logout()
+
+    // One may have been under way already:
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const failed = aside.failed()
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(aside.failed()).equals(failed)
   })
 
   it('does not put back rows an earlier resync left', async function () {
