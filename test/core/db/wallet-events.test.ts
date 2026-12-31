@@ -2,6 +2,7 @@ import { expect } from 'chai'
 import { afterEach, describe, it } from 'mocha'
 
 import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-saver'
+import { TX_SLICE_SIZE } from '../../../src/core/currency/wallet/tx-report-queue'
 import { EdgeSqlValue } from '../../../src/core/db/db-driver'
 import { txMetaMirrorConfig } from '../../../src/core/db/tx-meta-mirror'
 import { MAX_LIMIT } from '../../../src/core/db/tx-query'
@@ -350,6 +351,99 @@ describe('wallet events', function () {
       expect(new Set(events.map(tx => tx.txid)).size).equals(count)
     } finally {
       await fixture.account.logout()
+    }
+  })
+
+  it('announces a long report in parts, once each is stored', async function () {
+    this.timeout(20000)
+    const fixture = await setup()
+    const { account, wallet } = fixture
+    const { driver } = await findTestDatabase(account)
+    try {
+      const count = 2 * TX_SLICE_SIZE + 1
+      const sizes: number[] = []
+      const missing: Array<Promise<number>> = []
+      wallet.on('newTransactions', txs => {
+        sizes.push(txs.length)
+        const txids = JSON.stringify(txs.map(tx => tx.txid))
+        missing.push(
+          driver
+            .query<{ count: number }>(
+              `SELECT count(*) AS count FROM json_each(?)
+                WHERE value NOT IN
+                  (SELECT txid FROM tx_chain WHERE wallet_id = ?)`,
+              [txids, wallet.id]
+            )
+            .then(rows => rows[0].count)
+        )
+      })
+      const txs: { [txid: string]: object } = {}
+      for (let i = 0; i < count; ++i) txs[`t${i}`] = { nativeAmount: '1' }
+      await fixture.changeSettings({ txs })
+
+      const total = (): number => sizes.reduce((sum, size) => sum + size, 0)
+      await waitFor(() => total() >= count, `${count} new transactions`)
+      expect(total()).equals(count)
+      expect(Math.max(...sizes)).equals(TX_SLICE_SIZE)
+      expect(Math.max(...(await Promise.all(missing)))).equals(0)
+    } finally {
+      await account.logout()
+    }
+  })
+
+  it('does not undo a long report that lands during an edit', async function () {
+    this.timeout(60000)
+    let report = (_txs: EdgeTransaction[]): void => {}
+    let engineWalletId = ''
+    fakePluginTestConfig.onEngineCallbacks = (walletId, callbacks) => {
+      if (engineWalletId !== '') return
+      engineWalletId = walletId
+      report = txs => callbacks.onTransactionsChanged(txs)
+    }
+    const { account, changeSettings } = await setup()
+    try {
+      const wallet = await account.waitForCurrencyWallet(engineWalletId)
+      await changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      const tx = await waitForTx(wallet, 'a')
+
+      // The engine reports a long history as the edit reaches its file, and
+      // the news that this transaction was mined comes last:
+      const txs: EdgeTransaction[] = []
+      for (let i = 0; i < 5 * TX_SLICE_SIZE; ++i) {
+        txs.push({ ...tx, metadata: undefined, txid: `t${i}` })
+      }
+      txs.push({ ...tx, blockHeight: 100, metadata: undefined })
+      fakeWorldTestConfig.failWrite = path => {
+        if (path.includes('transaction/')) {
+          fakeWorldTestConfig.failWrite = undefined
+          report(txs)
+        }
+        return false
+      }
+      await wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Bob' }
+      })
+      expect(fakeWorldTestConfig.failWrite).equals(undefined)
+
+      const { driver } = await findTestDatabase(account)
+      const read = async (): Promise<number> => {
+        const [row] = await driver.query<{ count: number }>(
+          'SELECT count(*) AS count FROM tx_chain WHERE wallet_id = ?',
+          [wallet.id]
+        )
+        return row.count
+      }
+      for (let i = 0; i < 1000 && (await read()) < txs.length; ++i) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      await new Promise(resolve => setTimeout(resolve, 200))
+      const edited = await waitForTx(wallet, 'a')
+      expect(edited.blockHeight).equals(100)
+      expect(edited.metadata?.name).equals('Bob')
+    } finally {
+      await account.logout()
     }
   })
 

@@ -5,6 +5,7 @@ import { justFiles } from 'disklet'
 import { describe, it } from 'mocha'
 
 import { makeThrottledTxCallback } from '../../../../src/core/currency/wallet/currency-wallet-callbacks'
+import { TX_SLICE_SIZE } from '../../../../src/core/currency/wallet/tx-report-queue'
 import {
   EdgeAccount,
   EdgeAssetAction,
@@ -256,6 +257,34 @@ describe('currency wallets', function () {
       await new Promise(resolve => setTimeout(resolve, 10))
     }
     expect(batches).deep.equals([['d'], ['e', 'f', 'g']])
+  })
+
+  it('sends a large batch in parts', async function () {
+    this.timeout(15000)
+    await makeFakeCurrencyWallet() // Lowers the rate limit for tests
+    const batches: string[][] = []
+    const send = makeThrottledTxCallback<string>(
+      { props: { log() {}, walletId: 'wallet' } },
+      txids => batches.push(txids)
+    )
+    const txids = Array.from(
+      { length: 2 * TX_SLICE_SIZE + 1 },
+      (_, i) => `${i}`
+    )
+    send(txids)
+    expect(batches).deep.equals([txids.slice(0, TX_SLICE_SIZE)])
+
+    // What arrives in the meantime goes behind the rest:
+    send(['late'])
+    for (let i = 0; i < 300 && batches.length < 3; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(batches.map(batch => batch.length)).deep.equals([
+      TX_SLICE_SIZE,
+      TX_SLICE_SIZE,
+      2
+    ])
+    expect(batches.flat()).deep.equals([...txids, 'late'])
   })
 
   it('leaves out only the transaction an engine got wrong', async function () {

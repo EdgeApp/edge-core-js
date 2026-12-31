@@ -94,6 +94,7 @@ import { CurrencyWalletInput } from './currency-wallet-pixie'
 import { uniqueStrings } from './enabled-tokens'
 import { isAssetImported, isHistoryStored, noteResync } from './engine-history'
 import { getMaxSpendableInner } from './max-spend'
+import { isTakingReports } from './tx-report-queue'
 import { upgradeMemos } from './upgrade-memos'
 
 const fakeMetadata = {
@@ -904,6 +905,8 @@ export function makeCurrencyWalletApi(
         )
         await saveTxMetadataFile(input, fileName, txFile)
 
+        // Part of a long report may not have reached Redux yet:
+        while (isTakingReports(queue)) await snooze(0)
         const reduxTx = input.props.walletState.txs[txid]
         fakeCallbacks.onTransactions([
           reduxTx == null

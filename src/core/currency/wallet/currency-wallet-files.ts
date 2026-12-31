@@ -14,6 +14,7 @@ import {
   JsonObject
 } from '../../../types/types'
 import { makeJsonFile } from '../../../util/file-helpers'
+import { snooze } from '../../../util/snooze'
 import { fetchAppIdInfo } from '../../account/lobby-api'
 import {
   EdgeAccountDatabase,
@@ -41,6 +42,7 @@ import {
   getStorageWalletLocalDisklet,
   hashStorageWalletFilename
 } from '../../storage/storage-selectors'
+import { walletQueue } from './currency-wallet-callbacks'
 import {
   asLegacyAddressFile,
   asLegacyMapFile,
@@ -65,6 +67,7 @@ import {
   listMetadataFields,
   mergeMetadata
 } from './metadata'
+import { isTakingReports } from './tx-report-queue'
 
 const CURRENCY_FILE = 'Currency.json'
 const LEGACY_MAP_FILE = 'fixedLegacyFileNames.json'
@@ -922,7 +925,10 @@ export async function updateCurrencyWalletTxMetadata(
   })
   if (newFile == null) return
 
-  // The engine may have reported this transaction again during the save:
+  // The engine may have reported this transaction again during the save, and
+  // part of a long report may not have reached Redux yet:
+  const queue = walletQueue(input)
+  while (isTakingReports(queue)) await snooze(0)
   const liveTx = input.props.walletState.txs[txid] ?? tx
   if (!hasAsset(liveTx, tokenId)) {
     // Nothing knows an amount for this asset, and reporting one would store
