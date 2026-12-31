@@ -22,8 +22,7 @@ import { InfoCacheFile } from './context/info-cache-file'
 import {
   ChangeServiceSubscription,
   MergedTransaction,
-  TxFileNames,
-  TxidHashes
+  TxFileNames
 } from './currency/wallet/currency-wallet-reducer'
 import { WalletCacheSeed } from './db/wallet-store'
 import { LoginStash } from './login/login-stash'
@@ -222,7 +221,6 @@ export type RootAction =
       payload: {
         txs: EdgeTransaction[]
         walletId: string
-        txidHashes: TxidHashes
       }
     }
   | {

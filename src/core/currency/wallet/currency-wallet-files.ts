@@ -1004,13 +1004,11 @@ async function loadStoredTx(
           networkFee: storedTx.networkFee,
           parentNetworkFee: storedTx.parentNetworkFee
         }
-  const txidHash = hashStorageWalletFilename(state, walletId, txid)
   dispatch({
     type: 'CURRENCY_ENGINE_CHANGED_TXS',
     payload: {
       txs: [tx],
-      walletId,
-      txidHashes: { [txidHash]: { date: tx.date, txid } }
+      walletId
     }
   })
 }

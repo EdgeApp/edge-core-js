@@ -55,8 +55,7 @@ import {
   ChangeServiceSubscription,
   MergedTransaction,
   mergeTx,
-  TxFileNames,
-  TxidHashes
+  TxFileNames
 } from './currency-wallet-reducer'
 import { uniqueStrings } from './enabled-tokens'
 import {
@@ -270,7 +269,6 @@ export function makeCurrencyWalletCallbacks(
     const { txs: reduxTxs } = input.props.walletState
     const readerDatabase = findAccountDatabase(input, accountId)
 
-    const txidHashes: TxidHashes = {}
     const txFileNames: TxFileNames = {}
     const keys: TxEventKey[] = []
     const reportedTxs: EdgeTransaction[] = []
@@ -339,7 +337,6 @@ export function makeCurrencyWalletCallbacks(
             : allTokens[tx.tokenId]?.currencyCode ?? tx.currencyCode,
         isNew
       })
-      txidHashes[txidHash] = { date: reduxTx.date, txid }
     }
 
     if (reportedTxs.length === 0) return
@@ -356,7 +353,7 @@ export function makeCurrencyWalletCallbacks(
     // Redux first, since `saveTx` looks the transaction up there:
     input.props.dispatch({
       type: 'CURRENCY_ENGINE_CHANGED_TXS',
-      payload: { txs: reportedTxs, walletId, txidHashes }
+      payload: { txs: reportedTxs, walletId }
     })
 
     // Then the database, and only then the events, which carry what was
