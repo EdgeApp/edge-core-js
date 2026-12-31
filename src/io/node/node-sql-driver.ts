@@ -54,9 +54,9 @@ let addon: EdgeSqlAddon | null | undefined
  * `prebuilds/<platform>-<arch>/` is what a published tarball carries, and it
  * is named that way so one tarball can hold several and each consumer loads
  * only its own -- a foreign binary would `require` and throw, which the catch
- * below turns into a silently missing capability rather than an error anyone
- * sees. `build/Release/` is where `node-gyp` leaves a local build, which
- * wins nothing but must still work for a consumer that built it itself.
+ * below keeps as the reason every later open gives. `build/Release/` is where
+ * `node-gyp` leaves a local build, which wins nothing but must still work for
+ * a consumer that built it itself.
  *
  * Two depths for each because this file is read from two: `src/io/node` when
  * a test runs it through sucrase, and `lib/node` once rollup has bundled it.

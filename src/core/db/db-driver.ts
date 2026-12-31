@@ -113,8 +113,10 @@ export function makeDriverSerializer(): <T>(
 
 /**
  * `EdgeIo` widened with the SQL capability. A platform that cannot open a
- * database leaves these undefined. Its accounts still log in, so the user can
- * reach their keys, but nothing that needs a database works.
+ * database either leaves these undefined, or supplies a `makeSqlDriver` that
+ * always rejects with the reason, as Node does when its addon did not load. So
+ * finding one here does not mean it works. Accounts still log in either way,
+ * so the user can reach their keys, but nothing that needs a database works.
  */
 export interface EdgeInternalIo extends EdgeIo {
   /**
@@ -127,8 +129,9 @@ export interface EdgeInternalIo extends EdgeIo {
 }
 
 /**
- * The two SQL members of an io, as a platform supplies them. Empty on a
- * platform with no binding, which is how the capability reads as absent.
+ * The two SQL members of an io, as a platform supplies them. Empty where
+ * there is no binding at all. One that is there but cannot be used is a
+ * `makeSqlDriver` that rejects with the reason.
  */
 export type SqlDriverFactory = Pick<
   EdgeInternalIo,
