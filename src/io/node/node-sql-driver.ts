@@ -46,7 +46,13 @@ interface EdgeSqlAddon {
   remove: (path: string) => void
 }
 
-let addon: EdgeSqlAddon | null | undefined
+/** The addon, or why there is none for whoever then asks for a database. */
+interface LoadedAddon {
+  sql?: EdgeSqlAddon
+  error?: string
+}
+
+let loadedAddon: LoadedAddon | undefined
 
 /**
  * Where the addon sits, relative to this file, best first.
@@ -71,9 +77,6 @@ const ADDON_PATHS = [
   '../../build/Release/edge_sql.node'
 ]
 
-/** Why the addon did not load, for whoever then asks for a database. */
-let addonError = 'The edge_sql addon is not built'
-
 /**
  * Loads the addon, once.
  *
@@ -81,26 +84,27 @@ let addonError = 'The edge_sql addon is not built'
  * path, so a machine that cannot build the addon should lose the SQL
  * capability rather than fail to install.
  */
-function loadAddon(): EdgeSqlAddon | undefined {
-  if (addon === undefined) {
-    addon = null
-    for (const path of ADDON_PATHS) {
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        addon = require(path)
-        break
-      } catch (error: unknown) {
-        // Most depths hold nothing. A file that is there and will not load is
-        // the failure worth reporting:
-        if (!isMissingModule(error)) {
-          addonError = `The edge_sql addon at ${path} did not load: ${String(
-            error
-          )}`
-        }
+function loadAddon(): LoadedAddon {
+  if (loadedAddon == null) loadedAddon = requireAddon(ADDON_PATHS)
+  return loadedAddon
+}
+
+/** Loads the first addon that works out of a list of paths. */
+export function requireAddon(paths: string[]): LoadedAddon {
+  let message = 'The edge_sql addon is not built'
+  for (const path of paths) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      return { sql: require(path) }
+    } catch (error: unknown) {
+      // Most depths hold nothing. A file that is there and will not load is
+      // the failure worth reporting:
+      if (!isMissingModule(error)) {
+        message = `The edge_sql addon at ${path} did not load: ${String(error)}`
       }
     }
   }
-  return addon ?? undefined
+  return { error: message }
 }
 
 function isMissingModule(error: unknown): boolean {
@@ -111,10 +115,10 @@ function isMissingModule(error: unknown): boolean {
  * Stands in for the addon's databases when it did not load, so the reason
  * reaches the login that asks for one.
  */
-function makeMissingAddonFactory(): SqlDriverFactory {
+function makeMissingAddonFactory(error?: string): SqlDriverFactory {
   return {
     async makeSqlDriver() {
-      throw new Error(addonError)
+      throw new Error(error)
     }
   }
 }
@@ -223,8 +227,8 @@ export function makeMemorySqlSync(): {
   all: <T>(sql: string) => T[]
   close: () => void
 } {
-  const sql = loadAddon()
-  if (sql == null) throw new Error(addonError)
+  const { sql, error } = loadAddon()
+  if (sql == null) throw new Error(error)
   const handle = sql.open(':memory:', Buffer.alloc(0))
 
   return {
@@ -245,8 +249,8 @@ export function makeMemorySqlSync(): {
 
 /** An in-memory driver, for tests that want the asynchronous surface. */
 export function makeMemorySqlDriver(): EdgeSqlDriver {
-  const sql = loadAddon()
-  if (sql == null) throw new Error(addonError)
+  const { sql, error } = loadAddon()
+  if (sql == null) throw new Error(error)
   return makeNodeSqlDriver(sql, sql.open(':memory:', Buffer.alloc(0)))
 }
 
@@ -254,9 +258,11 @@ export function makeMemorySqlDriver(): EdgeSqlDriver {
  * Opens databases as files under `path`, creating the directory if needed.
  * `name` is a bare file name, not a path.
  */
-export function makeNodeSqlDriverFactory(path: string): SqlDriverFactory {
-  const sql = loadAddon()
-  if (sql == null) return makeMissingAddonFactory()
+export function makeNodeSqlDriverFactory(
+  path: string,
+  { sql, error }: LoadedAddon = loadAddon()
+): SqlDriverFactory {
+  if (sql == null) return makeMissingAddonFactory(error)
 
   const filePath = (name: string): string =>
     join(path, 'databases', `${name}.db`)
@@ -289,8 +295,8 @@ export function makeNodeSqlDriverFactory(path: string): SqlDriverFactory {
  * live only as long as the process.
  */
 export function makeMemorySqlDriverFactory(): SqlDriverFactory {
-  const sql = loadAddon()
-  if (sql == null) return makeMissingAddonFactory()
+  const { sql, error } = loadAddon()
+  if (sql == null) return makeMissingAddonFactory(error)
   const handles = new Map<string, number>()
 
   return {

@@ -1,9 +1,16 @@
 import { expect } from 'chai'
+import { makeMemoryDisklet } from 'disklet'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { describe, it } from 'mocha'
+import { tmpdir } from 'os'
+import { join } from 'path'
 
+import { openAccountDatabase } from '../../../src/core/db/account-database'
 import {
   makeMemorySqlDriver,
-  makeMemorySqlSync
+  makeMemorySqlSync,
+  makeNodeSqlDriverFactory,
+  requireAddon
 } from '../../../src/io/node/node-sql-driver'
 import { expectRejection } from '../../expect-rejection'
 
@@ -217,5 +224,57 @@ describe('node SQL driver', function () {
     db.run('INSERT INTO t VALUES (?)', 'a')
     expect(db.all('SELECT * FROM t')).deep.equals([{ id: 'a' }])
     db.close()
+  })
+})
+
+describe('node SQL addon that does not load', function () {
+  const keys = Buffer.alloc(32, 0x51).toString('base64')
+  const walletInfo = {
+    id: keys,
+    type: 'account-repo:co.airbitz.wallet',
+    keys: { dataKey: keys, syncKey: keys }
+  }
+
+  /** What a login says about storage when the addon is at these paths. */
+  async function openWith(root: string, paths: string[]): Promise<string> {
+    const io: any = {
+      disklet: makeMemoryDisklet(),
+      random: (bytes: number) => new Uint8Array(bytes),
+      ...makeNodeSqlDriverFactory(root, requireAddon(paths))
+    }
+    const { openError, storage } = await openAccountDatabase(io, walletInfo)
+    expect(storage).equals('none')
+    return String(openError)
+  }
+
+  it('tells a login whether it is missing or broken', async function () {
+    const root = mkdtempSync(join(tmpdir(), 'edge-addon-'))
+    try {
+      const missing = join(root, 'missing.node')
+      const broken = join(root, 'broken.node')
+      writeFileSync(broken, 'not a library')
+
+      expect(await openWith(root, [missing])).equals(
+        'Error: The edge_sql addon is not built'
+      )
+      // The file that is there says more than the paths that are empty:
+      expect(await openWith(root, [missing, broken, missing])).includes(
+        `The edge_sql addon at ${broken} did not load: Error: `
+      )
+    } finally {
+      rmSync(root, { force: true, recursive: true })
+    }
+  })
+
+  it('is passed over for one that does', function () {
+    const root = mkdtempSync(join(tmpdir(), 'edge-addon-'))
+    try {
+      const broken = join(root, 'broken.node')
+      writeFileSync(broken, 'not a library')
+      const working = join(__dirname, '../../../build/Release/edge_sql.node')
+      expect(requireAddon([broken, working]).sql).not.equals(undefined)
+    } finally {
+      rmSync(root, { force: true, recursive: true })
+    }
   })
 })
