@@ -920,7 +920,14 @@ export async function updateCurrencyWalletTxMetadata(
             savedAction:
               savedAction != null || unsavedEdits?.savedAction === true
           }
-    await writeTxMetadataFile(input, fileName, newFile, edits, synced.error)
+    await writeTxMetadataFile(
+      input,
+      fileName,
+      newFile,
+      false,
+      edits,
+      synced.error
+    )
     return newFile
   })
   if (newFile == null) return
@@ -1173,7 +1180,7 @@ export async function saveTxMetadataFile(
 ): Promise<void> {
   await queueMetadataChange(
     input,
-    async () => await writeTxMetadataFile(input, fileName, txFile)
+    async () => await writeTxMetadataFile(input, fileName, txFile, true)
   )
 }
 
@@ -1205,6 +1212,8 @@ async function writeTxMetadataFile(
   input: CurrencyWalletInput,
   fileName: string,
   txFile: TransactionFile,
+  /** True for a transaction saved as a whole, false for an edit. */
+  isWhole: boolean,
   /** What changed in the file, if it is not new as a whole. */
   edits?: TxMetaEdits,
   /** Why the file there now must stay, which leaves the edit in its row. */
@@ -1235,7 +1244,15 @@ async function writeTxMetadataFile(
   // An older edit still waiting for its file has to give way before the file
   // is written. If it stayed, `flushDirtyTxMeta` would later write it over
   // this one, so an edit that cannot replace it is refused:
-  const [unsaved] = await readDirtyTxMeta(driver, walletId, txFile.txid)
+  const [unsaved] = await readDirtyTxMeta(driver, walletId, txFile.txid).catch(
+    (error: unknown) => {
+      // The user can make an edit again, but what comes with a transaction that
+      // has been sent is nowhere else, so that has to reach its file:
+      if (!isWhole) throw error
+      input.props.onError(error)
+      return []
+    }
+  )
   const { error: unsavedError } = readRowFile(unsaved?.doc)
   if (unsavedError != null) {
     // Only a transaction saved as a whole gets here. It has to reach its file,

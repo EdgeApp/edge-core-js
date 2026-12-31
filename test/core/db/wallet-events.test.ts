@@ -924,6 +924,50 @@ describe('wallet events', function () {
     }
   })
 
+  it('saves a transaction while its metadata row cannot be read', async function () {
+    this.timeout(15000)
+    const fixture = await setup()
+    const { account, context, wallet } = fixture
+    const errors: string[] = []
+    context.on('error', error => errors.push(String(error)))
+    const { driver } = await findTestDatabase(account)
+    const { query } = driver
+    const writes: string[] = []
+    try {
+      await fixture.changeSettings({ txs: { a: { nativeAmount: '1' } } })
+      const tx = await waitForTx(wallet, 'a')
+
+      fakeWorldTestConfig.onWrite = path => {
+        if (path.includes('transaction/')) writes.push(path)
+      }
+      driver.query = async (sql: string, params?: any): Promise<any> => {
+        if (sql.includes('FROM tx_meta')) {
+          throw new Error('database disk image is malformed')
+        }
+        return await query.call(driver, sql, params)
+      }
+      await wallet.saveTx({ ...tx, txSecret: 'open sesame' })
+      expect(writes.length).equals(1)
+      expect(errors.join()).includes('malformed')
+
+      // An edit is refused instead, since an older one may be waiting:
+      const edit = wallet.saveTxMetadata({
+        txid: 'a',
+        tokenId: null,
+        metadata: { name: 'Bob' }
+      })
+      expect(await edit.then(() => 'saved', String)).includes('malformed')
+      expect(writes.length).equals(1)
+
+      driver.query = query
+      expect((await waitForTx(wallet, 'a')).txSecret).equals('open sesame')
+    } finally {
+      driver.query = query
+      fakeWorldTestConfig.onWrite = undefined
+      await account.logout()
+    }
+  })
+
   it('keeps an unsaved edit whose list of changes it cannot read', async function () {
     this.timeout(15000)
     const fixture = await setup()
