@@ -13,6 +13,7 @@ import {
   EdgeCurrencyWallet,
   EdgeFakeWorld,
   EdgeLogEvent,
+  EdgeTokenMap,
   EdgeTransaction,
   makeFakeEdgeWorld
 } from '../../../src/index'
@@ -1187,6 +1188,57 @@ describe('wallet events', function () {
       }, 'the metadata')
     } finally {
       await account.logout()
+    }
+  })
+
+  it('shows older metadata once an update brings its token', async function () {
+    this.timeout(15000)
+    const first = await setup(undefined, 'phone')
+    const { driver } = await findTestDatabase(first.account)
+    await first.wallet.dumpData()
+    const doc = {
+      txid: 'old',
+      internal: true,
+      creationDate: 1500000000,
+      currencies: { LATE: { metadata: { name: 'Rent' } } },
+      tokens: {},
+      fileDirty: 0
+    }
+    await driver.exec([
+      {
+        sql: 'INSERT INTO tx_meta (wallet_id, txid, doc) VALUES (?, ?, jsonb(?))',
+        params: [first.wallet.id, 'old', JSON.stringify(doc)]
+      }
+    ])
+    await first.account.logout()
+
+    // The next version of the plugin knows the token, and the user has added
+    // none of their own:
+    const plugin: { getBuiltinTokens?: () => Promise<EdgeTokenMap> } =
+      fakeCurrencyPlugin
+    const { getBuiltinTokens } = plugin
+    plugin.getBuiltinTokens = async () => ({
+      ...(await getBuiltinTokens?.()),
+      '1a7e': {
+        currencyCode: 'LATE',
+        displayName: 'Late token',
+        denominations: [{ multiplier: '1000', name: 'LATE' }],
+        networkLocation: { contractAddress: '0x1a7e' }
+      }
+    })
+    try {
+      const next = await setup(first.world, 'phone')
+      const { driver } = await findTestDatabase(next.account)
+      await waitFor(async () => {
+        const [row] = await driver.query<{ name: string }>(
+          `SELECT doc ->> '$.tokens.1a7e.metadata.name' AS name
+             FROM tx_meta WHERE txid = 'old'`
+        )
+        return row.name === 'Rent'
+      }, 'the metadata')
+      await next.account.logout()
+    } finally {
+      plugin.getBuiltinTokens = getBuiltinTokens
     }
   })
 

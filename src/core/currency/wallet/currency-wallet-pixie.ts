@@ -785,6 +785,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
     let lastWalletSettings: JsonObject = initialWalletSettings
     let lastTokens: EdgeTokenMap = {}
     let lastEnabledTokenIds: string[] = initialTokenIds
+    let filedAssets = false
     let reportMetadata: ((txids: string[]) => void) | undefined
 
     return async () => {
@@ -817,7 +818,8 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
 
       // Update the custom tokens:
       const customTokens = accountState.customTokens[pluginId] ?? lastTokens
-      if (lastTokens !== customTokens) {
+      const tokensChanged = lastTokens !== customTokens
+      if (tokensChanged) {
         if (engine.changeCustomTokens != null) {
           await engine.changeCustomTokens(customTokens)
         } else if (engine.addCustomToken != null) {
@@ -831,10 +833,14 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
               .catch(error => input.props.onError(error))
           }
         } // else { no token support }
+      }
 
-        // Older metadata may be waiting for one of these tokens. Not awaited,
-        // since the app and the engine need the changes below first. Two of
-        // these can overlap, because filing never replaces anything:
+      // Older metadata may be waiting for one of these tokens, or for one the
+      // plugin has gained since the last login. Not awaited, since the app and
+      // the engine need the changes below first. Two of these can overlap,
+      // because filing never replaces anything:
+      if (tokensChanged || !filedAssets) {
+        filedAssets = true
         const database = findAccountDatabase(input, accountId)
         if (database != null) {
           fileLegacyAssets(
