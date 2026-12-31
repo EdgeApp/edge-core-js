@@ -1,6 +1,6 @@
 import { EdgeTx } from '../../types/types'
 import { EdgeTxRef } from './account-database'
-import { EdgeSqlDriver } from './db-driver'
+import { EdgeSqlDriver, isDamagedDatabaseError } from './db-driver'
 import { saveTxs } from './tx-writer'
 
 /**
@@ -17,6 +17,11 @@ import { saveTxs } from './tx-writer'
  * would hold up everything behind it for good. So a batch refused that way is
  * written one transaction at a time, and the refused ones are reported and
  * left out.
+ *
+ * A damaged file cannot take the write later either. The next login rebuilds
+ * it, and the engines fill it again, so a batch that meets damage is given up.
+ * The ones behind it still get their turn, since they may land elsewhere in
+ * the file.
  *
  * `push` resolves when its batch has committed, which is what lets a caller
  * read the batch back before telling anyone about it.
@@ -129,6 +134,8 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
   // An object, because `stop` flips it while `run` is awaiting:
   const state = { stopped: false }
   let retrying = false
+  /** Set once a batch was given up because the file is damaged. */
+  let damaged = false
   let resetCount = 0
   /** What has landed since each reset the caller has yet to settle. */
   const landedSince = new Set<EdgeTx[]>()
@@ -209,6 +216,21 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
           }
           break
         } catch (error: unknown) {
+          if (isDamagedDatabaseError(error)) {
+            job.landed = true
+            // Once, since every later batch can meet the same damage:
+            if (!damaged) {
+              damaged = true
+              onError(error)
+              warn(
+                `${walletId}: giving up transaction writes that meet a damaged database: ${String(
+                  error
+                )}`
+              )
+            }
+            wakeWaiters(false)
+            break
+          }
           // Once per batch. The same cause would say the same thing at every
           // retry, for as long as a disk stays full:
           if (failures++ === 0) {
@@ -236,7 +258,7 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
       if (job.landed || job.task != null) job.resolve()
     }
     running = false
-    wakeWaiters(!state.stopped)
+    wakeWaiters(!state.stopped && !damaged)
   }
 
   return {
@@ -253,7 +275,7 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
     },
 
     async settled() {
-      if (state.stopped || retrying) return false
+      if (state.stopped || retrying || damaged) return false
       if (jobs.length === 0) return true
       return await new Promise<boolean>(resolve => {
         waiters.push(resolve)
