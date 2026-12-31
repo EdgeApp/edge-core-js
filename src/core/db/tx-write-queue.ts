@@ -185,6 +185,7 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
         refused.set(cause, group)
       }
     }
+    if (state.stopped) return out
     for (const [cause, { error, txids }] of refused) {
       warn(
         `${walletId}: the database refused ${
@@ -216,6 +217,9 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
           }
           break
         } catch (error: unknown) {
+          // After a logout nobody is left to tell, and a reset that is waiting
+          // for this write needs its turn, not a retry:
+          if (state.stopped || job.dropped) break
           if (isDamagedDatabaseError(error)) {
             job.landed = true
             // Once, since every later batch can meet the same damage:
