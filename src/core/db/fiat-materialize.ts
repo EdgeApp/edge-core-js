@@ -46,8 +46,6 @@ export interface MaterializeOptions {
 }
 
 export interface MaterializeResult {
-  /** Rows filled from what the user typed. */
-  fromUser: number
   /** Rows filled from a looked-up rate. */
   fromRates: number
 }
@@ -91,8 +89,10 @@ async function replaceDefaultIsoFiat(
   /*
    * A real change invalidates every stored amount at once, including the ones
    * the user typed -- their figure was in the old currency and is not
-   * convertible. One statement, instant and local; refilling is the network's
-   * problem and happens in the background.
+   * convertible. A figure they also typed in the new currency is put back
+   * here, since writing metadata is the only other thing that indexes one.
+   * All of it is local; looking up the rest is the network's problem and
+   * happens in the background.
    */
   await driver.batch([
     {
@@ -102,6 +102,24 @@ async function replaceDefaultIsoFiat(
     },
     {
       sql: `UPDATE tx_asset_idx SET fiat_amount = NULL, fiat_is_user = 0`
+    },
+    {
+      sql: `
+        UPDATE tx_asset_idx AS i
+           SET fiat_amount = (
+                 SELECT ${userFiatAmount('j.value')}
+                   FROM tx_meta m, json_each(m.doc, '$.tokens') j
+                  WHERE m.wallet_id = i.wallet_id AND m.txid = i.txid
+                    AND j.key = i.token_id
+               ),
+               fiat_is_user = 1
+         WHERE i.has_meta = 1
+           AND EXISTS (
+                 SELECT 1 FROM tx_meta m, json_each(m.doc, '$.tokens') j
+                  WHERE m.wallet_id = i.wallet_id AND m.txid = i.txid
+                    AND j.key = i.token_id
+                    AND ${userFiatAmount('j.value')} IS NOT NULL
+               )`
     }
   ])
   return true
@@ -110,14 +128,15 @@ async function replaceDefaultIsoFiat(
 /**
  * Fills whatever fiat amounts it can, and leaves the rest NULL.
  *
- * Two passes, in precedence order. A figure the user typed always wins and
- * must never be overwritten by a lookup, which is what `fiat_is_user`
- * records -- without it a backfill could not tell a stale lookup from a
- * deliberate annotation, and would eventually clobber the user's own number.
+ * A figure the user typed always wins and must never be overwritten by a
+ * lookup, which is what `fiat_is_user` records -- without it a backfill could
+ * not tell a stale lookup from a deliberate annotation, and would eventually
+ * clobber the user's own number. Those are indexed when the metadata is
+ * written or the currency changes, so none are left for this to fill.
  *
- * Both statements read the account's currency themselves. A currency change
- * can land between any two statements, and an amount worked out in the old
- * currency would otherwise be stored after the change blanked everything.
+ * The statement reads the account's currency itself. A currency change can
+ * land just before it, and an amount worked out in the old currency would
+ * otherwise be stored after the change blanked everything.
  *
  * A row with no rate inside its window stays NULL. That reads as "not yet
  * known", never as zero.
@@ -131,38 +150,6 @@ export async function materializeFiat(
   const params = opts.walletId == null ? [] : [opts.walletId]
 
   /*
-   * Pass one: what the user typed.
-   *
-   * Writing metadata indexes its figure straight away, so what is left for
-   * this pass is a change of currency: a user who switched has a figure only
-   * where they had also recorded one in the new currency.
-   */
-  const [fromUser] = await driver.exec([
-    {
-      sql: `
-        UPDATE tx_asset_idx AS i
-           SET fiat_amount = (
-                 SELECT ${userFiatAmount('j.value')}
-                   FROM tx_meta m, json_each(m.doc, '$.tokens') j
-                  WHERE m.wallet_id = i.wallet_id AND m.txid = i.txid
-                    AND j.key = i.token_id
-               ),
-               fiat_is_user = 1
-         WHERE i.fiat_is_user = 0
-           AND EXISTS (
-                 SELECT 1 FROM tx_meta m, json_each(m.doc, '$.tokens') j
-                  WHERE m.wallet_id = i.wallet_id AND m.txid = i.txid
-                    AND j.key = i.token_id
-                    AND ${userFiatAmount('j.value')} IS NOT NULL
-               )
-               ${scope}`,
-      params
-    }
-  ])
-
-  /*
-   * Pass two: a looked-up rate, for everything the user did not answer.
-   *
    * The multiplier is the term the design's formula leaves out. A rate is
    * quoted per whole coin and a native amount is in the chain's smallest
    * unit, so without `token.multiplier` the result is wrong by eight to
@@ -215,7 +202,7 @@ export async function materializeFiat(
     }
   ])
 
-  return { fromUser, fromRates }
+  return { fromRates }
 }
 
 export interface EdgeTokenRow {
