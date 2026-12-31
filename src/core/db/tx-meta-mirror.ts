@@ -41,7 +41,10 @@ export const txMetaMirrorConfig = {
 
 /** How far a wallet's rows have followed its repo during one login. */
 interface MirrorProgress {
-  /** True once the rows match some version of the repo in full. */
+  /**
+   * True once the rows match some version of the repo, apart from the files on
+   * the unread list.
+   */
   mirrored: boolean
   /** True once a synced file did not reach its row. */
   missed: boolean
@@ -146,7 +149,10 @@ function unreadFilesKey(walletId: string): string {
 
 const asUnreadFiles = asJSON(asArray(asString))
 
-/** Copies every file, unless the rows already match `hash`. */
+/**
+ * Copies every file. When the rows already match `hash`, only the files that an
+ * earlier copy could not read are left to try.
+ */
 export async function mirrorAllTxMeta(
   input: CurrencyWalletInput,
   /** The repo's hash from before its first sync of this login. */
