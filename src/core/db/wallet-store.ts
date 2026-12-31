@@ -320,7 +320,9 @@ export function addressStatements(
 export function customTokenStatement(
   pluginId: string,
   tokenId: string,
-  token: EdgeToken | null
+  token: EdgeToken | null,
+  /** Not the token's own when a builtin one with the same id wins. */
+  multiplier?: string
 ): EdgeSqlStatement {
   if (token == null) {
     return {
@@ -349,7 +351,7 @@ export function customTokenStatement(
       pluginId,
       tokenId,
       token.currencyCode,
-      customTokenMultiplier(token),
+      multiplier ?? customTokenMultiplier(token),
       token.displayName,
       JSON.stringify(token.denominations),
       toJson(token.networkLocation)
