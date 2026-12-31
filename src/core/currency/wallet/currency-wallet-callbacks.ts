@@ -120,10 +120,11 @@ export function makeThrottledTxCallback<T = EdgeTransaction>(
  *
  * An engine that knows nothing about the database still populates it,
  * because the core translates what it already reports. The write goes
- * through the wallet's queue, which retries until it lands: the engine will
- * not report an unchanged transaction again, so a dropped write would be a
- * transaction the database never has. The promise resolves once the batch
- * has committed, and is never awaited by the engine's own callback.
+ * through the wallet's queue, which retries a write that could succeed later:
+ * the engine will not report an unchanged transaction again, so a dropped
+ * write would be a transaction the database never has. The promise resolves
+ * once the queue is done with the batch, which can also mean it was given up,
+ * as `tx-write-queue.ts` explains. The engine's own callback never awaits it.
  */
 function writeToDatabase(
   queue: TxWriteQueue,
