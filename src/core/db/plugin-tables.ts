@@ -325,7 +325,7 @@ export async function ensureOwnerPrefix(
   if (owner === 'wallet') {
     return await upsertWalletRow(driver, id, { pluginId })
   }
-  return await serializePrefixes(driver, async () => {
+  return await serializeOwners(driver, async () => {
     const rows = await ownerRows(driver, owner)
     const mine = rows.find(row => row.id === id)
     if (mine != null) return mine.prefix
@@ -339,8 +339,9 @@ export async function ensureOwnerPrefix(
 }
 
 // Plugin ids are readable, so two of them can start with the same letters and
-// ask for the same prefix. The second has to see the first one's row:
-const serializePrefixes = makeDriverSerializer()
+// ask for the same prefix. The second has to see the first one's row, and a
+// second declaration has to see the indexes that the first one created:
+const serializeOwners = makeDriverSerializer()
 
 /**
  * Creates one wallet's tables, the first time that wallet's engine starts.
@@ -372,36 +373,38 @@ export async function defineTables(
 ): Promise<DefineTablesResult> {
   const { owner = 'wallet', walletId: id, pluginId, spec } = opts
 
-  const rows = await ownerRows(driver, owner)
-  const mine = rows.find(row => row.id === id)
-  const prefix =
-    mine?.prefix ??
-    walletTablePrefix(
-      id,
-      rows.map(row => row.prefix)
+  return await serializeOwners(driver, async () => {
+    const rows = await ownerRows(driver, owner)
+    const mine = rows.find(row => row.id === id)
+    const prefix =
+      mine?.prefix ??
+      walletTablePrefix(
+        id,
+        rows.map(row => row.prefix)
+      )
+
+    const rebuilt =
+      mine?.table_version != null && mine.table_version !== spec.version
+    const statements: EdgeSqlStatement[] = []
+
+    if (rebuilt) {
+      for (const name of await existingTables(driver, prefix)) {
+        statements.push({ sql: `DROP TABLE IF EXISTS "${name}"` })
+      }
+    }
+
+    // Dropping a table takes its indexes with it, so a rebuild starts clean:
+    const catalog = await readIndexCatalog(driver)
+    const indexes = rebuilt ? undefined : catalog.get(prefix)
+    statements.push(
+      ...defineTableStatements(prefix, spec, indexes),
+      ownerRowStatement(owner, id, prefix, pluginId, spec.version)
     )
 
-  const rebuilt =
-    mine?.table_version != null && mine.table_version !== spec.version
-  const statements: EdgeSqlStatement[] = []
-
-  if (rebuilt) {
-    for (const name of await existingTables(driver, prefix)) {
-      statements.push({ sql: `DROP TABLE IF EXISTS "${name}"` })
-    }
-  }
-
-  // Dropping a table takes its indexes with it, so a rebuild starts clean:
-  const catalog = await readIndexCatalog(driver)
-  const indexes = rebuilt ? undefined : catalog.get(prefix)
-  statements.push(
-    ...defineTableStatements(prefix, spec, indexes),
-    ownerRowStatement(owner, id, prefix, pluginId, spec.version)
-  )
-
-  await driver.batch(statements)
-  catalog.set(prefix, declaredIndexes(prefix, spec))
-  return { prefix, rebuilt }
+    await driver.batch(statements)
+    catalog.set(prefix, declaredIndexes(prefix, spec))
+    return { prefix, rebuilt }
+  })
 }
 
 /**
