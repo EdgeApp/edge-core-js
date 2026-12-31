@@ -85,11 +85,10 @@ export interface TxWriteReset {
    * The engine did not start over, and will not report these again, so they
    * go back in the queue, once `putBack` has restored the rows `clear` took.
    *
-   * What has landed since is newer than all of it, so `putBack` receives that
-   * to write over the rows. Rejects if `putBack` does, and the batches go back
-   * either way.
+   * What has landed since is newer than all of it, so `putBack` has to keep
+   * that. Rejects if `putBack` does, and the batches go back either way.
    */
-  undo: (putBack: (landed: EdgeTx[]) => Promise<void>) => Promise<void>
+  undo: (putBack: () => Promise<void>) => Promise<void>
 }
 
 /** What a queue that has stopped answers, since it has nothing to settle. */
@@ -374,7 +373,7 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
                 landed: false
               }
               try {
-                await putBack(landed)
+                await putBack()
                 resolve()
               } catch (error: unknown) {
                 reject(error)

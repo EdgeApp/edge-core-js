@@ -432,7 +432,7 @@ function mergeObjects(
  *
  * That includes `chainStatus`: a report without one takes the last one away.
  */
-function mergeDocuments(stored: string, incoming: string): string {
+export function mergeDocuments(stored: string, incoming: string): string {
   const amounts = (map: string): string =>
     mergeObjects(
       `(${stored} -> '$.${map}')`,

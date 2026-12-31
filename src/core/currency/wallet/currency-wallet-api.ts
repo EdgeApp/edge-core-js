@@ -1007,8 +1007,8 @@ export function makeCurrencyWalletApi(
           // An engine that will not start over has nothing to refill the wallet
           // with, so put its rows back, and then the reports still waiting:
           await reset
-            .undo(async landed => {
-              await driver.batch(putTxsBackUnder(walletId, landed))
+            .undo(async () => {
+              await driver.batch(putTxsBackUnder(walletId))
               if (refs.length > 0) changed(refs)
             })
             .catch((error: unknown) => input.props.onError(error))
