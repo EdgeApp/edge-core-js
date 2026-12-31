@@ -46,11 +46,17 @@ import {
   JsonObject
 } from '../../../types/types'
 import { compare } from '../../../util/compare'
+import { snooze } from '../../../util/snooze'
 import { makeMetaTokens, parseCurrencyUri } from '../../account/custom-tokens'
-import { EdgeTxRef, getAccountDatabase } from '../../db/account-database'
+import {
+  EdgeTxRef,
+  findAccountDatabase,
+  getAccountDatabase
+} from '../../db/account-database'
 import { EdgeSqlDriver, makeSerializer } from '../../db/db-driver'
 import { dropTxsAside, moveTxsAside, putTxsBackUnder } from '../../db/tx-aside'
 import { MAX_LIMIT } from '../../db/tx-query'
+import { txWriteQueueConfig } from '../../db/tx-write-queue'
 import { splitWalletInfo } from '../../login/splitting'
 import { getCurrencyTools } from '../../plugins/plugins-selectors'
 import { RootProps, toApiInput } from '../../root-pixie'
@@ -117,6 +123,35 @@ export function makeCurrencyWalletApi(
 
   // Resyncs share one place to set the wallet's rows aside:
   const serializeResync = makeSerializer()
+
+  // The engine started over, but the rows it replaces are still set aside. A
+  // login puts back whatever it finds there, so these have to go:
+  let asideIsStale = false
+  let isDroppingAside = false
+
+  /** Tries again until the stale rows are gone, or the login is over. */
+  async function dropStaleAside(driver: EdgeSqlDriver): Promise<void> {
+    if (isDroppingAside) return
+    isDroppingAside = true
+    let delayMs = txWriteQueueConfig.firstRetryMs
+    while (asideIsStale) {
+      await snooze(delayMs)
+      delayMs = Math.min(delayMs * 2, txWriteQueueConfig.maxRetryMs)
+
+      // Not during a resync, which may need the rows it has set aside:
+      await serializeResync(async () => {
+        if (findAccountDatabase(input, accountId)?.driver !== driver) {
+          asideIsStale = false
+        }
+        if (!asideIsStale) return
+        await driver.batch(dropTxsAside(walletId))
+        asideIsStale = false
+      }).catch(() => {
+        // The first failure was reported, and this one goes around again.
+      })
+    }
+    isDroppingAside = false
+  }
 
   /**
    * The wallet API object exists before the engine does,
@@ -994,7 +1029,11 @@ export function makeCurrencyWalletApi(
             [walletId]
           )
           refs = rows.map(row => ({ walletId, txid: row.txid }))
-          await driver.batch(moveTxsAside(walletId))
+          await driver.batch([
+            ...(asideIsStale ? dropTxsAside(walletId) : []),
+            ...moveTxsAside(walletId)
+          ])
+          asideIsStale = false
           if (refs.length > 0) changed(refs)
         })
         ai.props.dispatch({
@@ -1015,9 +1054,11 @@ export function makeCurrencyWalletApi(
           throw error
         }
         reset.finish()
-        await driver
-          .batch(dropTxsAside(walletId))
-          .catch((error: unknown) => input.props.onError(error))
+        await driver.batch(dropTxsAside(walletId)).catch((error: unknown) => {
+          input.props.onError(error)
+          asideIsStale = true
+          dropStaleAside(driver).catch(error => input.props.onError(error))
+        })
         emit(out, 'transactionsRemoved', undefined)
       })
     },
