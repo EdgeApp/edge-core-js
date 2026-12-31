@@ -56,16 +56,12 @@ export interface TxMetaExtras {
 }
 
 /** The parts of a metadata file that an edit touched. */
-export interface TxMetaEdits {
+export type TxMetaEdits = ReturnType<typeof asTxMetaEdits>
+const asTxMetaEdits = asObject({
   /**
    * The edited fields of each asset, by `tokens` key. A field is a name from
    * `EdgeMetadata`, `exchangeAmount.` and a fiat code, or `assetAction`.
    */
-  tokens: { [assetKey: string]: string[] }
-  savedAction: boolean
-}
-
-const asTxMetaEdits = asObject<TxMetaEdits>({
   tokens: asObject(asArray(asString)),
   savedAction: asBoolean
 })
