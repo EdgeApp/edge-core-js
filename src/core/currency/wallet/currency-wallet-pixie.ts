@@ -119,14 +119,8 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
     // Every dispatch of the startup block and of the engine callbacks
     // goes through this, so anything that lands after `destroy` is
     // dropped:
-    const dispatch: Dispatch = action =>
-      destroyed ? action : input.props.dispatch(action)
-    const startupInput: CurrencyWalletInput = {
-      ...input,
-      get props() {
-        return { ...input.props, dispatch }
-      }
-    }
+    const startupInput = guardInput(input, () => destroyed)
+    const dispatch: Dispatch = action => startupInput.props.dispatch(action)
 
     async function update(): Promise<unknown> {
       const { state, walletId, walletState } = input.props
@@ -451,14 +445,7 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
   engineHistory(input: CurrencyWalletInput) {
     let destroyed = false
     let cancelSleep: (() => void) | undefined
-    const guardedInput: CurrencyWalletInput = {
-      ...input,
-      get props() {
-        const dispatch: Dispatch = action =>
-          destroyed ? action : input.props.dispatch(action)
-        return { ...input.props, dispatch }
-      }
-    }
+    const guardedInput = guardInput(input, () => destroyed)
     let callbacks: EdgeCurrencyEngineCallbacks | undefined
     let lastTokenIds: string[] | undefined
     let lastStarted: boolean | undefined
@@ -905,6 +892,21 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
     }
   }
 })
+
+/** An input whose dispatches do nothing once its session is over. */
+function guardInput(
+  input: CurrencyWalletInput,
+  isDestroyed: () => boolean
+): CurrencyWalletInput {
+  const dispatch: Dispatch = action =>
+    isDestroyed() ? action : input.props.dispatch(action)
+  return {
+    ...input,
+    get props() {
+      return { ...input.props, dispatch }
+    }
+  }
+}
 
 /**
  * The handle an engine gets onto its own storage.
