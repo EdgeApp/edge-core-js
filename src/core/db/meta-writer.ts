@@ -15,6 +15,7 @@ import {
   TransactionFile
 } from '../currency/wallet/currency-wallet-cleaners'
 import { EdgeSqlDriver, EdgeSqlStatement } from '../db/db-driver'
+import { settingStatement } from './db-schema'
 
 /**
  * Mirroring the sync-repo metadata into `tx_meta`.
@@ -253,11 +254,7 @@ export async function fileLegacyAssets(
         row.txid
       ]
     })),
-    {
-      sql: `INSERT INTO setting (key, value) VALUES (?, ?)
-            ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-      params: [settingKey, assetsHash]
-    }
+    settingStatement(settingKey, assetsHash)
   ])
   return rows.map(row => row.txid)
 }

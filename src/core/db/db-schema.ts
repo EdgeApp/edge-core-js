@@ -1,3 +1,5 @@
+import { EdgeSqlStatement } from './db-driver'
+
 /**
  * The transaction schema.
  *
@@ -226,6 +228,15 @@ CREATE INDEX tx_asset_wallet_date_idx
 CREATE INDEX tx_asset_token_date_idx
   ON tx_asset_idx (token_id, effective_date DESC, txid DESC, wallet_id DESC);
 `
+
+/** Writes one of the account's settings. */
+export function settingStatement(key: string, value: string): EdgeSqlStatement {
+  return {
+    sql: `INSERT INTO setting (key, value) VALUES (?, ?)
+          ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    params: [key, value]
+  }
+}
 
 /** The account's fiat currency, or NULL before anything has chosen one. */
 export const DEFAULT_FIAT_SQL = `(SELECT value FROM setting WHERE key = 'defaultIsoFiat')`

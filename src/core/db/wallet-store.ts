@@ -25,6 +25,7 @@ import {
   asEdgeWalletState
 } from '../account/account-cleaners'
 import { EdgeSqlDriver, EdgeSqlStatement, EdgeSqlValue } from './db-driver'
+import { settingStatement } from './db-schema'
 import { blankRepricedStatement } from './fiat-materialize'
 import { walletTablePrefix } from './plugin-tables'
 
@@ -382,11 +383,7 @@ export function accountSettingsStatements(
   for (const key of Object.keys(settings) as Array<keyof AccountSettingsRow>) {
     const value = settings[key]
     if (value === undefined) continue
-    out.push({
-      sql: `INSERT INTO setting (key, value) VALUES (?, ?)
-            ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-      params: [settingKeys[key], JSON.stringify(value)]
-    })
+    out.push(settingStatement(settingKeys[key], JSON.stringify(value)))
   }
   return out
 }

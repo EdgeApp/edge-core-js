@@ -15,6 +15,7 @@ import { CurrencyWalletInput } from '../currency/wallet/currency-wallet-pixie'
 import { getStorageWalletLastChanges } from '../storage/storage-selectors'
 import { findAccountDatabase, getAccountDatabase } from './account-database'
 import { EdgeSqlDriver } from './db-driver'
+import { settingStatement } from './db-schema'
 import { saveSyncedTxMetas } from './meta-writer'
 import { upsertWalletRow } from './wallet-store'
 
@@ -218,11 +219,7 @@ async function copyMissingFiles(
   // Before the hash, which says that only these are left to copy:
   if (unread.join() !== oldUnread.join()) {
     await driver.exec([
-      {
-        sql: `INSERT INTO setting (key, value) VALUES (?, ?)
-              ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-        params: [unreadFilesKey(walletId), JSON.stringify(unread)]
-      }
+      settingStatement(unreadFilesKey(walletId), JSON.stringify(unread))
     ])
   }
   await storeHash(input, driver, progress.hash ?? hash)
