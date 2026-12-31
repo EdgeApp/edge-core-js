@@ -26,8 +26,9 @@ import { saveTxs } from './tx-writer'
  * `push` resolves once the queue is done with its batch. That is normally when
  * it has committed, which lets a caller read the batch back before telling
  * anyone about it. A batch that was given up resolves too, with nothing stored,
- * and so does one whose refused transactions were left out. From the first
- * batch that a damaged file costs, `settled` always returns false.
+ * and so does one whose refused transactions were left out. Once a damaged file
+ * has cost a batch, or the rows of a refused resync, `settled` always returns
+ * false.
  */
 
 export const txWriteQueueConfig = {
@@ -44,8 +45,9 @@ export interface TxWriteQueue {
 
   /**
    * Waits until everything pushed so far is stored, or has failed once.
-   * Returns false when a batch is still not stored. Batches pushed later do
-   * not extend the wait.
+   * Returns false when a batch is still not stored, when the rows of a refused
+   * resync still have to go back, or once a damaged file has cost either.
+   * Batches pushed later do not extend the wait.
    *
    * A caller that wants its write visible waits here. One that is retrying
    * could take minutes, and the caller's own work must not hang on that.
@@ -89,7 +91,11 @@ export interface TxWriteReset {
    * go back in the queue, once `putBack` has restored the rows `clear` took.
    *
    * What has landed since is newer than all of it, so `putBack` has to keep
-   * that. Rejects if `putBack` does, and the batches go back either way.
+   * that. Rejects the first time `putBack` does, and the batches go back either
+   * way. It is then tried again until it lands, so it must be safe to repeat.
+   * That holds up no writes, since it keeps whatever they stored. Another reset
+   * has to wait for it, and fails if it does. A damaged database, or data that
+   * it refuses, ends the tries, and leaves the rows aside for the next login.
    */
   undo: (putBack: () => Promise<void>) => Promise<void>
 }
@@ -108,10 +114,18 @@ export interface TxWriteQueueOptions {
 interface Job {
   txs: EdgeTx[]
   resolve: () => void
-  /** Runs in place of a write, once, with no retry. */
-  task?: () => Promise<void>
+  /** Clears the rows in place of a write, once, with no retry. */
+  clear?: () => Promise<void>
+  /** Restores the rows in place of a write. */
+  putBack?: () => Promise<void>
   /** Settles a task that `stop` threw away. */
   cancel?: () => void
+  /** Settles a `clear` that cannot run, leaving its batches in its place. */
+  refuse?: (error: unknown) => void
+  /** How it failed, how many times, and how long to wait after the next. */
+  error?: unknown
+  failures: number
+  delayMs: number
   /** Set by `reset`, which then settles the job unless it has landed. */
   dropped: boolean
   /** The write is over, so there is nothing left to try. */
@@ -137,7 +151,7 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
   // An object, because `stop` flips it while `run` is awaiting:
   const state = { stopped: false }
   let retrying = false
-  /** Set once a batch was given up because the file is damaged. */
+  /** Set once something was given up because the file is damaged. */
   let damaged = false
   let resetCount = 0
   /** What has landed since each reset the caller has yet to settle. */
@@ -145,6 +159,59 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
   let waiters: Array<{ jobs: Job[]; resolve: (stored: boolean) => void }> = []
   let wake: (() => void) | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  /** Rows that could not go back yet, and when each tries again. */
+  const owed = new Map<Job, ReturnType<typeof setTimeout>>()
+
+  function makeJob(opts: Partial<Job>): Job {
+    return {
+      txs: [],
+      resolve() {},
+      dropped: false,
+      landed: false,
+      failures: 0,
+      delayMs: txWriteQueueConfig.firstRetryMs,
+      ...opts
+    }
+  }
+
+  /** Puts batches that a reset took out back in line. */
+  function requeue(index: number, removed: number, held: Job[]): void {
+    const unwritten = held.filter(job => !job.landed)
+    for (const job of unwritten) job.dropped = false
+    // The one whose write was under way may not have left:
+    const gone = unwritten.filter(job => !jobs.includes(job))
+    jobs.splice(index, removed, ...gone)
+  }
+
+  /** Puts rows back next, without waiting for a write that keeps failing. */
+  function startPutBack(job: Job): void {
+    const retry = owed.get(job)
+    if (retry != null) clearTimeout(retry)
+    owed.delete(job)
+
+    // The first job may be in the middle of its write:
+    const isWriting = running && wake == null
+    jobs.splice(isWriting ? 1 : 0, 0, job)
+    if (timer != null) clearTimeout(timer)
+    if (wake != null) wake()
+    run().catch((error: unknown) => onError(error))
+  }
+
+  /** Returns how long to wait before trying a job again. */
+  function nextDelay(job: Job): number {
+    const { delayMs } = job
+    job.delayMs = Math.min(delayMs * 2, txWriteQueueConfig.maxRetryMs)
+    txWriteQueueConfig.onRetry?.(delayMs)
+    return delayMs
+  }
+
+  /**
+   * Fails the resets that wait on what has just failed. Their rows cannot be
+   * set aside before it lands, so they fail like one that cannot clear.
+   */
+  function refuseClears(error: unknown): void {
+    for (const job of [...jobs]) job.refuse?.(error)
+  }
 
   /** Waits out a retry delay, or less if the queue is stopped meanwhile. */
   async function sleep(ms: number): Promise<void> {
@@ -209,69 +276,91 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
     return out
   }
 
+  /**
+   * Tries a job once. Returns the transactions that landed, or undefined if the
+   * job has to be tried again.
+   */
+  async function attempt(job: Job): Promise<EdgeTx[] | undefined> {
+    if (job.clear != null) {
+      await job.clear()
+      return []
+    }
+    if (job.putBack != null) {
+      await job.putBack()
+      return []
+    }
+    if (job.dropped) return []
+    try {
+      const written = await write(job.txs)
+      job.landed = true
+      if (job.failures > 0) {
+        warn(
+          `${walletId}: stored a transaction write after ${job.failures} failures`
+        )
+      }
+      return written
+    } catch (error: unknown) {
+      // After a logout nobody is left to tell, and a reset that is waiting
+      // for this write needs its turn, not a retry:
+      if (state.stopped || job.dropped) return []
+      if (isDamagedDatabaseError(error)) {
+        job.landed = true
+        // Once, since every later batch can meet the same damage:
+        if (!damaged) {
+          damaged = true
+          onError(error)
+          warn(
+            `${walletId}: giving up transaction writes that meet a damaged database: ${String(
+              error
+            )}`
+          )
+        }
+        wakeWaiters(false)
+        return []
+      }
+      job.error = error
+      // Once per batch. The same cause would say the same thing at every
+      // retry, for as long as a disk stays full:
+      if (job.failures++ === 0) {
+        onError(error)
+        warn(
+          `${walletId}: retrying a transaction write until it is stored: ${String(
+            error
+          )}`
+        )
+      }
+    }
+  }
+
   async function run(): Promise<void> {
     if (running) return
     running = true
     while (jobs.length > 0 && !state.stopped) {
       const job = jobs[0]
-      let delayMs = txWriteQueueConfig.firstRetryMs
-      let failures = 0
-      let written: EdgeTx[] = []
-      if (job.task != null) await job.task()
-      while (job.task == null && !state.stopped && !job.dropped) {
-        try {
-          written = await write(job.txs)
-          job.landed = true
-          if (failures > 0) {
-            warn(
-              `${walletId}: stored a transaction write after ${failures} failures`
-            )
-          }
-          break
-        } catch (error: unknown) {
-          // After a logout nobody is left to tell, and a reset that is waiting
-          // for this write needs its turn, not a retry:
-          if (state.stopped || job.dropped) break
-          if (isDamagedDatabaseError(error)) {
-            job.landed = true
-            // Once, since every later batch can meet the same damage:
-            if (!damaged) {
-              damaged = true
-              onError(error)
-              warn(
-                `${walletId}: giving up transaction writes that meet a damaged database: ${String(
-                  error
-                )}`
-              )
-            }
-            wakeWaiters(false)
-            break
-          }
-          // Once per batch. The same cause would say the same thing at every
-          // retry, for as long as a disk stays full:
-          if (failures++ === 0) {
-            onError(error)
-            warn(
-              `${walletId}: retrying a transaction write until it is stored: ${String(
-                error
-              )}`
-            )
-          }
-          txWriteQueueConfig.onRetry?.(delayMs)
-          retrying = true
-          wakeWaiters(false)
-          await sleep(delayMs)
-          delayMs = Math.min(delayMs * 2, txWriteQueueConfig.maxRetryMs)
+      const written = await attempt(job)
+      if (state.stopped) break
+      if (written == null) {
+        // A reset may have dropped it since it failed:
+        if (job.dropped) continue
+        retrying = true
+        wakeWaiters(false)
+        // Rows waiting to go back do not wait for a write that keeps failing:
+        const next = jobs.findIndex(job => job.putBack != null)
+        if (next > 0) {
+          jobs.unshift(...jobs.splice(next, 1))
+          continue
         }
+        refuseClears(job.error)
+        await sleep(nextDelay(job))
+        continue
       }
       retrying = false
-      if (state.stopped) break
       jobs.shift()
       for (const landed of landedSince) landed.push(...written)
       if (written.length > 0) {
         changed(written.map(tx => ({ walletId: tx.walletId, txid: tx.txid })))
       }
-      if (job.landed || job.task != null) job.resolve()
+      if (job.landed) job.resolve()
       wakeSettled()
     }
     running = false
@@ -286,13 +375,13 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
     async push(txs) {
       if (state.stopped) return await new Promise<void>(() => {})
       return await new Promise<void>(resolve => {
-        jobs.push({ txs, resolve, dropped: false, landed: false })
+        jobs.push(makeJob({ txs, resolve }))
         run().catch(onError)
       })
     },
 
     async settled() {
-      if (state.stopped || retrying || damaged) return false
+      if (state.stopped || retrying || damaged || owed.size > 0) return false
       if (jobs.length === 0) return true
       return await new Promise<boolean>(resolve => {
         waiters.push({ jobs: [...jobs], resolve })
@@ -309,11 +398,12 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
       const kept: Job[] = []
       const held: Job[] = []
       for (const job of jobs) {
-        if (job.task == null) {
+        const isWrite = job.clear == null && job.putBack == null
+        if (isWrite) {
           job.dropped = true
           held.push(job)
         }
-        if (job.task != null || (running && job === jobs[0])) kept.push(job)
+        if (!isWrite || (running && job === jobs[0])) kept.push(job)
       }
       jobs.splice(0, jobs.length, ...kept)
       if (timer != null) clearTimeout(timer)
@@ -321,32 +411,32 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
 
       const landed: EdgeTx[] = []
       await new Promise<void>((resolve, reject) => {
-        const task = async (): Promise<void> => {
-          try {
-            await clear()
-          } catch (error: unknown) {
-            // The rows are still there, so the writes behind them still
-            // count. They go right after this task, which is first in line:
-            const unwritten = held.filter(job => !job.landed)
-            for (const job of unwritten) job.dropped = false
-            if (!state.stopped) jobs.splice(1, 0, ...unwritten)
+        const job = makeJob({
+          async clear() {
+            try {
+              await clear()
+            } catch (error: unknown) {
+              // The rows are still there, so the writes behind them still
+              // count. They go right after this task, which is first in line:
+              if (!state.stopped) requeue(1, 0, held)
+              reject(error)
+              return
+            }
+            landedSince.add(landed)
+            resolve()
+          },
+          cancel() {
+            reject(new Error('The wallet has logged out'))
+          },
+          refuse(error) {
+            requeue(jobs.indexOf(job), 1, held)
             reject(error)
-            return
           }
-          landedSince.add(landed)
-          resolve()
-        }
-        const cancel = (): void => {
-          reject(new Error('The wallet has logged out'))
-        }
-        jobs.push({
-          txs: [],
-          resolve,
-          task,
-          cancel,
-          dropped: false,
-          landed: false
         })
+        // Rows an earlier reset still has aside go back first. Later than this
+        // reset's `clear`, they would return while the engine starts over:
+        for (const putBack of [...owed.keys()]) startPutBack(putBack)
+        jobs.push(job)
         run().catch(onError)
       })
 
@@ -360,45 +450,73 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
         async undo(putBack) {
           if (state.stopped) return
           await new Promise<void>((resolve, reject) => {
-            const task = async (): Promise<void> => {
+            const requeueHeld = (): void => {
               landedSince.delete(landed)
               // Writes merge, so the older reports go in first, and then the
               // newer ones for the same transactions again:
-              const unwritten = held.filter(job => !job.landed)
-              for (const job of unwritten) job.dropped = false
               const txids = new Set(
-                unwritten.flatMap(job => job.txs.map(tx => tx.txid))
+                held
+                  .filter(job => !job.landed)
+                  .flatMap(job => job.txs.map(tx => tx.txid))
               )
-              const again: Job = {
-                txs: landed.filter(tx => txids.has(tx.txid)),
-                resolve() {},
-                dropped: false,
-                landed: false
-              }
-              try {
-                await putBack()
-                resolve()
-              } catch (error: unknown) {
-                reject(error)
-              }
+              const txs = landed.filter(tx => txids.has(tx.txid))
               // Right after this task, which is first in line:
-              if (state.stopped) return
-              jobs.splice(1, 0, ...unwritten)
-              if (again.txs.length > 0) {
-                jobs.splice(1 + unwritten.length, 0, again)
-              }
+              if (txs.length > 0) jobs.splice(1, 0, makeJob({ txs }))
+              requeue(1, 0, held)
             }
-            // The first job may be in the middle of its write:
-            jobs.splice(running ? 1 : 0, 0, {
-              txs: [],
-              resolve,
-              task,
+            const job = makeJob({
+              async putBack() {
+                let failure: { error: unknown } | undefined
+                try {
+                  await putBack()
+                } catch (error: unknown) {
+                  failure = { error }
+                }
+                if (state.stopped) return resolve()
+                const isFirst = job.failures === 0
+                if (isFirst) requeueHeld()
+                if (failure == null) {
+                  if (!isFirst) {
+                    warn(
+                      `${walletId}: put the transactions back after ${job.failures} failures`
+                    )
+                  }
+                  return resolve()
+                }
+
+                const { error } = failure
+                ++job.failures
+                if (isFirst) {
+                  warn(
+                    `${walletId}: could not put the transactions back: ${String(
+                      error
+                    )}`
+                  )
+                  reject(error)
+                }
+                // The next login puts back what cannot land in this one:
+                const isDamage = isDamagedDatabaseError(error)
+                if (isDamage || isDataError(error)) {
+                  if (isDamage) damaged = true
+                  if (!isFirst) onError(error)
+                  warn(
+                    `${walletId}: leaving the transactions aside until the next login: ${String(
+                      error
+                    )}`
+                  )
+                  return
+                }
+                refuseClears(error)
+                owed.set(
+                  job,
+                  setTimeout(() => startPutBack(job), nextDelay(job))
+                )
+                wakeWaiters(false)
+              },
               // The next login puts the rows back:
-              cancel: resolve,
-              dropped: false,
-              landed: false
+              cancel: resolve
             })
-            run().catch(onError)
+            startPutBack(job)
           })
         }
       }
@@ -407,6 +525,8 @@ export function makeTxWriteQueue(opts: TxWriteQueueOptions): TxWriteQueue {
     stop() {
       if (state.stopped) return
       state.stopped = true
+      for (const retry of owed.values()) clearTimeout(retry)
+      owed.clear()
       if (timer != null) clearTimeout(timer)
       if (wake != null) wake()
       wakeWaiters(false)

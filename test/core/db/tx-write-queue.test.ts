@@ -47,6 +47,19 @@ function makeTx(txid: string): EdgeTx {
   } as unknown as EdgeTx
 }
 
+/** What an engine says about one asset of a transaction. */
+function report(txid: string, tokenId: string | null, amount: string): EdgeTx {
+  return { ...makeTx(txid), nativeAmounts: new Map([[tokenId, amount]]) }
+}
+
+async function storedAmounts(driver: EdgeSqlDriver): Promise<unknown[]> {
+  const rows = await driver.query<{ txid: string; amounts: string }>(
+    `SELECT txid, doc ->> '$.nativeAmounts' AS amounts
+       FROM tx_chain ORDER BY txid`
+  )
+  return rows.map(row => [row.txid, JSON.parse(row.amounts)])
+}
+
 interface Harness {
   driver: EdgeSqlDriver
   queue: TxWriteQueue
@@ -444,21 +457,6 @@ describe('transaction write queue', function () {
 
   it('puts back what waited when a reset is undone', async function () {
     const { driver, errors, queue } = await setup()
-    const amounts = async (): Promise<unknown[]> => {
-      const rows = await driver.query<{ txid: string; amounts: string }>(
-        `SELECT txid, doc ->> '$.nativeAmounts' AS amounts
-           FROM tx_chain ORDER BY txid`
-      )
-      return rows.map(row => [row.txid, JSON.parse(row.amounts)])
-    }
-    const report = (
-      txid: string,
-      tokenId: string | null,
-      amount: string
-    ): EdgeTx => ({
-      ...makeTx(txid),
-      nativeAmounts: new Map([[tokenId, amount]])
-    })
     await queue.push([report('a', null, '1'), report('a', 'token', '2')])
 
     // Reports that cannot be written yet when the resync starts:
@@ -491,12 +489,206 @@ describe('transaction write queue', function () {
     })
     await held
     await queue.settled()
-    expect(await amounts()).deep.equals([
+    expect(await storedAmounts(driver)).deep.equals([
       ['a', { '': '10', token: '2' }],
       ['b', { '': '30', token: '4' }],
       ['c', { '': '5' }]
     ])
     expect(errors.map(String)).deep.equals(['Error: Disk full'])
+    queue.stop()
+  })
+
+  it('puts the rows back ahead of a write that keeps failing', async function () {
+    const { driver, errors, queue } = await setup()
+    await queue.push([makeTx('old')])
+    const reset = await queue.reset(async () => {
+      await driver.batch(moveTxsAside('wallet'))
+    })
+    txWriteQueueConfig.beforeSave = () => {
+      throw new Error('Disk full')
+    }
+    const pushed = queue.push([makeTx('new')])
+    expect(await queue.settled()).equals(false)
+
+    // The write is waiting to try again:
+    await reset.undo(async () => {
+      await driver.batch(putTxsBackUnder('wallet'))
+    })
+    expect(await storedTxids(driver)).deep.equals(['old'])
+
+    // It kept its place, and was not reported again:
+    txWriteQueueConfig.beforeSave = undefined
+    const again = await queue.reset(async () => {})
+    await again.undo(async () => {})
+    await pushed
+    expect(await storedTxids(driver)).deep.equals(['old', 'new'])
+    expect(errors.map(String)).deep.equals(['Error: Disk full'])
+    queue.stop()
+  })
+
+  it('puts the rows back once a write under way has failed', async function () {
+    const { driver, queue } = await setup()
+    await queue.push([makeTx('old')])
+    const reset = await queue.reset(async () => {
+      await driver.batch(moveTxsAside('wallet'))
+    })
+    const { batch } = driver
+    let fail = (): void => {}
+    driver.batch = async () =>
+      await new Promise((resolve, reject) => {
+        fail = () => reject(new Error('Disk full'))
+      })
+    queue.push([makeTx('new')]).catch(() => {})
+    const undone = reset.undo(async () => {
+      await batch.call(driver, putTxsBackUnder('wallet'))
+    })
+    fail()
+    await undone
+    expect(await storedTxids(driver)).deep.equals(['old'])
+    queue.stop()
+  })
+
+  it('keeps trying to put the rows back', async function () {
+    const { driver, errors, queue } = await setup()
+    await queue.push([makeTx('old')])
+
+    // Nothing can be written from the moment the rows are set aside:
+    let broken = false
+    const { batch } = driver
+    driver.batch = async statements => {
+      if (broken) throw new Error('database is locked')
+      return await batch.call(driver, statements)
+    }
+    const reset = await queue.reset(async () => {
+      await driver.batch(moveTxsAside('wallet'))
+      broken = true
+    })
+    const pushed = queue.push([makeTx('new')])
+    expect(await queue.settled()).equals(false)
+    let attempts = 0
+    await expectRejection(
+      reset.undo(async () => {
+        ++attempts
+        await driver.batch(putTxsBackUnder('wallet'))
+      }),
+      'Error: database is locked'
+    )
+    expect(await queue.settled()).equals(false)
+
+    // Another reset must not clear the wallet before those rows are back:
+    let cleared = false
+    const clear = async (): Promise<void> => {
+      cleared = true
+    }
+    await expectRejection(queue.reset(clear), 'Error: database is locked')
+    expect(cleared).equals(false)
+    expect(attempts).equals(2)
+
+    // The next one finds the database working:
+    broken = false
+    const last = await queue.reset(async () => {
+      expect(await storedTxids(driver)).deep.equals(['old'])
+    })
+    await last.undo(async () => {})
+    await pushed
+    expect(attempts).equals(3)
+    expect(await storedTxids(driver)).deep.equals(['old', 'new'])
+    expect(errors.map(String)).deep.equals(['Error: database is locked'])
+    queue.stop()
+  })
+
+  it('leaves rows that cannot go back for the next login', async function () {
+    const cases = [
+      { message: 'database disk image is malformed', isStored: false },
+      { message: 'CHECK constraint failed: doc', isStored: true }
+    ]
+    for (const { message, isStored } of cases) {
+      // Whether that is how it fails from the start:
+      for (const isFirst of [true, false]) {
+        const { errors, queue, warnings } = await setup()
+        txWriteQueueConfig.firstRetryMs = 1
+        const reset = await queue.reset(async () => {})
+        let attempts = 0
+        const undone = reset.undo(async () => {
+          const isLocked = ++attempts === 1 && !isFirst
+          throw new Error(isLocked ? 'database is locked' : message)
+        })
+        await expectRejection(
+          undone,
+          `Error: ${isFirst ? message : 'database is locked'}`
+        )
+        await waitFor(
+          () => warnings.some(line => line.includes('until the next login')),
+          'the warning'
+        )
+        await new Promise(resolve => setTimeout(resolve, 20))
+        expect(attempts).equals(isFirst ? 1 : 2)
+        expect(warnings.pop()).includes(message)
+        expect(errors.map(String)).deep.equals(
+          isFirst ? [] : [`Error: ${message}`]
+        )
+        expect(await queue.settled()).equals(isStored)
+        queue.stop()
+      }
+    }
+  })
+
+  it('merges rows that an earlier resync left aside', async function () {
+    const { driver, queue } = await setup()
+    const clear = async (): Promise<void> => {
+      await driver.batch(moveTxsAside('wallet'))
+    }
+    await queue.push([
+      report('a', null, '1'),
+      report('a', 'token', '2'),
+      report('b', null, '3')
+    ])
+    const first = await queue.reset(clear)
+    await expectRejection(
+      first.undo(async () => {
+        throw new Error('CHECK constraint failed: doc')
+      }),
+      'Error: CHECK constraint failed: doc'
+    )
+
+    // The engine has one asset to report before it refuses again:
+    await queue.push([report('a', null, '10')])
+    const second = await queue.reset(clear)
+    await second.undo(async () => {
+      await driver.batch(putTxsBackUnder('wallet'))
+    })
+    expect(await storedAmounts(driver)).deep.equals([
+      ['a', { '': '10', token: '2' }],
+      ['b', { '': '3' }]
+    ])
+    expect(await driver.query('SELECT txid FROM tx_aside')).deep.equals([])
+    queue.stop()
+  })
+
+  it('puts the rows back on its own once writes work', async function () {
+    const { driver, queue, warnings } = await setup()
+    txWriteQueueConfig.firstRetryMs = 1
+    await queue.push([makeTx('old')])
+    const reset = await queue.reset(async () => {
+      await driver.batch(moveTxsAside('wallet'))
+    })
+    let failures = 3
+    let restored = false
+    await expectRejection(
+      reset.undo(async () => {
+        if (failures-- > 0) throw new Error('database is locked')
+        await driver.batch(putTxsBackUnder('wallet'))
+        restored = true
+      }),
+      'Error: database is locked'
+    )
+    // A write does not wait for it:
+    expect(await queue.settled()).equals(false)
+    await queue.push([makeTx('new')])
+    await waitFor(() => restored, 'the rows')
+    expect(await queue.settled()).equals(true)
+    expect(warnings.pop()).includes('put the transactions back after 3')
+    expect(await storedTxids(driver)).members(['old', 'new'])
     queue.stop()
   })
 
@@ -567,14 +759,6 @@ describe('transaction write queue', function () {
   it('merges what landed before the app stopped mid-resync', async function () {
     this.timeout(15000)
     const { driver, queue } = await setup()
-    const report = (
-      txid: string,
-      tokenId: string | null,
-      amount: string
-    ): EdgeTx => ({
-      ...makeTx(txid),
-      nativeAmounts: new Map([[tokenId, amount]])
-    })
     // More than one restore batch holds:
     const txids = Array.from({ length: 210 }, (_, i) => `tx${1000 + i}`)
     await queue.push(
@@ -624,12 +808,13 @@ describe('transaction write queue', function () {
     await queue.settled()
     txWriteQueueConfig.beforeSave = undefined
     const reset = await queue.reset(async () => {})
-    await expectRejection(
-      reset.undo(async () => {
-        throw new Error('Disk full')
-      }),
-      'Error: Disk full'
-    )
+    let failures = 1
+    const undone = reset.undo(async () => {
+      if (failures-- > 0) throw new Error('Disk full')
+    })
+    const settled = queue.settled()
+    await expectRejection(undone, 'Error: Disk full')
+    expect(await settled).equals(false)
     await held
     expect(await storedTxids(driver)).deep.equals(['a'])
 

@@ -18,13 +18,22 @@ import { saveTxStatements } from './tx-writer'
 /** How many rows one batch merges at login, which bounds its memory. */
 const MERGE_BATCH = 200
 
-/** Moves a wallet's rows out of `tx_chain`. */
+/**
+ * Moves a wallet's rows out of `tx_chain`.
+ *
+ * Rows that an earlier resync could not put back are still there. The ones
+ * written since may cover only some of their assets, so the two are merged.
+ */
 export function moveTxsAside(walletId: string): EdgeSqlStatement[] {
   return [
     {
       sql: `INSERT INTO tx_aside (wallet_id, txid, doc)
             SELECT wallet_id, txid, doc FROM tx_chain WHERE wallet_id = ?
-            ON CONFLICT (wallet_id, txid) DO UPDATE SET doc = excluded.doc`,
+            ON CONFLICT (wallet_id, txid)
+            DO UPDATE SET doc = ${mergeDocuments(
+              'tx_aside.doc',
+              'excluded.doc'
+            )}`,
       params: [walletId]
     },
     {

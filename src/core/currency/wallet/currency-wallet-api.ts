@@ -1034,9 +1034,12 @@ export function makeCurrencyWalletApi(
         const { changed, driver } = getAccountDatabase(input, accountId)
         let refs: EdgeTxRef[] = []
         const reset = await queue.reset(async () => {
+          // An earlier resync may have left rows aside, and undoing this one
+          // brings those back too:
           const rows = await driver.query<{ txid: string }>(
-            'SELECT txid FROM tx_chain WHERE wallet_id = ?',
-            [walletId]
+            `SELECT txid FROM tx_chain WHERE wallet_id = ?
+              UNION SELECT txid FROM tx_aside WHERE wallet_id = ?`,
+            [walletId, walletId]
           )
           refs = rows.map(row => ({ walletId, txid: row.txid }))
           await driver.batch([

@@ -433,6 +433,41 @@ describe('engine history', function () {
     }
   })
 
+  it('reports rows that only a second refused resync puts back', async function () {
+    this.timeout(15000)
+    fakePluginTestConfig.engineHistory = [{ txid: 'old1', nativeAmount: '10' }]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, wallet } = await login(world, 'phone')
+    try {
+      await waitForTxids(wallet, ['old1'])
+      const database = await findTestDatabase(account)
+      const { driver } = database
+      const { batch } = driver
+      driver.batch = async statements => {
+        if (statements[0].sql.includes('FROM tx_aside')) {
+          driver.batch = batch
+          throw new Error('CHECK constraint failed: doc')
+        }
+        return await batch(statements)
+      }
+      fakePluginTestConfig.failResync = true
+      await wallet.resyncBlockchain().catch(() => {})
+      expect(await wallet.getTransactions({ tokenId: null })).deep.equals([])
+
+      // The first one tells its listeners of the rows it took, after a moment:
+      const changed: string[] = []
+      database.onChanged(refs => changed.push(...refs.map(ref => ref.txid)))
+      await waitFor(() => changed.includes('old1'), 'the first change')
+      changed.length = 0
+      await wallet.resyncBlockchain().catch(() => {})
+      await waitForTxids(wallet, ['old1'])
+      await waitFor(() => changed.includes('old1'), 'the change')
+    } finally {
+      fakePluginTestConfig.failResync = undefined
+      await account.logout()
+    }
+  })
+
   it('puts the rows back after the app stops during a resync', async function () {
     this.timeout(15000)
     fakePluginTestConfig.engineHistory = [{ txid: 'old1', nativeAmount: '10' }]
