@@ -895,8 +895,11 @@ export async function updateCurrencyWalletTxMetadata(
 
     // Save the new file, and its row before any event:
     dispatch({
-      type: 'CURRENCY_WALLET_FILE_CHANGED',
-      payload: { creationDate, fileName, txid, txidHash, walletId }
+      type: 'CURRENCY_WALLET_FILES_NAMED',
+      payload: {
+        txFileNames: { [txidHash]: { creationDate, fileName } },
+        walletId
+      }
     })
     // An unsaved row with no edits listed is new as a whole, and stays so:
     const edits: TxMetaEdits | undefined =
@@ -1115,12 +1118,9 @@ export async function setupNewTxMetadata(
 
   // Save the new file:
   dispatch({
-    type: 'CURRENCY_WALLET_FILE_CHANGED',
+    type: 'CURRENCY_WALLET_FILES_NAMED',
     payload: {
-      creationDate,
-      fileName,
-      txid: tx.txid,
-      txidHash,
+      txFileNames: { [txidHash]: { creationDate, fileName } },
       walletId
     }
   })

@@ -370,18 +370,7 @@ export type RootAction =
       }
     }
   | {
-      // Called when a currency wallet's individual transaction metadata has changed.
-      type: 'CURRENCY_WALLET_FILE_CHANGED'
-      payload: {
-        creationDate: number
-        fileName: string
-        txid: string
-        txidHash: string
-        walletId: string
-      }
-    }
-  | {
-      // Called when an engine reports transactions that have no metadata yet.
+      // Called when transactions get metadata files, on disk or only in memory.
       type: 'CURRENCY_WALLET_FILES_NAMED'
       payload: {
         txFileNames: TxFileNames
