@@ -90,17 +90,18 @@ export class EdgeTransactionStoreApi
     this._database.defaultIsoFiat = defaultIsoFiat
     update(this)
 
-    // Without a rate cache there is no fill to wait for:
-    if (this._database.rateDriver != null) {
-      this._database.fiatBackfill.set(true)
-    }
-
     // Everything is blank now, so say so: a reader showing amounts needs to
     // stop showing the old currency's.
     const rows = await this._database.driver.query<{
       wallet_id: string
       txid: string
     }>('SELECT DISTINCT wallet_id, txid FROM tx_asset_idx')
+
+    // Without a rate cache or a transaction there is no fill to wait for, and
+    // nothing would wake the one that clears this:
+    if (this._database.rateDriver != null && rows.length > 0) {
+      this._database.fiatBackfill.set(true)
+    }
     this._database.changed(
       rows.map(row => ({ walletId: row.wallet_id, txid: row.txid }))
     )
