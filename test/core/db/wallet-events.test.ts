@@ -1519,6 +1519,45 @@ describe('one-shot metadata mirror', function () {
     await again.account.logout()
   })
 
+  it('writes nothing at a login that finds every file copied', async function () {
+    this.timeout(15000)
+    accountCacheSaverConfig.throttleMs = 50
+    const { world, walletId } = await makeDeviceWithFiles()
+    const first = await setup(world, 'phone')
+    await waitFor(
+      async () => (await mirrored(first.account, walletId)) === 1,
+      'the mirror'
+    )
+    await first.account.logout()
+
+    const engineGate = createEngineGate()
+    fakePluginTestConfig.engineGate = engineGate.gate
+    const next = await setup(world, 'phone')
+    try {
+      const { driver } = await findTestDatabase(next.account)
+      const { exec, query } = driver
+      let writes = 0
+      driver.exec = async statements => {
+        writes += statements.filter(({ sql }) =>
+          sql.includes('meta_hash')
+        ).length
+        return await exec(statements)
+      }
+      let reads = 0
+      driver.query = async (sql, params) => {
+        if (sql.includes('SELECT meta_hash')) ++reads
+        return await query(sql, params)
+      }
+      engineGate.release()
+      await waitFor(() => reads > 0, 'the check')
+      await new Promise(resolve => setTimeout(resolve, 100))
+      expect(writes).equals(0)
+    } finally {
+      engineGate.release()
+      await next.account.logout()
+    }
+  })
+
   it('tells a list it was read before the names arrived', async function () {
     this.timeout(15000)
     accountCacheSaverConfig.throttleMs = 50
