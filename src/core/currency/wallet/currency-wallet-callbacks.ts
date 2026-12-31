@@ -44,10 +44,10 @@ import {
   TxEventKey
 } from './currency-wallet-db-read'
 import {
+  deriveFileNameFields,
   flushDirtyTxMeta,
   reloadWalletFiles,
-  saveSeenTxCheckpointFile,
-  setupNewTxMetadata
+  saveSeenTxCheckpointFile
 } from './currency-wallet-files'
 import {
   CurrencyWalletInput,
@@ -58,6 +58,7 @@ import {
   ChangeServiceSubscription,
   MergedTransaction,
   mergeTx,
+  TxFileNames,
   TxidHashes
 } from './currency-wallet-reducer'
 import { uniqueStrings } from './enabled-tokens'
@@ -495,6 +496,7 @@ export function makeCurrencyWalletCallbacks(
       const readerDatabase = findAccountDatabase(input, accountId)
 
       const txidHashes: TxidHashes = {}
+      const txFileNames: TxFileNames = {}
       const keys: TxEventKey[] = []
       for (const txEvent of goodEvents) {
         const { isNew, transaction: tx } = txEvent
@@ -526,10 +528,17 @@ export function makeCurrencyWalletCallbacks(
         // TODO: Remove this once the core is refactored to no longer depend on
         // this state being in memory to get its job done for transaction
         // related routines.
-        if (input.props.walletState.fileNames[txidHash] == null) {
-          setupNewTxMetadata(input, tx).catch(error =>
-            input.props.onError(error)
+        if (
+          input.props.walletState.fileNames[txidHash] == null &&
+          txFileNames[txidHash] == null
+        ) {
+          const { creationDate, fileName } = deriveFileNameFields(
+            state,
+            walletId,
+            txid,
+            tx.date
           )
+          txFileNames[txidHash] = { creationDate, fileName }
         }
 
         keys.push({
@@ -544,8 +553,16 @@ export function makeCurrencyWalletCallbacks(
         txidHashes[txidHash] = { date: reduxTx.date, txid }
       }
 
-      // Redux first, since `setupNewTxMetadata` and `saveTx` look the
-      // transaction up there:
+      // One action for all of them, since every wallet in the account runs its
+      // reducers and pixies for each:
+      if (Object.keys(txFileNames).length > 0) {
+        input.props.dispatch({
+          type: 'CURRENCY_WALLET_FILES_NAMED',
+          payload: { txFileNames, walletId }
+        })
+      }
+
+      // Redux first, since `saveTx` looks the transaction up there:
       input.props.dispatch({
         type: 'CURRENCY_ENGINE_CHANGED_TXS',
         payload: { txs: allTxs, walletId, txidHashes }

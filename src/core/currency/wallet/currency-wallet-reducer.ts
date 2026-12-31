@@ -411,6 +411,19 @@ const currencyWalletInner = buildReducer<
         }
         return state
       }
+      case 'CURRENCY_WALLET_FILES_NAMED': {
+        const { txFileNames } = action.payload
+        for (const txidHash of Object.keys(txFileNames)) {
+          const file = txFileNames[txidHash]
+          if (
+            state[txidHash] == null ||
+            file.creationDate < state[txidHash].creationDate
+          ) {
+            state[txidHash] = file
+          }
+        }
+        return state
+      }
     }
     return state
   },
