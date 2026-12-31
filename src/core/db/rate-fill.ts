@@ -8,7 +8,7 @@ import {
   saveTokens,
   toleranceSql
 } from './fiat-materialize'
-import { RATE_SCHEMA, saveRates, toleranceForAge } from './rate-cache'
+import { DAY, RATE_SCHEMA, saveRates, toleranceForAge } from './rate-cache'
 import {
   EdgeRateRequest,
   fetchRates,
@@ -27,8 +27,6 @@ import {
 
 /** How many asset-and-time pairs one pass asks the server about. */
 const GAP_LIMIT = 500
-
-const DAY = 24 * 60 * 60
 
 /**
  * The asset-and-time pairs that have no rate close enough.

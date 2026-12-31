@@ -48,7 +48,10 @@ export const RATE_SCHEMA = 'rates'
 
 const MINUTE = 60
 const HOUR = 60 * MINUTE
-const DAY = 24 * HOUR
+export const DAY = 24 * HOUR
+
+/** The furthest a rate may ever be from a transaction, in seconds. */
+export const RATE_WINDOW_SECONDS = 12 * HOUR
 
 /**
  * How close a rate has to be, by how old the transaction is.
@@ -62,7 +65,7 @@ const DAY = 24 * HOUR
 export const RATE_TOLERANCE = [
   { olderThan: 0, tolerance: 5 * MINUTE },
   { olderThan: DAY, tolerance: HOUR },
-  { olderThan: 30 * DAY, tolerance: 12 * HOUR }
+  { olderThan: 30 * DAY, tolerance: RATE_WINDOW_SECONDS }
 ]
 
 /** The window to search for a transaction of a given age, in seconds. */
@@ -195,6 +198,3 @@ export async function pruneRates(
     }))
   )
 }
-
-/** The furthest a rate may ever be from a transaction, in seconds. */
-export const RATE_WINDOW_SECONDS = 12 * 60 * 60
