@@ -11,6 +11,7 @@ import {
 import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { prepareDatabase } from '../../../src/core/db/db-open'
 import {
+  EdgeTokenRow,
   materializeFiat,
   readDefaultIsoFiat,
   saveTokens,
@@ -181,6 +182,46 @@ describe('fiat materialization', function () {
         makeTx({ nativeAmounts: new Map([[null, '150000001']]) })
       ])
       expect(await fiat(driver)).deep.equals(blank)
+    } finally {
+      await driver.close()
+      rmSync(path, { force: true, recursive: true })
+    }
+  })
+
+  it('works an amount out again when the multiplier is corrected', async function () {
+    const { driver, path } = await setup()
+    const token = (multiplier: string): EdgeTokenRow => ({
+      pluginId: 'bitcoin',
+      tokenId: null,
+      currencyCode: 'BTC',
+      multiplier
+    })
+    try {
+      await writeDefaultIsoFiat(driver, 'iso:USD')
+      await saveTxs(driver, [makeTx()])
+      await materializeFiat(driver, { now: NOON })
+      await saveTokens(driver, [token('100000000')])
+      expect(await fiat(driver)).deep.equals([
+        { fiat_amount: 102000, fiat_is_user: 0 }
+      ])
+
+      await saveTokens(driver, [token('1000000')])
+      expect(await fiat(driver)).deep.equals([
+        { fiat_amount: null, fiat_is_user: 0 }
+      ])
+      await materializeFiat(driver, { now: NOON })
+      expect(await fiat(driver)).deep.equals([
+        { fiat_amount: 10200000, fiat_is_user: 0 }
+      ])
+
+      // A figure the user typed needs no multiplier:
+      await driver.exec([
+        { sql: 'UPDATE tx_asset_idx SET fiat_amount = 5, fiat_is_user = 1' }
+      ])
+      await saveTokens(driver, [token('100000000')])
+      expect(await fiat(driver)).deep.equals([
+        { fiat_amount: 5, fiat_is_user: 1 }
+      ])
     } finally {
       await driver.close()
       rmSync(path, { force: true, recursive: true })

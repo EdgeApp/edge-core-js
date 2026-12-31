@@ -25,6 +25,7 @@ import {
   asEdgeWalletState
 } from '../account/account-cleaners'
 import { EdgeSqlDriver, EdgeSqlStatement, EdgeSqlValue } from './db-driver'
+import { blankRepricedStatement } from './fiat-materialize'
 import { walletTablePrefix } from './plugin-tables'
 
 /**
@@ -312,6 +313,9 @@ export function addressStatements(
  * Removal clears the flag and the custom columns rather than deleting the
  * row, because the same row may be the token's materialization entry, which
  * fiat amounts are computed from.
+ *
+ * A token that may already have transactions needs a `blankRepricedStatement`
+ * ahead of this, in the same batch.
  */
 export function customTokenStatement(
   pluginId: string,
@@ -345,12 +349,17 @@ export function customTokenStatement(
       pluginId,
       tokenId,
       token.currencyCode,
-      token.denominations[0]?.multiplier ?? '1',
+      customTokenMultiplier(token),
       token.displayName,
       JSON.stringify(token.denominations),
       toJson(token.networkLocation)
     ]
   }
+}
+
+/** What turns a custom token's native amounts into display ones. */
+export function customTokenMultiplier(token: EdgeToken): string {
+  return token.denominations[0]?.multiplier ?? '1'
 }
 
 /** The account settings the boot state carries, as `setting` rows. */
@@ -385,9 +394,13 @@ export async function saveCustomTokens(
   pluginId: string,
   tokens: EdgeTokenMap
 ): Promise<void> {
-  const statements = Object.keys(tokens).map(tokenId =>
-    customTokenStatement(pluginId, tokenId, tokens[tokenId])
-  )
+  const statements = Object.keys(tokens).flatMap(tokenId => {
+    const multiplier = customTokenMultiplier(tokens[tokenId])
+    return [
+      blankRepricedStatement({ pluginId, tokenId, multiplier }),
+      customTokenStatement(pluginId, tokenId, tokens[tokenId])
+    ]
+  })
   if (statements.length > 0) await driver.batch(statements)
 }
 

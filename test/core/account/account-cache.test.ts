@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, it } from 'mocha'
 import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-saver'
 import { walletCacheLoaderHooks } from '../../../src/core/currency/wallet/wallet-cache-loader'
 import { openAccountDatabases } from '../../../src/core/db/account-database'
+import { saveTxs } from '../../../src/core/db/tx-writer'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import {
   EdgeAccount,
@@ -1028,6 +1029,48 @@ describe('account boot from rows', function () {
     await account.currencyConfig.fakecoin.changeUserSettings({ balance: 7 })
     await snooze(2000)
     expect(passes.length).equals(1)
+    await account.logout()
+  })
+
+  it('blanks the amounts of a token whose decimals are corrected', async function () {
+    this.timeout(15000)
+    const { context, walletIds, customTokenId } = await makeAccountCachedWorld()
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account.waitForAllWallets()
+    await snooze(SAVE_WAIT_MS)
+    const { driver } = await findTestDatabase(account)
+    await saveTxs(driver, [
+      {
+        walletId: walletIds[0],
+        txid: 'priced',
+        pluginId: 'fakecoin',
+        date: '2026-01-01T00:00:00.000Z',
+        blockHeight: 1,
+        isSend: false,
+        nativeAmounts: new Map([[customTokenId, '100']]),
+        networkFees: new Map(),
+        ourReceiveAddresses: [],
+        memos: [],
+        tokenData: new Map()
+      }
+    ])
+    await driver.exec([{ sql: 'UPDATE tx_asset_idx SET fiat_amount = 5' }])
+
+    const changes: string[] = []
+    account.transactions.on('transactionsChanged', refs => {
+      changes.push(...refs.map(ref => ref.txid))
+    })
+    await account.currencyConfig.fakecoin.changeCustomToken(customTokenId, {
+      currencyCode: 'CACHED',
+      displayName: 'Cached Token',
+      denominations: [{ multiplier: '10', name: 'CACHED' }],
+      networkLocation: { contractAddress: '0xCACHED' }
+    })
+    await snooze(2 * SAVE_WAIT_MS)
+    expect(
+      await driver.query('SELECT fiat_amount FROM tx_asset_idx')
+    ).deep.equals([{ fiat_amount: null }])
+    expect(changes).deep.equals(['priced'])
     await account.logout()
   })
 

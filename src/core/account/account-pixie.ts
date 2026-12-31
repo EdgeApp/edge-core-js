@@ -411,9 +411,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           const { accountId } = input.props
           const database = findAccountDatabase(ai, accountId)
           if (database == null || database.storage === 'none') return
-          saver = makeAccountCacheSaver(
-            input,
-            () => getAccountDatabase(ai, accountId).driver
+          saver = makeAccountCacheSaver(input, () =>
+            getAccountDatabase(ai, accountId)
           )
         }
         saver.update()

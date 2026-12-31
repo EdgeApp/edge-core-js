@@ -8,11 +8,14 @@ import {
   EdgeWalletState
 } from '../../types/types'
 import { CurrencyWalletState } from '../currency/wallet/currency-wallet-reducer'
+import { EdgeAccountDatabase } from '../db/account-database'
 import { EdgeSqlDriver, EdgeSqlStatement } from '../db/db-driver'
+import { blankRepricedStatement } from '../db/fiat-materialize'
 import {
   accountSettingsStatements,
   addressStatements,
   balanceStatements,
+  customTokenMultiplier,
   customTokenStatement,
   resolveWalletPrefixes,
   walletCacheStatement,
@@ -63,7 +66,7 @@ const unseen = {}
 
 export function makeAccountCacheSaver(
   input: AccountInput,
-  getDriver: () => EdgeSqlDriver
+  getDatabase: () => Pick<EdgeAccountDatabase, 'changed' | 'driver'>
 ): AccountCacheSaver {
   let destroyed = false
   let failures = 0
@@ -127,7 +130,7 @@ export function makeAccountCacheSaver(
 
     const seen = pendingSeen
     try {
-      const driver = getDriver()
+      const { changed, driver } = getDatabase()
       const before = written ?? (await readWritten(driver))
       const next = {
         wallets: new Map(before.wallets),
@@ -205,6 +208,12 @@ export function makeAccountCacheSaver(
 
       // Custom tokens:
       const tokenKeys = new Set(before.customTokens.keys())
+      const repriced: Array<{
+        pluginId: string
+        tokenId: string
+        /** Where the statement that blanks the token's amounts is. */
+        index: number
+      }> = []
       for (const pluginId of Object.keys(accountState.customTokens)) {
         for (const tokenId of Object.keys(
           accountState.customTokens[pluginId]
@@ -216,6 +225,13 @@ export function makeAccountCacheSaver(
         const [pluginId, tokenId] = splitTokenKey(key)
         const token = accountState.customTokens[pluginId]?.[tokenId]
         if (token === before.customTokens.get(key)) continue
+        if (token != null) {
+          const multiplier = customTokenMultiplier(token)
+          repriced.push({ pluginId, tokenId, index: statements.length })
+          statements.push(
+            blankRepricedStatement({ pluginId, tokenId, multiplier })
+          )
+        }
         statements.push(customTokenStatement(pluginId, tokenId, token ?? null))
         if (token == null) next.customTokens.delete(key)
         else next.customTokens.set(key, token)
@@ -231,7 +247,7 @@ export function makeAccountCacheSaver(
 
       if (statements.length > 0) {
         const startMs = Date.now()
-        await driver.batch(statements)
+        const counts = await driver.batch(statements)
 
         // The write is this design's whole cost, and it is invisible from
         // the outside. The throttle bounds this to one line per window, but
@@ -245,6 +261,20 @@ export function makeAccountCacheSaver(
           input.props.log(line)
         }
         accountCacheSaverConfig.onSave?.(statements.length)
+
+        // Readers have to drop the amounts that a corrected token blanked, and
+        // the fill has to hear that there are some to work out again:
+        for (const { pluginId, tokenId, index } of repriced) {
+          if (counts[index] === 0) continue
+          const rows = await driver.query<{ wallet_id: string; txid: string }>(
+            `SELECT wallet_id, txid FROM tx_asset_idx
+              WHERE plugin_id = ? AND token_id = ? AND fiat_amount IS NULL`,
+            [pluginId, tokenId]
+          )
+          changed(
+            rows.map(row => ({ walletId: row.wallet_id, txid: row.txid }))
+          )
+        }
       }
 
       written = next
