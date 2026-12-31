@@ -256,4 +256,20 @@ describe('fiat fill loop', function () {
     expect(requests).equals(5)
     await account.logout()
   })
+
+  it('has nothing to backfill in an empty account', async function () {
+    const { context } = await setup()
+    const account = await login(context)
+    const changes: boolean[] = []
+    account.transactions.on('fiatBackfilling', backfilling => {
+      changes.push(backfilling)
+    })
+    await account.transactions.changeLocalSettings({
+      defaultIsoFiat: 'iso:USD'
+    })
+    expect(account.transactions.fiatBackfilling).equals(false)
+    await wait(100)
+    expect(changes).deep.equals([])
+    await account.logout()
+  })
 })
