@@ -8,6 +8,7 @@ import {
 } from '../../../types/types'
 import { findAccountDatabase } from '../../db/account-database'
 import { EdgeSqlDriver } from '../../db/db-driver'
+import { TxWriteQueue } from '../../db/tx-write-queue'
 import { upsertWalletRow } from '../../db/wallet-store'
 import { walletQueue } from './currency-wallet-callbacks'
 import { CurrencyWalletInput } from './currency-wallet-pixie'
@@ -24,6 +25,20 @@ export interface EngineHistoryStatus {
 export const engineHistoryConfig = {
   firstRetryMs: 1000,
   maxRetryMs: 30000
+}
+
+/** The last resync of each wallet, by its queue. They run one at a time. */
+const lastResyncs = new WeakMap<TxWriteQueue, Promise<unknown>>()
+
+/** Makes the import wait for a resync, however it ends. */
+export function noteResync(
+  queue: TxWriteQueue,
+  resync: Promise<unknown>
+): void {
+  lastResyncs.set(
+    queue,
+    resync.catch(() => {})
+  )
 }
 
 /**
@@ -44,6 +59,9 @@ export const engineHistoryConfig = {
  * be loading its list, so an absence proves nothing, and one that drops a
  * transaction reports it as dropped.
  *
+ * A resync makes the answers out of date, or puts the rows back if the engine
+ * refuses, so this waits for it to end and asks again.
+ *
  * Says which assets are in when the engine cannot answer for all of them, and
  * rejects when what it answered has not reached the database.
  */
@@ -61,7 +79,14 @@ export async function importEngineHistory(
   if (database == null) return { imported: true }
   const { driver } = database
   const queue = walletQueue(input)
+  let resync: Promise<unknown> | undefined
+  while (resync !== lastResyncs.get(queue)) {
+    resync = lastResyncs.get(queue)
+    await resync
+  }
   const { resetCount } = queue
+  const startOver = async (): Promise<EngineHistoryStatus> =>
+    await importEngineHistory(input, engine, callbacks, tokenIds)
 
   const row = await readHistoryRow(driver, walletId)
   if (row?.table_version == null) {
@@ -96,7 +121,7 @@ export async function importEngineHistory(
 
     // These lists are older than anything the engine has reported since, and
     // a resync makes all of them out of date:
-    if (queue.resetCount !== resetCount) return { imported: true }
+    if (queue.resetCount !== resetCount) return await startOver()
     const { txs: liveTxs } = input.props.walletState
     for (const [tokenId, txs] of reported) {
       const missing = txs.filter(tx => {
@@ -126,7 +151,7 @@ export async function importEngineHistory(
     if (!settled) {
       throw new Error('The wallet history could not be stored yet')
     }
-    if (queue.resetCount !== resetCount) return { imported: true }
+    if (queue.resetCount !== resetCount) return await startOver()
   }
 
   if (row?.history_imported === 1) return { imported: true }

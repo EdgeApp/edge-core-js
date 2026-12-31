@@ -439,6 +439,39 @@ describe('engine history', function () {
     }
   })
 
+  it('stores the list after a resync the engine refuses', async function () {
+    this.timeout(15000)
+    const list = createEngineGate()
+    fakePluginTestConfig.getTransactionsGate = list.gate
+    fakePluginTestConfig.engineHistory = [{ txid: 'old1', nativeAmount: '10' }]
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const { account, wallet } = await login(world, 'phone')
+    const refusal = createEngineGate()
+    try {
+      expect(await peek(wallet)).equals('waiting')
+
+      // The list arrives while the engine is still deciding:
+      let started = false
+      fakePluginTestConfig.onResync = async () => {
+        started = true
+        await refusal.gate
+      }
+      const resync = wallet.resyncBlockchain().catch(String)
+      await waitFor(() => started, 'the resync')
+      list.release()
+      expect(await peek(wallet)).equals('waiting')
+      expect(await historyImported(account, wallet.id)).equals(false)
+
+      refusal.fail(new Error('Refused'))
+      expect(await resync).includes('Refused')
+      const txs = await wallet.getTransactions({ tokenId: null })
+      expect(txs.map(tx => tx.txid)).deep.equals(['old1'])
+    } finally {
+      list.release()
+      await account.logout()
+    }
+  })
+
   it('keeps a live report over the older list', async function () {
     this.timeout(15000)
     const list = createEngineGate()
