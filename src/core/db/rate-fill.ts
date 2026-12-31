@@ -272,7 +272,7 @@ export async function fillFiatAmounts(opts: {
   if (fiatCode == null) return { rates: 0, changed: [], complete: true }
 
   // Which rows are blank, so the event carries only what changed.
-  const before = await readBlankAssets(driver)
+  let before = await readBlankAssets(driver)
   if (before.length === 0) return { rates: 0, changed: [], complete: true }
 
   if (lookupToken != null) await registerTokens(driver, lookupToken)
@@ -309,6 +309,8 @@ export async function fillFiatAmounts(opts: {
     // materialization below are independently retryable rather than atomic.
     if (rateCount > 0) {
       await saveRates(rateDriver, rates)
+      // Whatever arrived during the fetch gets an amount too:
+      before = [...before, ...(await readBlankAssets(driver))]
       filled += countFilled(await materializeFiat(driver, { now }))
     }
   }
