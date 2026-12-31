@@ -102,17 +102,12 @@ interface WhereClause {
  * It carries the sort that produced it, and a query whose sort does not match
  * is rejected rather than silently paged wrong.
  */
-interface Cursor {
-  sort: string
-  direction: 'asc' | 'desc'
-  /** The last transaction's sort value, txid and wallet, in page order. */
-  key: [number | string, string, string]
-}
-
+type Cursor = ReturnType<typeof asCursor>
 const asCursor = asJSON(
-  asObject<Cursor>({
+  asObject({
     sort: asString,
     direction: asValue('asc', 'desc'),
+    /** The last transaction's sort value, txid and wallet, in page order. */
     key: asTuple(asEither(asNumber, asString), asString, asString)
   })
 )
