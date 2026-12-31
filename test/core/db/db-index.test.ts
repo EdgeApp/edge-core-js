@@ -203,6 +203,42 @@ describe('reindex driver', function () {
     }
   })
 
+  it('replaces the triggers of a table whose version has moved', async function () {
+    const driver = await makePopulatedDb()
+    const readTriggers = async (): Promise<unknown[]> =>
+      await driver.query(
+        `SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name`
+      )
+    try {
+      const current = await readTriggers()
+
+      // An older device, whose triggers compute nothing for a new row:
+      await driver.exec([
+        { sql: 'DROP TRIGGER tx_chain_ins_idx' },
+        {
+          sql: `CREATE TRIGGER tx_chain_ins_idx AFTER INSERT ON tx_chain BEGIN
+                  SELECT 1;
+                END`
+        },
+        {
+          sql: `UPDATE index_version SET version = 0
+                 WHERE name = 'tx_search_idx'`
+        }
+      ])
+      expect(await reindexStale(driver)).deep.equals(['tx_search_idx'])
+      expect(await readTriggers()).deep.equals(current)
+
+      await putChain(driver, 'W3', 'new', { nativeAmounts: { '': '1' } })
+      expect(
+        await driver.query(
+          `SELECT token_id FROM tx_asset_idx WHERE wallet_id = 'W3'`
+        )
+      ).deep.equals([{ token_id: '' }])
+    } finally {
+      await driver.close()
+    }
+  })
+
   it('rebuilds a table it has no version for', async function () {
     const driver = await makePopulatedDb()
     try {
