@@ -23,8 +23,11 @@ import { saveTxs } from './tx-writer'
  * The ones behind it still get their turn, since they may land elsewhere in
  * the file.
  *
- * `push` resolves when its batch has committed, which is what lets a caller
- * read the batch back before telling anyone about it.
+ * `push` resolves once the queue is done with its batch. That is normally when
+ * it has committed, which lets a caller read the batch back before telling
+ * anyone about it. A batch that was given up resolves too, with nothing stored,
+ * and so does one whose refused transactions were left out. From the first
+ * batch that a damaged file costs, `settled` always returns false.
  */
 
 export const txWriteQueueConfig = {
