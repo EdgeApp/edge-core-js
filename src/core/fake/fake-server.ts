@@ -729,13 +729,26 @@ const storeUpdateRoute = withRepo(request => {
   return jsonResponse(makeStoreReply(repo))
 })
 
+export const fakeServerTestConfig: {
+  /**
+   * Leaves the paths it matches out of every sync reply. A real server sends
+   * only what changed since the client's hash, and this one sends it all.
+   */
+  omitChange?: (path: string) => boolean
+} = {}
+
 /** The whole repo, with a hash that follows its contents. */
 function makeStoreReply(repo: EdgeRepoDump): {
   changes: unknown
   hash: string
 } {
-  const changes = wasEdgeRepoDump(repo)
-  const hash = base16.stringify(sha256(utf8.parse(JSON.stringify(changes))))
+  const all = wasEdgeRepoDump(repo) as { [path: string]: unknown }
+  const hash = base16.stringify(sha256(utf8.parse(JSON.stringify(all))))
+  const changes: { [path: string]: unknown } = {}
+  for (const path of Object.keys(all)) {
+    if (fakeServerTestConfig.omitChange?.(path) === true) continue
+    changes[path] = all[path]
+  }
   return { changes, hash: hash.slice(0, 40).toLowerCase() }
 }
 

@@ -7,6 +7,7 @@ import { EdgeSqlValue } from '../../../src/core/db/db-driver'
 import { txMetaMirrorConfig } from '../../../src/core/db/tx-meta-mirror'
 import { MAX_LIMIT } from '../../../src/core/db/tx-query'
 import { txWriteQueueConfig } from '../../../src/core/db/tx-write-queue'
+import { fakeServerTestConfig } from '../../../src/core/fake/fake-server'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import {
   EdgeAccount,
@@ -123,6 +124,7 @@ describe('wallet events', function () {
   afterEach(function () {
     txWriteQueueConfig.firstRetryMs = 1000
     txWriteQueueConfig.beforeSave = undefined
+    fakeServerTestConfig.omitChange = undefined
     fakeWorldTestConfig.failWrite = undefined
     txMetaMirrorConfig.chunkSize = 50
     txMetaMirrorConfig.beforeChunk = undefined
@@ -1230,8 +1232,13 @@ describe('wallet events', function () {
     }
   })
 
-  it('reports what a late file write takes from another device', async function () {
-    this.timeout(15000)
+  /**
+   * Lets an edit reach its file two syncs late, and checks that the last one
+   * announces what the file had from another device.
+   */
+  async function checkLateFileWrite(
+    beforeLastSync: (fixture: Fixture) => Promise<void>
+  ): Promise<void> {
     const fixture = await setup(undefined, 'phone')
     const { account, events, wallet } = fixture
     const settings = { txs: { a: { nativeAmount: '1' } } }
@@ -1280,8 +1287,9 @@ describe('wallet events', function () {
         undefined
       )
 
-      // The disk works again, and the next sync brings nothing new:
+      // The disk works again:
       fakeWorldTestConfig.failWrite = undefined
+      await beforeLastSync(fixture)
       events.length = 0
       await wallet.sync()
       await waitFor(() => lastEventFor(events, 'a') != null, 'the event')
@@ -1292,6 +1300,23 @@ describe('wallet events', function () {
       fakeWorldTestConfig.failWrite = undefined
       await account.logout()
     }
+  }
+
+  it('reports what a late file write takes from another device', async function () {
+    this.timeout(15000)
+    await checkLateFileWrite(async () => {})
+  })
+
+  it('reports what a late file write takes as other files change', async function () {
+    this.timeout(15000)
+    await checkLateFileWrite(async ({ wallet, world }) => {
+      const other = await setup(world, 'tablet')
+      await other.wallet.renameWallet('Renamed Elsewhere')
+      await other.wallet.sync()
+      await other.account.logout()
+      expect(wallet.name).not.equals('Renamed Elsewhere')
+      fakeServerTestConfig.omitChange = path => path.startsWith('transaction/')
+    })
   })
 
   it('shows older metadata once its token is added', async function () {
