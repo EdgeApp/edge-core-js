@@ -2102,4 +2102,89 @@ describe('one-shot metadata mirror', function () {
       await next.account.logout()
     }
   })
+
+  /** Stops a login's copy, then syncs new names for the same files. */
+  async function syncAfterFailedCopy(
+    /** Makes the copy fail, and returns a check for whether it has. */
+    breakCopy: (account: EdgeAccount) => Promise<() => boolean>
+  ): Promise<void> {
+    accountCacheSaverConfig.throttleMs = 50
+    const { world, walletId } = await makeDeviceWithFiles()
+    const txids = ['m1', 'm2', 'm3']
+
+    const engineGate = createEngineGate()
+    fakePluginTestConfig.engineGate = engineGate.gate
+    const next = await setup(world, 'phone')
+    try {
+      const hasFailed = await breakCopy(next.account)
+      engineGate.release()
+      await waitFor(hasFailed, 'the failure')
+
+      // While this is the only database open:
+      const { driver } = await findTestDatabase(next.account)
+      const other = await setup(world, 'tablet')
+      await other.changeSettings({
+        txs: Object.fromEntries(txids.map(id => [id, { nativeAmount: '1' }]))
+      })
+      for (const txid of txids) {
+        await waitForTx(other.wallet, txid)
+        await other.wallet.saveTxMetadata({
+          txid,
+          tokenId: null,
+          metadata: { name: `New ${txid}` }
+        })
+      }
+      await other.wallet.sync()
+      await other.account.logout()
+
+      await next.wallet.sync()
+      const readNames = async (): Promise<string[]> => {
+        const rows = await driver.query<{ name: string }>(
+          `SELECT doc ->> '$.tokens."".metadata.name' AS name FROM tx_meta
+            WHERE wallet_id = ? ORDER BY txid`,
+          [walletId]
+        )
+        return rows.map(row => row.name)
+      }
+      const expected = txids.map(txid => `New ${txid}`)
+      await waitFor(
+        async () => (await readNames()).join() === expected.join(),
+        'the new names'
+      )
+    } finally {
+      engineGate.release()
+      await next.account.logout()
+    }
+  }
+
+  it('copies a synced file after a copy that never started', async function () {
+    this.timeout(15000)
+    await syncAfterFailedCopy(async account => {
+      const { driver } = await findTestDatabase(account)
+      const { query } = driver
+      let failed = false
+      driver.query = async (sql, params) => {
+        if (!failed && sql.includes('SELECT meta_hash')) {
+          failed = true
+          throw new Error('Disk is busy')
+        }
+        return await query(sql, params)
+      }
+      return () => failed
+    })
+  })
+
+  it('copies a synced file after a copy that stopped part-way', async function () {
+    this.timeout(15000)
+    txMetaMirrorConfig.chunkSize = 1
+    await syncAfterFailedCopy(async () => {
+      let failed = false
+      txMetaMirrorConfig.beforeChunk = index => {
+        if (index !== 1) return
+        failed = true
+        throw new Error('Killed')
+      }
+      return () => failed
+    })
+  })
 })
