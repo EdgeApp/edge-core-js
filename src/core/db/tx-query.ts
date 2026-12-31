@@ -248,12 +248,22 @@ function buildWhere(query: EdgeAccountTxQuery, alias = ''): WhereClause {
 
   if (query.searchString != null && query.searchString !== '') {
     const search = buildSearch(query.searchString)
+    // The wallets again, since a search with no index to use reads every row it
+    // is allowed to, and does not see the filters outside its subquery. One
+    // that has an index is better off without another to choose from:
+    const { walletIds = [] } = query
+    const scope = search.scans ? walletIds : []
+    const wallets =
+      scope.length === 0
+        ? ''
+        : `wallet_id IN (${scope.map(() => '?').join(', ')}) AND `
     parts.push(
       `(${at('wallet_id')}, ${at('txid')}) IN (
-         SELECT wallet_id, txid FROM tx_search_idx WHERE ${search.sql}
+         SELECT wallet_id, txid FROM tx_search_idx
+          WHERE ${wallets}${search.sql}
        )`
     )
-    params.push(...search.params)
+    params.push(...scope, ...search.params)
   }
 
   // A row with metadata but no chain data yet is an orphan: the user
@@ -290,6 +300,11 @@ function amountDigits(search: string): string | undefined {
   return search.replace(/[.,]/g, '').replace(/^0+(?=[1-9])/, '')
 }
 
+interface SearchClause extends WhereClause {
+  /** True when no index can answer it. */
+  scans: boolean
+}
+
 /**
  * The rows of `tx_search_idx` matching a search string.
  *
@@ -299,7 +314,7 @@ function amountDigits(search: string): string | undefined {
  * number. Identifiers stay out of the short search, because one or two
  * characters match nearly every txid and address there is.
  */
-function buildSearch(search: string): WhereClause {
+function buildSearch(search: string): SearchClause {
   const digits = amountDigits(search)
   const parts: string[] = []
   const params: EdgeSqlValue[] = []
@@ -336,6 +351,8 @@ function buildSearch(search: string): WhereClause {
     }
   }
 
+  // Any part that is not a full-text match has to look at the text itself:
+  const scans = parts.length > 0
   if (terms.length > 0) {
     parts.push(
       `rowid IN (
@@ -344,7 +361,7 @@ function buildSearch(search: string): WhereClause {
     )
     params.push(terms.join(' OR '))
   }
-  return { sql: `(${parts.join(' OR ')})`, params }
+  return { sql: `(${parts.join(' OR ')})`, params, scans }
 }
 
 /**
