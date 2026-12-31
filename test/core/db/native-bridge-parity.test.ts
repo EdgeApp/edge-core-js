@@ -130,4 +130,43 @@ describe('native bridge parity', function () {
 
     expect(java).deep.equals(jni)
   })
+
+  it('every JNI symbol takes and returns what Java declares', function () {
+    /** How the JNI spells each Java type these methods use. */
+    const jniTypes: { [java: string]: string } = {
+      'byte[]': 'jbyteArray',
+      int: 'jint',
+      void: 'void'
+    }
+    const split = (args: string): string[] =>
+      args
+        .split(',')
+        .map(arg => arg.trim())
+        .filter(arg => arg !== '')
+
+    /** Each method's return type and arguments, as `type name`. */
+    const java = new Map<string, string[]>()
+    for (const [, type, name, args] of javaText.matchAll(
+      /private native ([\w[\]]+) (\w+)\(([^)]*)\)/g
+    )) {
+      const types = split(args).map(arg => {
+        const [type, name] = arg.split(/\s+/)
+        return `${jniTypes[type] ?? `unknown ${type}`} ${name}`
+      })
+      java.set(name, [jniTypes[type] ?? `unknown ${type}`, ...types])
+    }
+
+    const jni = new Map<string, string[]>()
+    for (const [, type, name, args] of jniText.matchAll(
+      /JNIEXPORT (\w+) JNICALL\s+Java_app_edge_reactnative_core_EdgeNative_(\w+)\(([^)]*)\)/g
+    )) {
+      // Every one starts with the environment and the object:
+      jni.set(name, [type, ...split(args).slice(2)])
+    }
+
+    expect(java.size).greaterThan(5)
+    for (const [name, signature] of java) {
+      expect(jni.get(name), name).deep.equals(signature)
+    }
+  })
 })
