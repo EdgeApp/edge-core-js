@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- changed: Closing a context waits up to 5 seconds for login changes it has already sent. Afterwards, only a login that is still being created is saved.
 - fixed: Overlapping changes to a login are merged into the newest stored login.
 
 ## 2.56.1 (2027-01-01)

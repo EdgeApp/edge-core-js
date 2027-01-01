@@ -36,7 +36,7 @@ import {
   getEmptyStash,
   getStashById
 } from './login-selectors'
-import { LoginStash, updateStash } from './login-stash'
+import { LoginStash, runLoginChange, updateStash } from './login-stash'
 import { LoginKit, LoginTree, SessionKey } from './login-types'
 import { getStashOtp } from './otp'
 import {
@@ -719,6 +719,14 @@ export async function applyKit(
   sessionKey: SessionKey,
   kit: LoginKit
 ): Promise<LoginStash> {
+  return await runLoginChange(ai, () => applyKitInner(ai, sessionKey, kit))
+}
+
+async function applyKitInner(
+  ai: ApiInput,
+  sessionKey: SessionKey,
+  kit: LoginKit
+): Promise<LoginStash> {
   const { serverMethod = 'POST', serverPath } = kit
 
   const { stashTree } = getStashById(ai, kit.loginId)
@@ -849,10 +857,12 @@ export async function applyKits(
   sessionKey: SessionKey,
   kits: Array<LoginKit | undefined>
 ): Promise<void> {
-  for (const kit of kits) {
-    if (kit == null) continue
-    await applyKit(ai, sessionKey, kit)
-  }
+  await runLoginChange(ai, async () => {
+    for (const kit of kits) {
+      if (kit == null) continue
+      await applyKit(ai, sessionKey, kit)
+    }
+  })
 }
 
 /**

@@ -22,7 +22,8 @@ export interface RootOutput {
 // Props passed to the root pixie:
 export interface RootProps extends ReduxProps<RootState, Dispatch> {
   readonly apiSigner?: EdgeApiSigner
-  readonly close: () => void
+  /** Stops everything, and waits for logins to finish saving. */
+  readonly close: () => Promise<void>
 
   /**
    * The newest login state. An account's `state` stops updating
@@ -31,6 +32,8 @@ export interface RootProps extends ReduxProps<RootState, Dispatch> {
    */
   readonly getLogin: () => LoginState
 
+  /** True once we can no longer save logins. */
+  readonly isClosed: () => boolean
   readonly io: EdgeIo
   readonly log: EdgeLog
   readonly logBackend: LogBackend

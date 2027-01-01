@@ -11,7 +11,7 @@ import { makeKeysKit } from './keys'
 import { loginFetch } from './login-fetch'
 import { makeSecretKit } from './login-secret'
 import { hashUsername } from './login-selectors'
-import { LoginStash, saveStash } from './login-stash'
+import { checkOpen, LoginStash, runLoginChange, saveStash } from './login-stash'
 import { LoginKit, LoginTree, SessionKey } from './login-types'
 import { makeUsernameKit } from './login-username'
 import { makePasswordKit } from './password'
@@ -144,11 +144,14 @@ export async function createLogin(
   // For crash errors:
   ai.props.log.breadcrumb('createLogin', {})
 
-  const { kit, sessionKey } = await makeCreateKit(ai, undefined, '', opts)
-  const request = { challengeId, data: kit.server }
-  await loginFetch(ai, 'POST', kit.serverPath, request)
+  return await runLoginChange(ai, async () => {
+    const { kit, sessionKey } = await makeCreateKit(ai, undefined, '', opts)
+    checkOpen(ai)
+    const request = { challengeId, data: kit.server }
+    await loginFetch(ai, 'POST', kit.serverPath, request)
 
-  kit.stash.lastLogin = now
-  await saveStash(ai, kit.stash as LoginStash)
-  return sessionKey
+    kit.stash.lastLogin = now
+    await saveStash(ai, kit.stash as LoginStash)
+    return sessionKey
+  })
 }

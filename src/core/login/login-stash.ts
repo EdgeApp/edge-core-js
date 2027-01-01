@@ -78,6 +78,12 @@ export interface LoginStash {
 }
 
 /**
+ * Extra copies of login files, which nothing loads. `saveStash` puts a new
+ * login here if its file belongs to the next context.
+ */
+const UNREAD_FOLDER = 'loginsUnread'
+
+/**
  * Reads all login stashes from disk.
  */
 export async function loadStashes(
@@ -125,6 +131,63 @@ function queueStashTask<T>(
   return out
 }
 
+/** Tests override this to run quickly. */
+export const closeConfig = {
+  /** How long a closing context waits for the server. */
+  waitMs: 5000
+}
+
+// Changes we have sent to the server, but not finished yet:
+const loginChanges = new WeakMap<EdgeIo, Set<Promise<unknown>>>()
+
+/**
+ * Runs a change that a closing context should wait for.
+ */
+export async function runLoginChange<T>(
+  ai: ApiInput,
+  change: () => Promise<T>
+): Promise<T> {
+  const { io } = ai.props
+  const running = loginChanges.get(io) ?? new Set()
+  loginChanges.set(io, running)
+
+  const out = change()
+  running.add(out)
+  return await out.finally(() => running.delete(out))
+}
+
+/**
+ * Waits for any changes that are still running, but not forever.
+ */
+export async function finishLoginChanges(io: EdgeIo): Promise<void> {
+  const running = loginChanges.get(io)
+  if (running == null || running.size === 0) return
+
+  // More changes can start while we wait:
+  async function waitForChanges(): Promise<void> {
+    const changes = [...(loginChanges.get(io) ?? [])]
+    if (changes.length === 0) return
+    await Promise.all(changes.map(change => change.catch(() => {})))
+    await waitForChanges()
+  }
+
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    waitForChanges(),
+    new Promise(resolve => {
+      timeout = setTimeout(resolve, closeConfig.waitMs)
+    })
+  ])
+  if (timeout != null) clearTimeout(timeout)
+}
+
+/**
+ * Waits for any writes that have already started.
+ */
+export async function finishStashWrites(io: EdgeIo): Promise<void> {
+  await Promise.all(stashQueues.get(io)?.values() ?? [])
+}
+
 /**
  * Removes any login stash that may be stored for the given username.
  */
@@ -135,12 +198,20 @@ export async function removeStash(
   const { dispatch, io } = ai.props
 
   await queueStashTask(ai, loginId, async () => {
+    checkOpen(ai)
     const paths = await io.disklet.list('logins').then(justFiles)
     for (const path of paths) {
       try {
         const stash = asLoginStash(JSON.parse(await io.disklet.getText(path)))
         if (verifyData(stash.loginId, loginId)) await io.disklet.delete(path)
       } catch (error: unknown) {}
+    }
+
+    // Remove any extra copies:
+    const prefix = `${UNREAD_FOLDER}/${base58.stringify(loginId)}-`
+    const copies = await io.disklet.list(UNREAD_FOLDER).then(justFiles)
+    for (const path of copies) {
+      if (path.startsWith(prefix)) await io.disklet.delete(path)
     }
 
     dispatch({
@@ -151,13 +222,23 @@ export async function removeStash(
 }
 
 /**
- * Saves a new login.
+ * Another context may be using the login files once this one has closed.
+ */
+export function checkOpen(ai: ApiInput): void {
+  if (ai.props.isClosed()) {
+    throw new Error('Cannot save a login after closing the context')
+  }
+}
+
+/**
+ * Saves a new login, even if the context has closed in the meantime.
  * To change a login that is already stored, use `updateStash`.
  */
 export async function saveStash(
   ai: ApiInput,
   stashTree: LoginStash
 ): Promise<void> {
+  const { io } = ai.props
   const { loginId } = stashTree
 
   await queueStashTask(ai, loginId, async () => {
@@ -165,10 +246,25 @@ export async function saveStash(
     const stored = ai.props
       .getLogin()
       .stashes.find(stash => verifyData(stash.loginId, loginId))
-    await writeStash(
-      ai,
-      stored == null ? stashTree : mergeCreatedStash(stored, stashTree)
-    )
+    if (!ai.props.isClosed()) {
+      await writeStash(
+        ai,
+        stored == null ? stashTree : mergeCreatedStash(stored, stashTree)
+      )
+      return
+    }
+
+    // If the next context has this login, leave its file alone:
+    const id = base58.stringify(loginId)
+    const files = await io.disklet.list(`logins/${id}.json`).then(justFiles)
+    if (files.length === 0) {
+      await writeStash(ai, stashTree)
+    } else {
+      await io.disklet.setText(
+        `${UNREAD_FOLDER}/${id}-${Date.now()}.json`,
+        JSON.stringify(wasLoginStash(stashTree))
+      )
+    }
   })
 }
 
@@ -193,6 +289,7 @@ export async function updateStash(
     )
     if (stashTree != null) {
       try {
+        checkOpen(ai)
         await writeStash(ai, stashTree)
       } catch (error: unknown) {
         onWriteError()

@@ -12,6 +12,7 @@ import {
 } from '../../../src/core/login/login-changes'
 import { getStashById } from '../../../src/core/login/login-selectors'
 import {
+  closeConfig,
   LoginStash,
   removeStash,
   updateStash
@@ -91,6 +92,10 @@ async function loginWithRecovery(device: TestDevice): Promise<EdgeAccount> {
 describe('stored login', function () {
   this.timeout(15000)
   afterEach(resetTestWorld)
+  const { waitMs } = closeConfig
+  afterEach(function () {
+    closeConfig.waitMs = waitMs
+  })
 
   it('keeps two wallets created at the same moment', async function () {
     const { account, device } = await setup()
@@ -890,6 +895,55 @@ describe('stored login', function () {
     expectNoRepeats(stash)
   })
 
+  it('a late creation leaves the next context alone', async function () {
+    const world = makeTestWorld()
+    const device = await world.makeDevice({ cleanDevice: true })
+    const opts = { username: newUsername, password: 'some password 1' }
+    closeConfig.waitMs = 20
+
+    const answer = holdAnswer('/v2/login/create')
+    const creation = device.context.createAccount(opts)
+    creation.catch(() => {})
+    await answer.arrived
+    const device2 = await restartDevice(world, device, {
+      cleanDevice: true
+    })
+    const account2 = await device2.context.loginWithPassword(
+      opts.username,
+      opts.password
+    )
+    await addWallet(account2, 1)
+    const [file] = await listLoginFiles(device2.disklet)
+    const before = await device2.disklet.getText(file)
+
+    answer.release()
+    await creation.catch(() => {})
+    expect(await listLoginFiles(device2.disklet)).deep.equals([file])
+    expect(await device2.disklet.getText(file)).equals(before)
+
+    // The login we did not store is still there as a copy:
+    const copies = await device2.disklet.list('loginsUnread')
+    expect(Object.keys(copies).length).equals(1)
+  })
+
+  it('does not create a login once the context is closed', async function () {
+    const world = makeTestWorld()
+    const device = await world.makeDevice({ cleanDevice: true })
+    closeConfig.waitMs = 0
+    const requests = watchRequests()
+    const creation = device.context.createAccount({
+      username: newUsername,
+      password: 'some password 1'
+    })
+    creation.catch(() => {})
+    await device.context.close()
+    await expectRejection(
+      creation,
+      'Error: Cannot save a login after closing the context'
+    )
+    expect(requests).not.includes('/v2/login/create')
+  })
+
   it('finishes every part of a change after logging out', async function () {
     const world = await setup()
     const { account, device } = world
@@ -907,6 +961,21 @@ describe('stored login', function () {
     expect(requests.length).greaterThan(1)
     expect(getStash(device).username).equals(newUsername)
     expect(getStash(device).wipChange).equals(undefined)
+  })
+
+  it('closing a context waits for every part of a change', async function () {
+    const { account, device } = await setup()
+    await account.deletePassword() // Makes this much faster
+    const answer = holdAnswer('/v2/login/username')
+    const change = account.changeUsername({ username: newUsername })
+    await answer.arrived
+    const closing = device.context.close()
+    answer.release()
+    await closing
+    await change
+    const stash = await readStash(device.disklet)
+    expect(stash.username).equals(newUsername)
+    expect(stash.wipChange).equals(undefined)
   })
 
   it('deletes the login from the server', async function () {
@@ -1092,5 +1161,174 @@ describe('stored login', function () {
     await snooze(20)
     disklet.setText = setText
     expect(requests).deep.equals([])
+  })
+
+  it('closing a context waits for changes that start meanwhile', async function () {
+    const world = await setup()
+    const { device } = world
+    const answer = holdAnswer('/v2/login/keys')
+    const first = applyWallet(device, 1)
+    await answer.arrived
+    const closing = device.context.close()
+    const answer2 = holdAnswer('/v2/login/keys')
+    const second = applyWallet(device, 2)
+    await answer2.arrived
+    answer.release()
+    await first
+    await snooze(20)
+    answer2.release()
+    await second
+    await closing
+    expect((await readStash(device.disklet)).wipChange).equals(undefined)
+  })
+
+  it('a closed context leaves the file alone', async function () {
+    const world = await setup()
+    const { db, device } = world
+    touchServer(db)
+    const sync = holdAnswer('/v2/login')
+    const syncing = syncLogin(device.ai, rootKey)
+    await sync.arrived
+
+    // The next context uses the same files:
+    const device2 = await restartDevice(world, device)
+    const account2 = await device2.context.loginWithPIN(username, pin)
+    const id = await addWallet(account2, 1)
+    const before = await readStash(device2.disklet)
+
+    sync.release()
+    await expectRejection(
+      syncing,
+      'Error: Cannot save a login after closing the context'
+    )
+    expect(await readStash(device2.disklet)).deep.equals(before)
+    expect(listKeys(device2)).includes(id)
+  })
+
+  it('closing a context finishes saving', async function () {
+    const { device } = await setup()
+    const { ai, context, disklet } = device
+    const { disklet: innerDisklet } = ai.props.io
+    const { setText } = innerDisklet
+    let finish: () => void = () => {}
+    const waiting = new Promise<void>(resolve => {
+      finish = resolve
+    })
+    let started = false
+    innerDisklet.setText = async (path, text) => {
+      started = true
+      await waiting
+      await setText(path, text)
+    }
+
+    const saving = updateStash(ai, rootKey.loginId, stashTree =>
+      stashTree == null ? undefined : { ...stashTree, username: newUsername }
+    )
+    await waitUntil(() => started)
+    let closed = false
+    const closing = context.close().then(() => {
+      closed = true
+    })
+    await snooze(20)
+    expect(closed).equals(false)
+
+    finish()
+    await closing
+    expect((await readStash(disklet)).username).equals(newUsername)
+    await saving
+  })
+
+  it('closing a context waits for changes', async function () {
+    const world = await setup()
+    const { account, device } = world
+    await account.disableOtp()
+    const answer = holdAnswer('/v2/login/keys')
+    const creating = addWallet(account, 1)
+    await answer.arrived
+    const otpAnswer = holdAnswer('/v2/login/otp')
+    const enabling = account.enableOtp()
+    await otpAnswer.arrived
+    let closed = false
+    const closing = device.context.close().then(() => {
+      closed = true
+    })
+    await snooze(20)
+    expect(closed).equals(false)
+
+    answer.release()
+    otpAnswer.release()
+    await closing
+    await creating.catch(() => {})
+    await enabling.catch(() => {})
+    const stash = await readStash(device.disklet)
+    expect(stash.wipChange).equals(undefined)
+    expect(stash.otpKey).not.equals(undefined)
+
+    const { id } = makeKeyInfo('wallet:test', makeTestKeys(1))
+    const device2 = await restartDevice(world, device)
+    await device2.context.loginWithPIN(username, pin)
+    expect(listKeys(device2)).includes(id)
+  })
+
+  it('closing a context does not wait forever', async function () {
+    const world = await setup()
+    const { device } = world
+    const device1 = await world.makeDevice({ cleanDevice: true })
+    closeConfig.waitMs = 20
+
+    const answer = holdAnswer('/v2/login/keys')
+    const creating = applyWallet(device, 1)
+    await answer.arrived
+    const createAnswer = holdAnswer('/v2/login/create')
+    const newAccount = device1.context.createAccount({ pin })
+    newAccount.catch(() => {})
+    await createAnswer.arrived
+    await Promise.all([device.context.close(), device1.context.close()])
+
+    // The change stays unfinished on disk, so the next context settles it:
+    answer.release()
+    await expectRejection(creating)
+    expect((await readStash(device.disklet)).wipChange).not.equals(undefined)
+    const device2 = await restartDevice(world, device)
+    await device2.context.loginWithPIN(username, pin)
+    const { id } = makeKeyInfo('wallet:test', makeTestKeys(1))
+    expect(listKeys(device2)).includes(id)
+    expect(getStash(device2).wipChange).equals(undefined)
+
+    // No other context has found the new login yet, so this one saves it:
+    createAnswer.release()
+    await newAccount.catch(() => {})
+    expect((await listLoginFiles(device1.disklet)).length).equals(1)
+  })
+
+  it('a closed context stays quiet', async function () {
+    const world = await setup()
+    const { account, db, device } = world
+    const { context } = device
+    const loginKey = await account.getLoginKey()
+    await account.logout()
+    touchServer(db)
+    const answer = holdAnswer('/v2/login')
+    const account2 = await context.loginWithKey(username, loginKey)
+    await answer.arrived
+    await account2.logout()
+    await context.close()
+
+    const errors: unknown[] = []
+    const onError = (error: unknown): void => {
+      errors.push(error)
+    }
+    process.on('unhandledRejection', onError)
+    answer.release()
+    await snooze(50)
+    process.off('unhandledRejection', onError)
+    expect(errors).deep.equals([])
+
+    // It leaves the files alone:
+    await expectRejection(
+      removeStash(device.ai, rootKey.loginId),
+      'Error: Cannot save a login after closing the context'
+    )
+    expect((await listLoginFiles(device.disklet)).length).equals(1)
   })
 })

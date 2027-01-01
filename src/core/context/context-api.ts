@@ -102,7 +102,7 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
     clientId,
 
     async close(): Promise<void> {
-      ai.props.close()
+      await ai.props.close()
     },
 
     $internalStuff,
