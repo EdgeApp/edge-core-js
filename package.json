@@ -12,7 +12,7 @@
   "homepage": "https://edge.app",
   "repository": {
     "type": "git",
-    "url": "git@github.com:EdgeApp/edge-core-js.git"
+    "url": "git+https://github.com/EdgeApp/edge-core-js.git"
   },
   "license": "SEE LICENSE IN LICENSE",
   "author": "Airbitz, Inc.",
@@ -70,9 +70,14 @@
     "prepare.dev": "EDGE_MODE=development npm-run-all clean -p build.*",
     "prepare": "husky install && npm-run-all clean -p build.*",
     "start": "webpack serve",
-    "test": "node -r sucrase/register --test Masonfile.test.ts && mocha",
+    "test": "npm run test.mason && mocha \"test/**/*.test.ts\"",
+    "test.mason": "node -r sucrase/register --test Masonfile.test.ts",
     "types": "tsc",
-    "verify": "npm-run-all lint types prepare test"
+    "verify": "npm-run-all -c -l -p \"verify.*\"",
+    "verify.checks": "npm-run-all -c lint types prepare test.mason",
+    "verify.test-account-cache": "mocha test/core/account/account-cache.test.ts test/core/currency/wallet/engine-scheduler.test.ts",
+    "verify.test-rest": "mocha --ignore test/core/account/account-cache.test.ts --ignore test/core/currency/wallet/engine-scheduler.test.ts --ignore test/core/currency/wallet/wallet-cache.test.ts \"test/**/*.test.ts\"",
+    "verify.test-wallet-cache": "mocha test/core/currency/wallet/wallet-cache.test.ts"
   },
   "lint-staged": {
     "*.{js,jsx,ts,tsx}": "eslint"
@@ -137,7 +142,7 @@
     "husky": "^7.0.0",
     "lint-staged": "^10.2.11",
     "mocha": "^10.6.0",
-    "npm-run-all": "^4.1.5",
+    "npm-run-all2": "^7.0.2",
     "prettier": "^3.0.3",
     "process": "^0.11.10",
     "rimraf": "^3.0.2",

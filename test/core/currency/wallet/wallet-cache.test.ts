@@ -23,6 +23,7 @@ import {
   fakePluginTestConfig
 } from '../../../fake/fake-currency-plugin'
 import { fakeUser } from '../../../fake/fake-user'
+import { logoutToEditCache } from '../../../fake/logout-to-edit-cache'
 
 const contextOptions = { apiKey: '', appId: '', deviceDescription: 'iphone12' }
 const quiet = { onLog() {} }
@@ -719,14 +720,12 @@ describe('wallet cache', function () {
     this.timeout(15000)
     const { context, walletId } = await makeCachedWorld()
 
-    // Corrupt the cache file after the saver has settled:
+    // Corrupt the cache file after logout:
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
-    await account.waitForCurrencyWallet(walletId)
-    await snooze(SAVE_WAIT_MS)
+    const localDisklet = await logoutToEditCache(account)
     for (const path of ACCOUNT_CACHE_FILES) {
-      await account.localDisklet.setText(path, '{ "version": 99 }')
+      await localDisklet.setText(path, '{ "version": 99 }')
     }
-    await account.logout()
 
     // A corrupt file means the cold path runs:
     const { gate, release } = createEngineGate()

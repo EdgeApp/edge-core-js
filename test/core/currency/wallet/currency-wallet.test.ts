@@ -9,6 +9,7 @@ import {
   EdgeAssetAction,
   EdgeContext,
   EdgeCurrencyConfig,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyWallet,
   EdgeMetadata,
   EdgeToken,
@@ -18,6 +19,7 @@ import {
   makeFakeEdgeWorld
 } from '../../../../src/index'
 import { expectRejection } from '../../../expect-rejection'
+import { fakePluginTestConfig } from '../../../fake/fake-currency-plugin'
 import { moreTxs, walletTxs } from '../../../fake/fake-transactions'
 import { fakeUser } from '../../../fake/fake-user'
 
@@ -52,6 +54,10 @@ async function makeFakeCurrencyWallet(
 }
 
 describe('currency wallets', function () {
+  afterEach(function () {
+    fakePluginTestConfig.onEngineCallbacks = undefined
+  })
+
   it('can be created', async function () {
     const { account, wallet } = await makeFakeCurrencyWallet()
     expect(wallet.name).equals('Fake Wallet')
@@ -129,7 +135,11 @@ describe('currency wallets', function () {
   })
 
   it('triggers callbacks', async function () {
-    const log = makeAssertLog()
+    const log = makeAssertLog({ timeout: 10000 })
+    const engineCallbacks = new Map<string, EdgeCurrencyEngineCallbacks>()
+    fakePluginTestConfig.onEngineCallbacks = (walletId, callbacks) => {
+      engineCallbacks.set(walletId, callbacks)
+    }
     const { wallet, config } = await makeFakeCurrencyWallet()
 
     // Subscribe to the wallet:
@@ -221,11 +231,38 @@ describe('currency wallets', function () {
     await config.changeUserSettings({ txs: { d: { nativeAmount: '200' } } })
     await log.waitFor(1).assert('new d')
 
-    // Changes should be batched due to throttling:
-    await config.changeUserSettings({ txs: { e: { nativeAmount: '200' } } })
-    await config.changeUserSettings({ txs: { f: { nativeAmount: '200' } } })
-    await config.changeUserSettings({ txs: { g: { nativeAmount: '200' } } })
-    await log.waitFor(1).assert('new e f g')
+    // Changes should be batched due to throttling. The throttle reads the
+    // clock on each call, so hold it still while the engine sends them all.
+    // Otherwise, a slow machine could spread them past the throttle time:
+    const callbacks = engineCallbacks.get(wallet.id)
+    if (callbacks == null) throw new Error('No engine callbacks')
+    const [oldTx] = await wallet.getTransactions({ tokenId: null })
+    const txids = ['e', 'f', 'g', 'h', 'i', 'j']
+    const batches: string[][] = []
+    await new Promise<void>(resolve => {
+      wallet.on('newTransactions', txs => {
+        batches.push(txs.map(tx => tx.txid))
+        if (batches.flat().length >= txids.length) resolve()
+      })
+      const realNow = Date.now
+      const now = realNow()
+      Date.now = () => now
+      try {
+        for (const txid of txids) {
+          callbacks.onTransactions([
+            { isNew: true, transaction: { ...oldTx, txid } }
+          ])
+        }
+      } finally {
+        Date.now = realNow
+      }
+    })
+    expect(batches.flat()).deep.equals(txids)
+
+    // The first one can arrive alone, if the throttle time is already over.
+    // The rest must arrive together:
+    const lastBatch = batches[batches.length - 1]
+    expect(lastBatch.length).at.least(txids.length - 1)
   })
 
   it('handles token balances', async function () {
