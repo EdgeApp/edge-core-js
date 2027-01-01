@@ -20,6 +20,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 class EdgeNative {
+  private static final int FETCH_TIMEOUT_MS = 60000;
+
   private final Disklet mDisklet;
   private final ExecutorService mPool = Executors.newCachedThreadPool();
 
@@ -126,6 +128,10 @@ class EdgeNative {
       connection.setDoInput(true);
       connection.setUseCaches(false);
 
+      // The default is to wait forever. Match the 60 seconds iOS allows:
+      connection.setConnectTimeout(FETCH_TIMEOUT_MS);
+      connection.setReadTimeout(FETCH_TIMEOUT_MS);
+
       // HTTPS needs help:
       if (connection instanceof HttpsURLConnection) {
         HttpsURLConnection httpsConnection = (HttpsURLConnection) connection;
@@ -159,8 +165,9 @@ class EdgeNative {
       connection.connect();
 
       // Read the response status:
+      int status = connection.getResponseCode();
       JSONObject response = new JSONObject();
-      response.put("status", connection.getResponseCode());
+      response.put("status", status);
 
       // Read the response headers:
       JSONObject responseHeaders = new JSONObject();
@@ -175,7 +182,7 @@ class EdgeNative {
 
       // Read the response body:
       StreamStringReader responseBody = new StreamStringReader();
-      responseBody.read(connection.getInputStream(), responseHeaders.optInt("Content-Length"));
+      responseBody.readResponse(connection);
       try {
         response.put("body", responseBody.getUtf8());
         response.put("bodyIsBase64", false);

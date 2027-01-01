@@ -167,15 +167,9 @@ class EdgeNative {
       out["headers"] = headers
 
       // Read the response body:
-      if let bodyData = data {
-        if let body = String(bytes: bodyData, encoding: .utf8) {
-          out["body"] = body
-          out["bodyIsBase64"] = false
-        } else {
-          out["body"] = bodyData.base64EncodedString()
-          out["bodyIsBase64"] = true
-        }
-      }
+      let body = ResponseBody(data)
+      out["body"] = body.text
+      out["bodyIsBase64"] = body.isBase64
 
       promise.resolve(out)
     }

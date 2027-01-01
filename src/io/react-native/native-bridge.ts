@@ -1,3 +1,20 @@
+import { asBoolean, asNumber, asObject, asString, Cleaner } from 'cleaners'
+
+export interface NativeFetchResponse {
+  status: number
+  headers: { [name: string]: string }
+  body: string
+  bodyIsBase64: boolean
+}
+
+/** Checks the reply the Java or Swift `fetch` sends over the bridge. */
+export const asNativeFetchResponse: Cleaner<NativeFetchResponse> = asObject({
+  status: asNumber,
+  headers: asObject(asString),
+  body: asString,
+  bodyIsBase64: asBoolean
+})
+
 interface NativeMethods {
   diskletDelete: (path: string) => Promise<void>
   diskletGetData: (path: string) => Promise<string> // base64
@@ -12,12 +29,7 @@ interface NativeMethods {
     headers: { [name: string]: string },
     body?: string,
     bodyIsBase64?: boolean
-  ) => Promise<{
-    status: number
-    headers: { [name: string]: string }
-    body: string
-    bodyIsBase64: boolean
-  }>
+  ) => Promise<NativeFetchResponse>
 
   randomBytes: (size: number) => Promise<string> // base64
 

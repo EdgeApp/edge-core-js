@@ -2,9 +2,11 @@ package app.edge.reactnative.core;
 
 import android.util.Base64;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -18,6 +20,21 @@ class StreamStringReader extends ByteArrayOutputStream {
     while ((size = in.read(data)) > 0) {
       write(data, 0, size);
     }
+  }
+
+  /**
+   * Reads the body of an HTTP reply, whatever its status.
+   *
+   * <p>For a status of 400 or above, `getInputStream` throws, and the body is on `getErrorStream`
+   * instead, which is null when the server sent no body.
+   */
+  public void readResponse(@NonNull HttpURLConnection connection) throws IOException {
+    @Nullable
+    InputStream in =
+        connection.getResponseCode() >= 400
+            ? connection.getErrorStream()
+            : connection.getInputStream();
+    if (in != null) read(in, connection.getContentLength());
   }
 
   public @NonNull String getUtf8() throws CharacterCodingException {
