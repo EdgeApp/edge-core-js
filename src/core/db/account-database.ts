@@ -22,12 +22,15 @@ import {
   RATE_SCHEMA
 } from './rate-cache'
 import {
+  deleteRescuedEdits,
   deleteSavedEdits,
+  loadRescuedEdits,
   makeSavedEdits,
   openSavedEdits,
   SavedEdits,
   SavedEditsProblem,
-  SavedEditsStore
+  SavedEditsStore,
+  saveRescuedEdits
 } from './saved-edits'
 import { restoreTxsAside } from './tx-aside'
 
@@ -540,8 +543,8 @@ export async function openAccountDatabase(
   opts: OpenAccountDatabaseOptions = {}
 ): Promise<EdgeAccountDatabase> {
   let openError: unknown
-  const salvage: Salvage = { rescued: [], warnings: [] }
   const store = savedEditsStore(io, accountWalletInfo)
+  const salvage: Salvage = { rescued: [], store, warnings: [] }
   const savedEdits = await openSavedEdits(store)
   // Without a driver there is no file to come back to:
   const ownSavedEdits = io.makeSqlDriver == null ? undefined : savedEdits
@@ -628,6 +631,8 @@ async function describeUnsavedRows(
 interface Salvage {
   /** Metadata edits that never reached the sync repo. */
   rescued: DirtyTxMeta[]
+  /** Keeps the edits while no database of the account's own has them. */
+  store: SavedEditsStore
   warnings: string[]
 }
 
@@ -644,17 +649,48 @@ async function openAccountFile(
 
   // Metadata edits that never reached the sync repo exist only in this file,
   // so whatever is still readable follows the user into the new one:
-  const { warnings } = salvage
+  const { store, warnings } = salvage
+  // An earlier login can have deleted a damaged file and made no new one. If
+  // the device will not read what it left, a new file without that could only
+  // fill up with older metadata, so it has to wait:
+  let isKept = false
+  let unreadError: Error | undefined
+  try {
+    const { rows, damage } = await loadRescuedEdits(store)
+    salvage.rescued = rows
+    isKept = rows.length > 0 || damage != null
+    if (damage != null) {
+      warnings.push(`cannot read the rescued metadata: ${String(damage)}`)
+    }
+  } catch (error: unknown) {
+    unreadError = new Error(
+      `Cannot read the rescued metadata: ${String(error)}`
+    )
+  }
+
+  /** The account's own file has the rows now, so the copy can go. */
+  async function dropCopy(database: EdgeAccountDatabase): Promise<void> {
+    if (!isKept) return
+    await deleteRescuedEdits(store).catch((error: unknown) => {
+      database.openWarnings.push(
+        `cannot delete the rescued metadata: ${String(error)}`
+      )
+    })
+  }
+
   let salvageError: Error | undefined
   try {
     const database = await openPreparedFile(io, name, key, {
       knownDamaged: await hasDamageMark(io, name),
+      rescued: salvage.rescued,
+      rescuedError: unreadError,
       savedEdits,
       async onError(driver, error) {
         if (!isDamagedDatabaseError(error)) return
         try {
           const { rows, lost } = await salvageDirtyTxMetaRows(driver)
-          salvage.rescued = rows
+          // The rows in the file are the newer ones:
+          salvage.rescued = [...salvage.rescued, ...rows]
           if (lost != null) {
             warnings.push(`cannot rescue all the metadata: ${String(lost)}`)
           }
@@ -665,11 +701,14 @@ async function openAccountFile(
         }
       }
     })
+    database.openWarnings.unshift(...warnings)
+    await dropCopy(database)
     return markDamage(io, name, database)
   } catch (error: unknown) {
     if (deleteSqlDatabase == null || !isDamagedDatabaseError(error)) throw error
     // The edits may be readable another time, so the file waits for that:
     if (salvageError != null) throw salvageError
+    if (unreadError != null) throw unreadError
     // Some of these may have to wait for the list past the end of this login.
     // Until then this file is the only one sure to keep them:
     if (
@@ -683,6 +722,10 @@ async function openAccountFile(
       `recreating a damaged database, with ${salvage.rescued.length} metadata ` +
         `edits rescued: ${String(error)}`
     )
+    if (salvage.rescued.length > 0) {
+      await saveRescuedEdits(store, salvage.rescued)
+      isKept = true
+    }
     await deleteSqlDatabase(name)
     // The new file is good either way, but a mark that stays costs the next
     // login another rebuild:
@@ -695,6 +738,7 @@ async function openAccountFile(
       savedEdits
     })
     database.openWarnings.unshift(...warnings)
+    await dropCopy(database)
     return markDamage(io, name, database)
   }
 }
@@ -774,6 +818,8 @@ async function openPreparedFile(
     onError?: (driver: EdgeSqlDriver, error: unknown) => Promise<void>
     /** Metadata to start the database with. */
     rescued?: DirtyTxMeta[]
+    /** Why there can be more of it, which keeps a new database from starting. */
+    rescuedError?: Error
     /** Metadata that may be newer than the unsaved rows in the file. */
     savedEdits: SavedEdits
   }
@@ -793,7 +839,7 @@ async function openPreparedFile(
     // This is also what proves the key was right: the codec only reports a
     // bad key when something reads a page, so an open on its own has not
     // established anything yet.
-    await prepareDatabase(driver, opts.rescued)
+    await prepareDatabase(driver, opts.rescued, opts.rescuedError)
     const reindexed = await reindexStale(driver)
     const defaultIsoFiat = await readDefaultIsoFiat(driver)
     const notifier = makeChangeNotifier()

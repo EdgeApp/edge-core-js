@@ -148,15 +148,18 @@ async function readLastMetaRow(driver: EdgeSqlDriver): Promise<number> {
 export async function prepareDatabase(
   driver: EdgeSqlDriver,
   /** Unsaved metadata from a file this one replaces. */
-  rescued: DirtyTxMeta[] = []
+  rescued: DirtyTxMeta[] = [],
+  /** Why some of that is missing. Thrown if this is a new file. */
+  rescuedError?: Error
 ): Promise<EdgePrepareResult> {
   const version = await readSchemaVersion(driver)
   if (version === SCHEMA_VERSION) return 'reused'
 
   const fresh = version === 0 && (await countSchemaObjects(driver)) === 0
-  const carried = fresh
-    ? rescued
-    : [...rescued, ...(await readDirtyTxMetaRows(driver))]
+  if (fresh && rescuedError != null) throw rescuedError
+  // A file that has a schema started out with the rescued rows, if there were
+  // any, and may have saved them since:
+  const carried = fresh ? rescued : await readDirtyTxMetaRows(driver)
 
   await driver.batch([
     ...(fresh ? [] : await dropAllStatements(driver)),

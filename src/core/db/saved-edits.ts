@@ -22,6 +22,7 @@ import { uniqueStrings } from '../currency/wallet/enabled-tokens'
 import { listAssetFields } from '../currency/wallet/metadata'
 import { encryptDisklet } from '../storage/encrypt-disklet'
 import { EdgeSqlDriver, EdgeSqlStatement, makeSerializer } from './db-driver'
+import { DirtyTxMeta } from './db-open'
 import {
   asEditsHolder,
   asTxMetaEdits,
@@ -181,6 +182,12 @@ const pendingPath = ({ path }: SavedEditsStore): string =>
 const failuresPath = ({ path }: SavedEditsStore): string =>
   path.replace(/\.json$/, '.failures.json')
 
+const rescuedPath = ({ path }: SavedEditsStore): string =>
+  path.replace(/\.json$/, '.rescued.json')
+
+const rescuedFailuresPath = ({ path }: SavedEditsStore): string =>
+  path.replace(/\.json$/, '.rescuedFailures.json')
+
 /**
  * Reads one of the files, if it is there. Rejects if the device will not say.
  *
@@ -256,13 +263,70 @@ async function saveFile(
   await encryptDisklet(io, dataKey, disklet).setText(path, JSON.stringify(data))
 }
 
+const asRescuedEdits = asJSON(
+  asArray(asObject({ wallet_id: asString, txid: asString, doc: asString }))
+)
+
+/**
+ * Keeps the unsaved rows of a damaged database until a new one has them, since
+ * the app can stop, or the device run out of space, in between.
+ */
+export async function saveRescuedEdits(
+  store: SavedEditsStore,
+  rows: DirtyTxMeta[]
+): Promise<void> {
+  await saveFile(store, rescuedPath(store), rows)
+}
+
+/**
+ * Reads the rows that an earlier login rescued and no database has yet.
+ *
+ * Rejects while the device will not read them. Once that has gone on for
+ * `savedEditsConfig.maxFailures` logins in a row, they count as damaged.
+ */
+export async function loadRescuedEdits(
+  store: SavedEditsStore
+): Promise<{ rows: DirtyTxMeta[]; damage?: unknown }> {
+  const { disklet } = store
+  const path = rescuedFailuresPath(store)
+  const asCount = asMaybe(asJSON(asNumber), 0)
+  const failures = asCount(await disklet.getText(path).catch(() => '0'))
+  try {
+    const { data: rows = [], damage } = await loadFile(
+      store,
+      rescuedPath(store),
+      asRescuedEdits
+    )
+    if (failures > 0) await disklet.delete(path).catch(() => undefined)
+    return { rows, damage }
+  } catch (error: unknown) {
+    if (failures + 1 >= savedEditsConfig.maxFailures) {
+      return { rows: [], damage: error }
+    }
+    await disklet.setText(path, String(failures + 1)).catch(() => undefined)
+    throw error
+  }
+}
+
+export async function deleteRescuedEdits(
+  store: SavedEditsStore
+): Promise<void> {
+  const { disklet } = store
+  await disklet.delete(rescuedPath(store))
+  await disklet.delete(rescuedFailuresPath(store))
+}
+
 /** Forgets the list along with its account. */
 export async function deleteSavedEdits(store: SavedEditsStore): Promise<void> {
   const { disklet, path } = store
   await Promise.all(
-    [path, pendingPath(store), failuresPath(store)].map(
-      async path => await disklet.delete(path)
-    )
+    [
+      path,
+      pendingPath(store),
+      failuresPath(store),
+      rescuedPath(store),
+      rescuedFailuresPath(store)
+    ].map(async path => await disklet.delete(path))
   )
 }
 

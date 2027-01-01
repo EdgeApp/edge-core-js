@@ -755,6 +755,62 @@ describe('account database open policy', function () {
       { txid: 'unsaved' }
     ])
     await next.close()
+
+    // The damaged file is gone, and so is the temporary one, but not the edit.
+    // While the device will not read it, the account's own file has to wait:
+    const rescuedPath = `savedEdits/${name}.rescued.json`
+    expect(await io.disklet.getText(rescuedPath)).not.includes('unsaved')
+    io.makeSqlDriver = makeSqlDriver
+    const { disklet } = io
+    const readTxids = async (io: EdgeInternalIo): Promise<unknown[]> => {
+      const database = await openAccountDatabase(io, walletInfo)
+      const out = await database.driver.query('SELECT txid FROM tx_meta')
+      await database.close()
+      return [database.storage, ...out]
+    }
+    const check = (path: string): void => {
+      if (path === rescuedPath) throw new Error('EIO')
+    }
+    const unread: EdgeInternalIo = {
+      ...io,
+      disklet: {
+        ...disklet,
+        async getData(path) {
+          check(path)
+          return await disklet.getData(path)
+        },
+        async getText(path) {
+          check(path)
+          return await disklet.getText(path)
+        }
+      }
+    }
+    expect(await readTxids(unread)).deep.equals(['temporary'])
+    const copy = await disklet.getText(rescuedPath)
+    for (let i = 0; i < 2; ++i) {
+      expect(await readTxids(io)).deep.equals(['file', { txid: 'unsaved' }])
+      expect(await disklet.list(rescuedPath)).deep.equals({})
+    }
+
+    // A file that is there has the rows already, so it need not wait:
+    await disklet.setText(rescuedPath, copy)
+    expect(await readTxids(unread)).deep.equals(['file', { txid: 'unsaved' }])
+    expect(await disklet.getText(rescuedPath)).equals(copy)
+    expect(await readTxids(io)).deep.equals(['file', { txid: 'unsaved' }])
+
+    // It does not wait for good, nor for a copy that means nothing:
+    for (const [broken, text, waits] of [
+      [unread, copy, savedEditsConfig.maxFailures - 1],
+      [io, '{"torn', 0]
+    ] as const) {
+      await io.deleteSqlDatabase?.(name)
+      await disklet.setText(rescuedPath, text)
+      for (let i = 0; i < waits; ++i) {
+        expect(await readTxids(broken)).deep.equals(['temporary'])
+      }
+      expect(await readTxids(broken)).deep.equals(['file'])
+      expect(await disklet.list('savedEdits')).deep.equals({})
+    }
   })
 
   it('knows damage from other failures', function () {
@@ -790,6 +846,7 @@ describe('account database handle', function () {
     const drivers: EdgeSqlDriver[] = []
     const closed: EdgeSqlDriver[] = []
     const io: any = {
+      disklet: makeMemoryDisklet({ '/logins/user.json': '{}' }),
       async makeSqlDriver() {
         await gate
         const driver = makeMemorySqlDriver()
