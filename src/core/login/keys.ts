@@ -27,7 +27,12 @@ import {
   createStorageKeys,
   wasEdgeStorageKeys
 } from './storage-keys'
-import { DecryptBox, decryptKeyBox, UnlistedKeyBox } from './stored-keys'
+import {
+  DecryptBox,
+  decryptKeyBox,
+  getBoxId,
+  UnlistedKeyBox
+} from './stored-keys'
 
 /**
  * Returns the first keyInfo with a matching type.
@@ -290,7 +295,9 @@ export function decryptAllWalletInfos(
   sessionKey: SessionKey,
   legacyWalletInfos: EdgeWalletInfo[],
   walletStates: EdgeWalletStates,
-  decryptBox?: DecryptBox
+  decryptBox?: DecryptBox,
+  onUnlisted?: (box: UnlistedKeyBox) => void,
+  onSkip?: (error: unknown) => void
 ): EdgeWalletInfoFull[] {
   // Maps from walletId's to appId's:
   const dates = new Map<string, Date>()
@@ -323,7 +330,13 @@ export function decryptAllWalletInfos(
     loginKey: Uint8Array
   ): void {
     // Add our own walletInfos:
-    const keyInfos = decryptListedKeys(stash, loginKey, decryptBox, addDate)
+    const keyInfos = decryptListedKeys(
+      stash,
+      loginKey,
+      decryptBox,
+      addDate,
+      onSkip
+    )
     for (const id of keyInfos.keys()) addAppId(id, stash.appId)
     logins.push({ keyInfos, loginKey, stash })
 
@@ -336,12 +349,19 @@ export function decryptAllWalletInfos(
   getAllWalletInfosLoop(stash, sessionKey.loginKey)
 
   // Add the unlisted keys last, once we know all the listed ones:
-  addUnlistedKeys(logins, legacyWalletInfos, decryptBox, (id, box, stash) => {
-    addDate(id, box.created)
-    if (appIdMap.get(id)?.includes(stash.appId) !== true) {
-      addAppId(id, stash.appId)
-    }
-  })
+  addUnlistedKeys(
+    logins,
+    legacyWalletInfos,
+    decryptBox,
+    (id, box, stash) => {
+      onUnlisted?.(box)
+      addDate(id, box.created)
+      if (appIdMap.get(id)?.includes(stash.appId) !== true) {
+        addAppId(id, stash.appId)
+      }
+    },
+    onSkip
+  )
   // This needs to be in the same order as the check in `addUnlistedKeys`:
   for (const { keyInfos } of logins) {
     walletInfos.push(...[...keyInfos.values()].map(fixWalletInfo))
@@ -367,6 +387,30 @@ export function decryptAllWalletInfos(
       ...info
     }
   })
+}
+
+/**
+ * Finds the unlisted boxes that decrypt, and that agree with the other keys
+ * in the login. Listing any other box would stop the login from loading.
+ * @param onSkip Receives the reason for each key that does not fit.
+ * @returns The ids of the boxes.
+ */
+export function findUsableBoxes(
+  stashTree: LoginStash,
+  sessionKey: SessionKey,
+  onSkip: (error: unknown) => void
+): Set<string> {
+  const out = new Set<string>()
+  decryptAllWalletInfos(
+    stashTree,
+    sessionKey,
+    [],
+    {},
+    undefined,
+    box => out.add(getBoxId(box)),
+    onSkip
+  )
+  return out
 }
 
 /**

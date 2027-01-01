@@ -22,6 +22,7 @@ import {
   updateStash
 } from '../../../src/core/login/login-stash'
 import { SessionKey } from '../../../src/core/login/login-types'
+import { sendKeysConfig } from '../../../src/core/login/stored-keys'
 import { ApiInput } from '../../../src/core/root-pixie'
 import {
   EdgeAccount,
@@ -321,6 +322,13 @@ export async function changeStash(
     if (stash == null) throw new Error('No login')
     return { ...stash, ...changes }
   })
+}
+
+const defaultSendKeys = { ...sendKeysConfig }
+
+/** Call this after each test that changes `sendKeysConfig`. */
+export function resetSendKeys(): void {
+  Object.assign(sendKeysConfig, defaultSendKeys)
 }
 
 /** Records the login-server routes that receive requests. */

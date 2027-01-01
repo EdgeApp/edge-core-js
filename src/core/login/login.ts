@@ -5,7 +5,10 @@
 import { asBoolean } from 'cleaners'
 import { base64 } from 'rfc4648'
 
-import { asLoginPayload } from '../../types/server-cleaners'
+import {
+  asLoginPayload,
+  wasCreateKeysPayload
+} from '../../types/server-cleaners'
 import { LoginPayload, LoginRequestBody } from '../../types/server-types'
 import {
   asMaybeOtpError,
@@ -18,6 +21,7 @@ import { verifyData } from '../../util/crypto/verify'
 import { utf8 } from '../../util/encoding'
 import { softCat } from '../../util/util'
 import { ApiInput } from '../root-pixie'
+import { findUsableBoxes } from './keys'
 import {
   coversWipChange,
   endKit,
@@ -41,14 +45,17 @@ import { LoginKit, LoginTree, SessionKey } from './login-types'
 import { getStashOtp } from './otp'
 import {
   addKeyBoxes,
+  findDueBoxes,
   findStoredChild,
+  getBoxId,
   mergeCreatedStash,
   mergeKeyBoxes,
   renameStash,
   setChildrenAside,
   setFieldsAside,
   setOtpKeyAside,
-  setWipKeysAside
+  setWipKeysAside,
+  UnlistedKeyBox
 } from './stored-keys'
 
 /**
@@ -922,9 +929,18 @@ export async function applyKits(
 }
 
 /**
- * Refreshes a login with data from the server.
+ * Refreshes a login with data from the server, and then sends any stored
+ * keys the server does not list. Sending can fail without failing the sync.
  */
 export async function syncLogin(
+  ai: ApiInput,
+  sessionKey: SessionKey
+): Promise<void> {
+  await fetchLoginChanges(ai, sessionKey)
+  await sendUnlistedKeys(ai, sessionKey)
+}
+
+async function fetchLoginChanges(
   ai: ApiInput,
   sessionKey: SessionKey
 ): Promise<void> {
@@ -961,6 +977,112 @@ export async function syncLogin(
     async () => sessionKey.loginKey,
     true
   )
+}
+
+/**
+ * Sends any stored keys that the server has left out of its list.
+ * This covers the session's own login and the ones below it.
+ */
+async function sendUnlistedKeys(
+  ai: ApiInput,
+  sessionKey: SessionKey
+): Promise<void> {
+  const { log } = ai.props
+  const now = new Date()
+
+  // Find the logins that have something to send:
+  const loginIds: Uint8Array[] = []
+  function findLogins(stash: LoginStash): void {
+    if (findDueBoxes(stash, now).length > 0) loginIds.push(stash.loginId)
+    for (const child of stash.children ?? []) findLogins(child)
+  }
+  const stashTree = findStashTree(
+    ai.props.getLogin().stashes,
+    sessionKey.loginId
+  )
+  if (stashTree == null) return
+  findLogins(getChildStash(stashTree, sessionKey.loginId))
+
+  for (const loginId of loginIds) {
+    await sendLoginKeys(ai, stashTree.loginId, sessionKey, loginId).catch(
+      (error: unknown) => {
+        // The sync itself is fine, and we will try this again later:
+        log.warn(`Could not send unlisted keys: ${String(error)}`)
+      }
+    )
+  }
+}
+
+/**
+ * Sends unlisted keys for a single login.
+ */
+async function sendLoginKeys(
+  ai: ApiInput,
+  rootLoginId: Uint8Array,
+  sessionKey: SessionKey,
+  loginId: Uint8Array
+): Promise<void> {
+  const { log } = ai.props
+  const { deviceDescription } = ai.props.getLogin().deviceInfo
+
+  // Mark the boxes first, so nothing else sends them at the same time:
+  let boxes: UnlistedKeyBox[] = []
+  const stashTree = await updateStash(ai, rootLoginId, storedTree => {
+    const stash = findLogin(storedTree, loginId)
+    if (storedTree == null || stash == null) return
+
+    // Another sync may have marked these while we were waiting:
+    const now = new Date()
+    boxes = findDueBoxes(stash, now)
+    if (boxes.length === 0) return
+    return updateUnlistedBoxes(storedTree, loginId, boxes, box => ({
+      ...box,
+      attempts: box.attempts + 1,
+      lastAttempt: now
+    }))
+  })
+  if (stashTree == null) return
+
+  // Boxes that do not fit stay here, and we check them again later:
+  const usable = findUsableBoxes(stashTree, sessionKey, error =>
+    log.warn(`Skipping a key that does not fit: ${String(error)}`)
+  )
+  boxes = boxes.filter(box => usable.has(getBoxId(box)))
+  if (boxes.length === 0) return
+
+  const childKey = decryptChildKey(stashTree, sessionKey, loginId)
+  const request = makeAuthJson(stashTree, childKey)
+  if (deviceDescription != null) request.deviceDescription = deviceDescription
+  request.data = wasCreateKeysPayload({
+    allowExisting: true,
+    keyBoxes: boxes,
+    newSyncKeys: []
+  })
+  await loginFetch(ai, 'POST', '/v2/login/keys', request)
+
+  // The boxes stay unlisted until the server lists them:
+  await updateStash(ai, rootLoginId, storedTree => {
+    if (findLogin(storedTree, loginId) == null || storedTree == null) return
+    return updateUnlistedBoxes(storedTree, loginId, boxes, box => ({
+      ...box,
+      accepted: box.accepted + 1
+    }))
+  })
+}
+
+function updateUnlistedBoxes(
+  stashTree: LoginStash,
+  loginId: Uint8Array,
+  boxes: UnlistedKeyBox[],
+  update: (box: UnlistedKeyBox) => UnlistedKeyBox
+): LoginStash {
+  const ids = new Set(boxes.map(getBoxId))
+  return updateLogin(stashTree, loginId, stash => ({
+    ...stash,
+    unlistedKeyBoxes: stash.unlistedKeyBoxes?.map(box =>
+      ids.has(getBoxId(box)) ? update(box) : box
+    )
+  }))
 }
 
 /**

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: Send stored keys the login server does not list.
 - changed: Keep keys that leave a login in a separate part of its file.
 - changed: Merge the login server's key list with the stored one instead of replacing it.
 - changed: Closing a context waits up to 5 seconds for login changes it has already sent. Afterwards, only a login that is still being created is saved.

@@ -24,6 +24,13 @@ import { asEdgeWalletInfo } from './login-types'
 export interface UnlistedKeyBox extends EdgeKeyBox {
   /** When the server's answer first left this out. */
   since: Date
+
+  /** How many times we have sent this, or found that it does not fit. */
+  attempts: number
+  lastAttempt?: Date
+
+  /** How many times the server has accepted this. */
+  accepted: number
 }
 
 /** The parts of a login that hold a single key. */
@@ -60,12 +67,38 @@ export interface AsideOtpKey {
   since: Date
 }
 
+/**
+ * Limits for sending unlisted keys. Tests override these to run quickly.
+ */
+export const sendKeysConfig = {
+  /**
+   * How long a key must be unlisted before we send it.
+   * This gives the server's next answer a chance to list it.
+   */
+  firstWaitMs: 30 * 1000,
+
+  /** The time between attempts. The last one repeats. */
+  waitsMs: [1, 4, 16, 64, 256, 24 * 60].map(minutes => minutes * 60 * 1000),
+
+  /**
+   * Stop once the server has accepted a key this many times,
+   * since it may never list some keys.
+   */
+  maxAccepted: 5,
+
+  /** The most keys to put in one request. */
+  maxBoxes: 50
+}
+
 export const asUnlistedKeyBox: Cleaner<UnlistedKeyBox> = asObject({
   created: asOptional(asDate),
   data_base64: asBase64,
   encryptionType: asNumber,
   iv_hex: asBase16,
-  since: asDate
+  since: asDate,
+  attempts: asNumber,
+  lastAttempt: asOptional(asDate),
+  accepted: asNumber
 })
 
 export const asAsideBox: Cleaner<AsideBox> = asObject({
@@ -209,7 +242,7 @@ function unlistKeyBoxes(
   const listedIds = new Set(listed.map(getBoxId))
   return addKeyBoxes(
     addKeyBoxes([], unlisted),
-    stored.map(box => ({ ...box, since: now }))
+    stored.map(box => ({ ...box, since: now, attempts: 0, accepted: 0 }))
   ).filter(box => !listedIds.has(getBoxId(box)))
 }
 
@@ -296,6 +329,33 @@ function canMergeKeys(old: EdgeWalletInfo, info: EdgeWalletInfo): boolean {
       key => old.keys[key] == null || old.keys[key] === info.keys[key]
     )
   )
+}
+
+/**
+ * Picks the unlisted boxes it is time to send, up to the limit.
+ */
+export function findDueBoxes(stash: LoginStash, now: Date): UnlistedKeyBox[] {
+  const { firstWaitMs, maxAccepted, maxBoxes, waitsMs } = sendKeysConfig
+
+  const due = (stash.unlistedKeyBoxes ?? []).filter(box => {
+    const { accepted, attempts, lastAttempt, since } = box
+    if (accepted >= maxAccepted) return false
+
+    const [start, waitMs] =
+      lastAttempt == null
+        ? [since, firstWaitMs]
+        : [lastAttempt, waitsMs[Math.min(attempts, waitsMs.length) - 1]]
+    const elapsedMs = now.valueOf() - start.valueOf()
+
+    // If the clock has moved backwards, the wait could take forever:
+    return elapsedMs < 0 || elapsedMs >= waitMs
+  })
+
+  // The ones we haven't tried yet go first:
+  return [
+    ...due.filter(box => box.attempts === 0),
+    ...due.filter(box => box.attempts > 0)
+  ].slice(0, maxBoxes)
 }
 
 /**

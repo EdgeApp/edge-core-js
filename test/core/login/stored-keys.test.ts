@@ -6,6 +6,7 @@ import { ensureAccountExists } from '../../../src/core/account/account-init'
 import {
   decryptAllWalletInfos,
   decryptKeyInfos,
+  findUsableBoxes,
   makeAccountType,
   makeKeyInfo
 } from '../../../src/core/login/keys'
@@ -31,6 +32,7 @@ import {
   mergeKeyBoxes,
   mergeOlderStash,
   mergeReceivedStash,
+  sendKeysConfig,
   setWipKeysAside
 } from '../../../src/core/login/stored-keys'
 import { EdgeAccount, EdgeWalletInfo } from '../../../src/index'
@@ -58,6 +60,7 @@ import {
   makeUsedDevice,
   newUsername,
   readStash,
+  resetSendKeys,
   resetTestWorld,
   restartDevice,
   rootKey,
@@ -140,6 +143,7 @@ async function edgeLogin(
 describe('stored keys', function () {
   this.timeout(15000)
   afterEach(resetTestWorld)
+  afterEach(resetSendKeys)
 
   it('keeps a key the server does not list', async function () {
     const { box, device, id } = await setupUnlisted()
@@ -389,6 +393,7 @@ describe('stored keys', function () {
     const makeBoxes = (...ids: number[]): EdgeKeyBox[] => ids.map(makePlainBox)
     const now = new Date(1000)
     const since = new Date(500)
+    const extra = { accepted: 0, attempts: 0 }
     const loginAuthBox = makeBoxes(0)[0]
 
     // A stripped login keeps everything but the name:
@@ -424,21 +429,29 @@ describe('stored keys', function () {
       makeStash(1, {
         keyBoxes: makeBoxes(1, 1, 3),
         loginAuthBox,
-        unlistedKeyBoxes: makeBoxes(4, 5).map(box => ({ ...box, since }))
+        unlistedKeyBoxes: makeBoxes(4, 5).map(box => ({
+          ...box,
+          ...extra,
+          since
+        }))
       }),
       makeStash(1, {
         children: [makeStash(2)],
         keyBoxes: makeBoxes(1, 2, 5),
         mnemonicBox: loginAuthBox,
-        unlistedKeyBoxes: makeBoxes(3, 4).map(box => ({ ...box, since: now }))
+        unlistedKeyBoxes: makeBoxes(3, 4).map(box => ({
+          ...box,
+          ...extra,
+          since: now
+        }))
       }),
       new Date(2000)
     )
     expect(merged.keyBoxes).deep.equals(makeBoxes(1, 3))
     expect(merged.unlistedKeyBoxes).deep.equals([
-      { ...makeBoxes(4)[0], since: now },
-      { ...makeBoxes(5)[0], since },
-      { ...makeBoxes(2)[0], since: new Date(2000) }
+      { ...makeBoxes(4)[0], ...extra, since: now },
+      { ...makeBoxes(5)[0], ...extra, since },
+      { ...makeBoxes(2)[0], ...extra, since: new Date(2000) }
     ])
     expect(merged.mnemonicBox).equals(loginAuthBox)
     expect(merged.asideChildren).deep.equals([makeStash(2)])
@@ -590,7 +603,9 @@ describe('stored keys', function () {
     const info = makeKeyInfo('wallet:test', makeTestKeys(9))
     const since = new Date()
     await changeStash(firstDevice, {
-      unlistedKeyBoxes: [{ ...makeBox(firstDevice, info), since }]
+      unlistedKeyBoxes: [
+        { ...makeBox(firstDevice, info), accepted: 0, attempts: 0, since }
+      ]
     })
     const text = await disklet.getText(path)
 
@@ -733,7 +748,7 @@ describe('stored keys', function () {
       keys: { ...info.keys, testKey: 'different' }
     })
     const since = new Date()
-    const extra = { since }
+    const extra = { accepted: 0, attempts: 0, since }
     const only = makeKeyInfo('wallet:test', makeTestKeys(4))
     const boxes = [
       // Conflicts with its own login, a child, a legacy key, and each other:
@@ -776,8 +791,8 @@ describe('stored keys', function () {
     const check = async (
       listed: EdgeKeyBox,
       unlisted: EdgeKeyBox
-    ): Promise<string | undefined> => {
-      const row = { ...unlisted, since: new Date() }
+    ): Promise<{ format?: string; usable: number }> => {
+      const row = { ...unlisted, accepted: 0, attempts: 0, since: new Date() }
       await changeStash(device, {
         keyBoxes: [listed],
         unlistedKeyBoxes: [row]
@@ -790,7 +805,7 @@ describe('stored keys', function () {
       expect(
         all.find(info => info.type === 'wallet:bitcoin')?.keys.format
       ).equals(format)
-      return format
+      return { format, usable: findUsableBoxes(stash, rootKey, () => {}).size }
     }
 
     // Each box can hold a part of the key:
@@ -800,15 +815,15 @@ describe('stored keys', function () {
         make('wallet:bitcoin', { bitcoinKey }),
         make('wallet:bitcoin', { format: 'bip49' })
       )
-    ).equals('bip49')
+    ).deep.equals({ format: 'bip49', usable: 1 })
 
-    // Listed keys win over a key with a different type:
+    // The server's list can't hold two types for the same key:
     expect(
       await check(
         make('wallet:bitcoin', { bitcoinKey, format: 'bip49' }),
         make('wallet:bitcoin-bip49', { bitcoinKey })
       )
-    ).equals('bip49')
+    ).deep.equals({ format: 'bip49', usable: 0 })
   })
 
   it('an unlisted key cannot stop a login', async function () {
@@ -817,7 +832,7 @@ describe('stored keys', function () {
     const info = makeKeyInfo('wallet:test', makeTestKeys(1))
     const make = (testKey: string | null, loginKey?: Uint8Array): EdgeKeyBox =>
       makeBox(device, { ...info, keys: { ...info.keys, testKey } }, loginKey)
-    const extra = { since: new Date() }
+    const extra = { accepted: 0, attempts: 0, since: new Date() }
 
     // A key can't go from something to nothing, but the opposite is fine:
     const boxes = { root: make('a'), child: make(null, childKey.loginKey) }
@@ -832,6 +847,7 @@ describe('stored keys', function () {
     const stash = getStash(device)
     const list = decryptAllWalletInfos(stash, rootKey, [], {})
     expect(list.find(({ id }) => id === info.id)?.keys.testKey).equals(null)
+    expect(findUsableBoxes(stash, rootKey, () => {}).size).equals(0)
   })
 
   it('merges an older file', function () {
@@ -880,7 +896,7 @@ describe('stored keys', function () {
     expect(out.syncToken).equals(undefined)
 
     // Everything else from the older one is still there:
-    const row = { since: now }
+    const row = { accepted: 0, attempts: 0, since: now }
     expect(out.unlistedKeyBoxes).deep.equals([{ ...makePlainBox(4), ...row }])
     expect(out.children?.[0].unlistedKeyBoxes).deep.equals([
       { ...makePlainBox(2), ...row }
@@ -1047,7 +1063,7 @@ describe('stored keys', function () {
       random(2) === 0 ? make() : undefined
     const box = (): EdgeKeyBox => makePlainBox(random(250))
     const now = new Date(1000)
-    const row = { since: now }
+    const row = { accepted: 0, attempts: 0, since: now }
 
     function makeTree(n: number, depth: number, wip: boolean): LoginStash {
       const children: LoginStash[] = []
@@ -1164,8 +1180,9 @@ describe('stored keys', function () {
       keyBoxes,
       loginId: rootKey.loginId,
       pendingVouchers: [],
-      unlistedKeyBoxes: unlisted.map(box => ({ ...box, since }))
+      unlistedKeyBoxes: unlisted.map(box => ({ ...box, ...extra, since }))
     })
+    const extra = { accepted: 0, attempts: 0 }
     const since = new Date(0)
     const now = new Date(1000)
 
@@ -1202,8 +1219,8 @@ describe('stored keys', function () {
       keptNew: true,
       keyBoxes: [a, d],
       unlistedKeyBoxes: [
-        { ...c, since },
-        { ...b, since: now }
+        { ...c, ...extra, since },
+        { ...b, ...extra, since: now }
       ]
     })
 
@@ -1495,7 +1512,7 @@ describe('stored keys', function () {
   it('describes unlisted keys like any other', async function () {
     const { device } = await setup()
     const childKey = getAppKey(device, childAppId)
-    const extra = { since: new Date() }
+    const extra = { accepted: 0, attempts: 0, since: new Date() }
     const makeDated = (
       n: number,
       time: number,
@@ -1699,6 +1716,8 @@ describe('stored keys', function () {
         device2 = await restartDevice(world, device)
         await edgeLogin(otherAccount, device2)
       }
+      const requests = watchRequests()
+      sendKeysConfig.firstWaitMs = 0
       for (let i = 0; i < 2; ++i) {
         touchServer(db)
         await syncLogin(device2.ai, rootKey)
@@ -1706,7 +1725,7 @@ describe('stored keys', function () {
       device2 = await restartDevice(world, device2)
       const account2 = await device2.context.loginWithPIN(username, pin)
 
-      // The keys are on disk, but not in use:
+      // The keys are on disk, but not in use, and not sent:
       const checkStash = async (): Promise<void> => {
         const stash = await readStash(device2.disklet)
         expect(stash.wipChange).equals(undefined)
@@ -1726,6 +1745,7 @@ describe('stored keys', function () {
       const { id: childId } = makeKeyInfo('wallet:test', makeTestKeys(2))
       expect(listKeys(device2)).not.includes(id)
       expect(listKeys(device2)).not.includes(childId)
+      expect(requests).not.includes('/v2/login/keys')
 
       // More changes leave them alone:
       await addWallet(account2, 3)
@@ -1986,7 +2006,13 @@ describe('stored keys', function () {
 
   it('a created login can have unlisted keys already', function () {
     const now = new Date(1000)
-    const row = { ...makePlainBox(1), since: now }
+    const row = {
+      ...makePlainBox(1),
+      accepted: 0,
+      attempts: 0,
+      lastAttempt: undefined,
+      since: now
+    }
     const out = mergeCreatedStash(
       makeStash(1, { unlistedKeyBoxes: [row] }),
       makeStash(1, { keyBoxes: [makePlainBox(1), makePlainBox(2)] })
@@ -2003,6 +2029,7 @@ describe('stored keys', function () {
     const last = Number(match?.[2] ?? first)
     if (!(first <= last)) throw new Error('Invalid LOGIN_TEST_SEEDS')
     this.timeout((last - first + 1) * 8000)
+    Object.assign(sendKeysConfig, { firstWaitMs: 0, waitsMs: [0] })
     for (let seed = first; seed <= last; ++seed) await runRandomEvents(seed)
   })
 })
