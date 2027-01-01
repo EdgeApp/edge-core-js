@@ -6,12 +6,13 @@ import { makeKeyInfo } from '../../../src/core/login/keys'
 import { syncLogin } from '../../../src/core/login/login'
 import { SessionKey } from '../../../src/core/login/login-types'
 import {
+  countLeftOutKeys,
   findDueBoxes,
   getBoxId,
   sendKeysConfig,
   UnlistedKeyBox
 } from '../../../src/core/login/stored-keys'
-import { EdgeKeyBox } from '../../../src/types/server-types'
+import { EdgeKeyBox, LoginPayload } from '../../../src/types/server-types'
 import { snooze } from '../../../src/util/snooze'
 import { fakeUser } from '../../fake/fake-user'
 import {
@@ -433,6 +434,83 @@ describe('send keys', function () {
     await syncLogin(device.ai, accounts[lastAccountId].sessionKey)
     expect(requests).not.includes(SEND)
     expect(getUnlisted(device)[0]).includes({ accepted: 0, attempts: 0 })
+  })
+
+  it('does not send a key the server leaves out', async function () {
+    const world = await setup()
+    const { device } = world
+    getDbLogin(world.db).leftOutKeyBoxes = world.boxes
+    const requests = watchRequests()
+    for (let i = 0; i < 3; ++i) await syncLogin(device.ai, rootKey)
+    expect(requests).not.includes(SEND)
+    expect(getStash(device).leftOutKeys).equals(1)
+    expect(getUnlisted(device).length).equals(1)
+
+    const device2 = await restartDevice(world, device)
+    await syncLogin(device2.ai, rootKey)
+    expect(requests).not.includes(SEND)
+    expect(listKeys(device2)).includes(world.ids[0])
+  })
+
+  it('counts each login on its own', async function () {
+    const world = await setup()
+    const { device } = world
+    const childKey = getAppKey(device, 'test-child')
+    getDbLogin(world.db, childKey.loginId).leftOutKeyBoxes = world.boxes
+    await syncLogin(device.ai, rootKey)
+    expect(getStash(device, childKey.loginId).leftOutKeys).equals(1)
+    expect(getStash(device).leftOutKeys).equals(undefined)
+    expect(countBoxes(world, world.boxes[0])).equals(1)
+  })
+
+  it('works without a count', function () {
+    const makeReply = (syncToken?: string, childToken?: string): LoginPayload =>
+      ({
+        children: [{ children: [], keyBoxes: [], syncToken: childToken }],
+        keyBoxes: [{}, {}],
+        syncToken
+      }) as any
+    expect(countLeftOutKeys(makeReply('date,5', 'date,2'))).equals(1)
+    expect(countLeftOutKeys(makeReply('date,4', 'date,2'))).equals(undefined)
+    expect(countLeftOutKeys(makeReply('date,1', 'date,2'))).equals(undefined)
+    expect(countLeftOutKeys(makeReply(undefined, 'date,2'))).equals(undefined)
+    expect(countLeftOutKeys(makeReply('date,9', undefined))).equals(undefined)
+    expect(countLeftOutKeys(makeReply('date,x', 'date,2'))).equals(undefined)
+    expect(countLeftOutKeys(makeReply('9', 'date,2'))).equals(undefined)
+  })
+
+  it('sends again once nothing is left out', async function () {
+    const world = await setup()
+    const { device } = world
+    const login = getDbLogin(world.db)
+    login.leftOutKeyBoxes = world.boxes
+    await syncLogin(device.ai, rootKey)
+    expect(countBoxes(world, world.boxes[0])).equals(0)
+
+    login.leftOutKeyBoxes = undefined
+    await syncLogin(device.ai, rootKey)
+    expect(getStash(device).leftOutKeys).equals(undefined)
+    expect(countBoxes(world, world.boxes[0])).equals(1)
+  })
+
+  it('repeats are not left out', async function () {
+    const world = await setup()
+    const { keyBoxes } = getDbLogin(world.db)
+    keyBoxes.push(keyBoxes[0])
+    await syncLogin(world.device.ai, rootKey)
+    expect(getStash(world.device).leftOutKeys).equals(undefined)
+    expect(countBoxes(world, world.boxes[0])).equals(1)
+  })
+
+  it('one key left out holds back the others', async function () {
+    const world = await setup({ count: 2 })
+    const { device } = world
+    getDbLogin(world.db).leftOutKeyBoxes = [world.boxes[0]]
+    const requests = watchRequests()
+    for (let i = 0; i < 3; ++i) await syncLogin(device.ai, rootKey)
+    expect(requests).not.includes(SEND)
+    expect(getUnlisted(device).length).equals(2)
+    expect(listKeys(device)).includes.members(world.ids)
   })
 
   it('a normal sync makes no extra requests', async function () {

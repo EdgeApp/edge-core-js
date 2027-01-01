@@ -10,7 +10,7 @@ import {
 import { base64 } from 'rfc4648'
 
 import { asBase16, asBase32, asBase64 } from '../../types/server-cleaners'
-import { EdgeBox, EdgeKeyBox } from '../../types/server-types'
+import { EdgeBox, EdgeKeyBox, LoginPayload } from '../../types/server-types'
 import { EdgeWalletInfo } from '../../types/types'
 import { compare } from '../../util/compare'
 import { decryptText } from '../../util/crypto/crypto'
@@ -332,10 +332,33 @@ function canMergeKeys(old: EdgeWalletInfo, info: EdgeWalletInfo): boolean {
 }
 
 /**
+ * Finds out how many keys the server has, but leaves out of its answer.
+ * The sync token ends with a count that includes those keys,
+ * the keys of any children, and any repeats.
+ * @returns `undefined` if there are none, or if there is no way to tell.
+ */
+export function countLeftOutKeys(loginReply: LoginPayload): number | undefined {
+  const { children = [], keyBoxes = [], syncToken } = loginReply
+
+  let out = readKeyCount(syncToken) - keyBoxes.length
+  for (const child of children) out -= readKeyCount(child.syncToken)
+  return out > 0 ? out : undefined
+}
+
+function readKeyCount(syncToken: string = ''): number {
+  const match = syncToken.match(/,(\d+)$/)
+  return match == null ? NaN : Number(match[1])
+}
+
+/**
  * Picks the unlisted boxes it is time to send, up to the limit.
  */
 export function findDueBoxes(stash: LoginStash, now: Date): UnlistedKeyBox[] {
   const { firstWaitMs, maxAccepted, maxBoxes, waitsMs } = sendKeysConfig
+
+  // If the server counts more keys than it lists, we can't tell which ones,
+  // so don't send any:
+  if (stash.leftOutKeys != null) return []
 
   const due = (stash.unlistedKeyBoxes ?? []).filter(box => {
     const { accepted, attempts, lastAttempt, since } = box
@@ -760,6 +783,7 @@ function mergeReceivedLogin(
     ),
     children,
     keyBoxes,
+    leftOutKeys: received.leftOutKeys ?? stored.leftOutKeys,
     mnemonicBox: received.mnemonicBox ?? stored.mnemonicBox,
     rootKeyBox: received.rootKeyBox ?? stored.rootKeyBox,
     syncKeyBox: received.syncKeyBox ?? stored.syncKeyBox,

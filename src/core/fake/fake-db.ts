@@ -3,6 +3,7 @@ import { base64 } from 'rfc4648'
 import { EdgeLoginDump, EdgeRepoDump } from '../../types/fake-types'
 import { wasLoginPayload } from '../../types/server-cleaners'
 import {
+  EdgeKeyBox,
   EdgeLobbyReply,
   EdgeLobbyRequest,
   LoginPayload
@@ -24,7 +25,10 @@ export interface DbLobby {
 /**
  * A login object stored in the fake database.
  */
-export type DbLogin = Omit<EdgeLoginDump, 'children'>
+export interface DbLogin extends Omit<EdgeLoginDump, 'children'> {
+  /** Keys the server counts in its sync token, but does not list. */
+  leftOutKeyBoxes?: EdgeKeyBox[]
+}
 
 /**
  * Emulates the Airbitz login server database.
@@ -119,7 +123,7 @@ function makeLoginPayloadInner(
     .map(child => makeLoginPayloadInner(db, child))
   const keyCount = children.reduce(
     (total, child) => total + child.keyCount,
-    login.keyBoxes.length
+    login.keyBoxes.length + (login.leftOutKeyBoxes?.length ?? 0)
   )
 
   const payload: LoginPayload = {

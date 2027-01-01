@@ -89,6 +89,9 @@ export interface LoginStash {
   /** Stored keys that are not in the server's list. */
   unlistedKeyBoxes?: UnlistedKeyBox[]
 
+  /** How many keys the server has, but leaves out of its list. */
+  leftOutKeys?: number
+
   /** Keys that are no longer part of the login. Nothing uses these. */
   asideBoxes?: AsideBox[]
 
@@ -510,6 +513,7 @@ export const asLoginStash: Cleaner<LoginStash> = asObject({
   syncKeyBox: asOptional(asEdgeBox),
   wipChange: asOptional(raw => asLoginStash(raw)),
   unlistedKeyBoxes: asOptional(asArray(asUnlistedKeyBox)),
+  leftOutKeys: asOptional(asNumber),
   asideBoxes: asOptional(asArray(asAsideBox)),
   asideChildren: asOptional(asArray(raw => asLoginStash(raw))),
   asideOtpKeys: asOptional(asArray(asAsideOtpKey))

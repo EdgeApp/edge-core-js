@@ -45,6 +45,7 @@ import { LoginKit, LoginTree, SessionKey } from './login-types'
 import { getStashOtp } from './otp'
 import {
   addKeyBoxes,
+  countLeftOutKeys,
   findDueBoxes,
   findStoredChild,
   getBoxId,
@@ -173,6 +174,7 @@ function applyLoginPayloadInner(
     passwordKeySnrp,
     pin2TextBox,
     keyBoxes: merged.keyBoxes,
+    leftOutKeys: countLeftOutKeys(loginReply),
     mnemonicBox: mnemonicBox ?? stored?.mnemonicBox,
     rootKeyBox: rootKeyBox ?? stored?.rootKeyBox,
     syncKeyBox: syncKeyBox ?? stored?.syncKeyBox,

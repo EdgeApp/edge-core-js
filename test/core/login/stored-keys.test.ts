@@ -1971,7 +1971,7 @@ describe('stored keys', function () {
       children: [makeStash(3, { loginAuthBox: makePlainBox(0) })]
     }
     const childStored = makeStash(1, {
-      children: [makeStash(3, { keyBoxes: [makePlainBox(3)] })],
+      children: [makeStash(3, { keyBoxes: [makePlainBox(3)], leftOutKeys: 1 })],
       syncToken: 'token'
     })
     for (const tree of [
@@ -1980,6 +1980,7 @@ describe('stored keys', function () {
     ]) {
       const out = mergeReceivedStash(tree, childStored, now)
       expect(out.children?.[0].unlistedKeyBoxes?.length).equals(1)
+      expect(out.children?.[0].leftOutKeys).equals(1)
       expect(out.syncToken).equals(undefined)
     }
 
