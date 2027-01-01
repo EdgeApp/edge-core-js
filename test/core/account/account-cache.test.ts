@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, it } from 'mocha'
 import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-saver'
 import { walletCacheLoaderHooks } from '../../../src/core/currency/wallet/wallet-cache-loader'
 import { openAccountDatabases } from '../../../src/core/db/account-database'
+import { EdgeSqlDriver } from '../../../src/core/db/db-driver'
 import { saveTokens } from '../../../src/core/db/fiat-materialize'
 import { saveTxs } from '../../../src/core/db/tx-writer'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
@@ -610,23 +611,27 @@ describe('write-path staleness', function () {
       account.activeWalletIds[0]
     )
     await snooze(SAVE_WAIT_MS)
-    const before = await readAccountCache(account)
 
     // Take away a table the next pass writes to, so its transaction
     // fails part-way through -- after the wallet row's own statement:
     const { driver } = await findTestDatabase(account)
     await driver.exec([{ sql: 'ALTER TABLE wallet_balance RENAME TO held' }])
-    await wallet.renameWallet('Never Written')
-    await account.currencyConfig.fakecoin.changeUserSettings({ balance: 777 })
-    await snooze(SAVE_WAIT_MS)
+    const readRows = async (): Promise<unknown> => [
+      await driver.query('SELECT wallet_id, name FROM wallet ORDER BY 1'),
+      await driver.query('SELECT * FROM held ORDER BY wallet_id, token_id')
+    ]
+    const before = await readRows()
+    const failed = watchFailedSaves(driver)
 
-    // Nothing of that pass landed, the rename included:
-    await driver.exec([{ sql: 'ALTER TABLE held RENAME TO wallet_balance' }])
-    const after = await readAccountCache(account)
-    expect(after.wallets[wallet.id].name).equals(before.wallets[wallet.id].name)
-    expect(after.wallets[wallet.id].balances).deep.equals(
-      before.wallets[wallet.id].balances
-    )
+    // Once the balance has failed, every later pass includes it, so the
+    // rename cannot land in a pass of its own:
+    await account.currencyConfig.fakecoin.changeUserSettings({ balance: 777 })
+    await pollUntil(() => failed('777'))
+    await wallet.renameWallet('Never Written')
+    await pollUntil(() => failed('Never Written'))
+
+    // Nothing of those passes landed, the rename included:
+    expect(await readRows()).deep.equals(before)
     await account.logout()
   })
 
@@ -647,9 +652,9 @@ describe('write-path staleness', function () {
     await snooze(SAVE_WAIT_MS)
     const { driver } = await findTestDatabase(account)
     const { fakecoin } = account.currencyConfig
+    const failed = watchFailedSaves(driver)
     const change = async (balance: number): Promise<void> => {
       await fakecoin.changeUserSettings({ balance })
-      await snooze(RACE_WAIT_MS)
     }
     const stored = async (): Promise<string | undefined> => {
       const rows = await driver.query<{ native_amount: string }>(
@@ -662,16 +667,21 @@ describe('write-path staleness', function () {
     // two saves, because its parts can land on either side of the throttle:
     await driver.exec([{ sql: 'ALTER TABLE wallet_balance RENAME TO held' }])
     await change(1)
+    await pollUntil(() => failed('1'))
     await driver.exec([{ sql: 'ALTER TABLE held RENAME TO wallet_balance' }])
     await change(3)
-    expect(await stored()).equals('3')
+    await pollUntilAsync(async () => (await stored()) === '3')
     expect(errors).deep.equals([])
 
     // Three are, and the log says so once:
     await driver.exec([{ sql: 'ALTER TABLE wallet_balance RENAME TO held' }])
-    for (const balance of [4, 5, 6, 7]) await change(balance)
+    for (const balance of [4, 5, 6, 7]) {
+      await change(balance)
+      await pollUntil(() => failed(String(balance)) || errors.length > 0)
+    }
     await driver.exec([{ sql: 'ALTER TABLE held RENAME TO wallet_balance' }])
     await change(8)
+    await snooze(SAVE_WAIT_MS)
     expect(await stored()).equals('3')
     expect(errors.length).equals(1)
     expect(errors[0]).includes('giving up after 3 failures')
@@ -1225,6 +1235,23 @@ describe('account boot from rows', function () {
 /** Returns a sorted copy, so order-insensitive comparisons read cleanly. */
 function sorted(list: string[]): string[] {
   return [...list].sort((a, b) => a.localeCompare(b))
+}
+
+/** Watches a database, and says whether a save holding a value has failed. */
+function watchFailedSaves(driver: EdgeSqlDriver): (value: string) => boolean {
+  const values = new Set<unknown>()
+  const { batch } = driver
+  driver.batch = async statements => {
+    try {
+      return await batch(statements)
+    } catch (error: unknown) {
+      for (const { params = [] } of statements) {
+        for (const param of params) values.add(param)
+      }
+      throw error
+    }
+  }
+  return value => values.has(value)
 }
 
 /** Polls until `condition` holds, or fails the test after ~5s. */

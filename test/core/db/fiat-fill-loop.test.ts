@@ -28,15 +28,17 @@ import { makeTx, waitFor } from './db-fixtures'
  * files, with a rate server that answers however each test says.
  */
 describe('fiat fill loop', function () {
-  this.timeout(15000)
+  this.timeout(60000)
 
   let path: string
   let requests: number
+  let requestTimes: number[]
   let reply: (body: any) => any
 
   beforeEach(function () {
     path = mkdtempSync(join(tmpdir(), 'edge-fill-'))
     requests = 0
+    requestTimes = []
     fiatFillConfig.interval = 20
     fiatFillConfig.maxInterval = 640
   })
@@ -61,6 +63,7 @@ describe('fiat fill loop', function () {
       async fetch(uri: string, opts: any): Promise<any> {
         if (!uri.includes('/v3/rates')) throw new Error('Offline')
         ++requests
+        requestTimes.push(Date.now())
         const body = await reply(JSON.parse(opts.body))
         return {
           ok: true,
@@ -160,13 +163,10 @@ describe('fiat fill loop', function () {
       txs: { a: { nativeAmount: '100' } }
     })
 
-    let fiat: number | undefined
-    for (let i = 0; i < 300 && fiat == null; ++i) {
+    await waitFor(async () => {
       const page = await account.transactions.queryTxs({})
-      fiat = page.transactions[0]?.fiatAmounts?.get(null)
-      await wait(10)
-    }
-    expect(fiat).is.a('number')
+      return page.transactions[0]?.fiatAmounts?.get(null) != null
+    }, 'the amount')
     await account.logout()
 
     const next = await login(context)
@@ -300,28 +300,29 @@ describe('fiat fill loop', function () {
 
     const { driver } = await findTestDatabase(account)
     const { query } = driver
-    let passes = 0
+    const passes: number[] = []
     driver.query = async (sql, params) => {
-      if (sql.includes('fiat_amount IS NULL')) ++passes
+      // The first thing a pass reads:
+      if (sql.includes("key = 'defaultIsoFiat'")) passes.push(Date.now())
       return await query(sql, params)
     }
-    await wait(1500)
-    // At a steady 20 ms this would be near seventy:
-    expect(passes).lessThan(20)
+    await waitFor(() => passes.length >= 6, 'six idle passes')
+    // Each wait is twice the one before, and a timer is never early:
+    expect(passes[5] - passes[4]).greaterThan(8 * fiatFillConfig.interval)
 
-    // By now the next pass is more than a second away:
+    // Puts the next pass an hour away, so only the transaction can bring it:
+    fiatFillConfig.interval = fiatFillConfig.maxInterval = 60 * 60 * 1000
+    const count = passes.length
+    await waitFor(() => passes.length > count, 'another pass')
+    await wait(50)
+    fiatFillConfig.interval = 20
     await account.currencyConfig.fakecoin.changeUserSettings({
       txs: { a: { nativeAmount: '100' } }
     })
-    const start = Date.now()
-    let fiat: number | undefined
-    while (fiat == null && Date.now() - start < 3000) {
+    await waitFor(async () => {
       const page = await account.transactions.queryTxs({})
-      fiat = page.transactions[0]?.fiatAmounts?.get(null)
-      await wait(10)
-    }
-    expect(fiat).is.a('number')
-    expect(Date.now() - start).lessThan(700)
+      return page.transactions[0]?.fiatAmounts?.get(null) != null
+    }, 'the amount')
     await account.logout()
   })
 
@@ -335,27 +336,26 @@ describe('fiat fill loop', function () {
     await account.currencyConfig.fakecoin.changeUserSettings({
       txs: { a: { nativeAmount: '100' } }
     })
-    await wait(1000)
+    await waitFor(() => requests >= 5, 'five requests')
 
-    // At a steady 20 ms this would be near fifty:
-    expect(requests).greaterThan(2)
-    expect(requests).lessThan(15)
-    expect(errors.length).equals(1)
+    // Each wait is twice the one before, and a timer is never early:
+    expect(requestTimes[4] - requestTimes[3]).greaterThan(
+      8 * fiatFillConfig.interval
+    )
     expect(warnings).deep.equals([])
+    expect(errors.length, errors.join()).equals(1)
 
     // A new cause is worth a line, and so is the end of the trouble:
     reply = () => {
       throw new Error('Server on fire')
     }
-    for (let i = 0; i < 300 && warnings.length < 1; ++i) await wait(10)
-    expect(warnings.length).equals(1)
+    await waitFor(() => warnings.length >= 1, 'the new cause')
     expect(warnings[0]).includes('Server on fire')
     reply = body => ({
       ...body,
       crypto: body.crypto.map((row: any) => ({ ...row, rate: 2 }))
     })
-    for (let i = 0; i < 300 && warnings.length < 2; ++i) await wait(10)
-    expect(warnings.length).equals(2)
+    await waitFor(() => warnings.length >= 2, 'the end of the trouble')
     expect(warnings[1]).matches(/working again after \d+ failures/)
     expect(errors.length).equals(1)
 
@@ -392,9 +392,10 @@ describe('fiat fill loop', function () {
   }
 
   it('backs off from a server that refuses part of a pass', async function () {
-    fiatFillConfig.interval = 300
     let accepted = 0
     reply = body => {
+      // After this pass the next one is an hour away:
+      fiatFillConfig.interval = fiatFillConfig.maxInterval = 60 * 60 * 1000
       // One batch in five gets through:
       if (requests % 5 !== 1) throw new Error('Too many requests')
       accepted += Number(body.crypto.length)
@@ -409,7 +410,7 @@ describe('fiat fill loop', function () {
     await account.transactions.changeLocalSettings({
       defaultIsoFiat: 'iso:USD'
     })
-    for (let i = 0; i < 300 && errors.length < 1; ++i) await wait(10)
+    await waitFor(() => errors.length >= 1, 'the error')
     await wait(200)
 
     // One pass of five batches, and not another at once for the progress:
@@ -435,30 +436,28 @@ describe('fiat fill loop', function () {
   })
 
   it('fills from the cache while it backs off from the server', async function () {
-    fiatFillConfig.interval = 50
-    fiatFillConfig.maxInterval = 60 * 1000
     reply = () => {
-      throw new Error('Server on fire')
+      if (requests < 3) throw new Error('Server on fire')
+      // After this failure the server is left alone for an hour:
+      fiatFillConfig.interval = fiatFillConfig.maxInterval = 60 * 60 * 1000
+      throw new Error('Server gone')
     }
-    const { context } = await setup()
+    const { context, warnings } = await setup()
     const account = await login(context)
     await account.transactions.changeLocalSettings({
       defaultIsoFiat: 'iso:USD'
     })
-    await addTxs(account, 1)
+    await addTxs(account, 2)
     const { changed, driver, rateDriver } = await findTestDatabase(account)
     if (rateDriver == null) throw new Error('No rate cache')
     changed([{ walletId: account.activeWalletIds[0], txid: 'old0' }])
-    for (let i = 0; i < 500; ++i) {
-      if (requests >= 5) break
-      await wait(10)
-    }
-    expect(requests).equals(5)
+    await waitFor(() => warnings.length >= 1, 'the last failure')
+    expect(requests).equals(3)
+    fiatFillConfig.interval = 20
 
-    // The next request is more than a second away. A rate that another account
-    // on this device fetched is there already:
+    // Another account on this device fetched the rate for one of the two:
     const [{ date }] = await driver.query<{ date: number }>(
-      'SELECT effective_date AS date FROM tx_asset_idx'
+      "SELECT effective_date AS date FROM tx_asset_idx WHERE txid = 'old0'"
     )
     await saveRates(rateDriver, [
       {
@@ -470,15 +469,20 @@ describe('fiat fill loop', function () {
       }
     ])
     changed([{ walletId: account.activeWalletIds[0], txid: 'old0' }])
-    await wait(700)
-    const page = await account.transactions.queryTxs({})
-    expect(page.transactions[0].fiatAmounts?.get(null)).is.a('number')
-    expect(requests).equals(5)
+    await waitFor(async () => {
+      const filled = await driver.query(
+        'SELECT txid FROM tx_asset_idx WHERE fiat_amount IS NOT NULL'
+      )
+      return filled.length > 0
+    }, 'the amount')
+    // The other one has to wait for the server:
+    await wait(200)
+    expect(requests).equals(3)
     await account.logout()
   })
 
   it('comes back soon for a change during a pass', async function () {
-    fiatFillConfig.interval = 1000
+    fiatFillConfig.interval = 1234
     fiatFillConfig.maxInterval = 60 * 1000
     let release = (): void => {}
     const gate = new Promise<void>(resolve => {
@@ -508,11 +512,21 @@ describe('fiat fill loop', function () {
     changed([{ walletId: account.activeWalletIds[0], txid: 'tx' }])
     await wait(500)
     expect(requests).equals(1)
-    release()
-    const start = Date.now()
-    await waitFor(() => requests === 2, 'the next pass')
+
+    const delays: unknown[] = []
+    const { setTimeout } = globalThis
+    globalThis.setTimeout = ((run: () => void, delay?: number) => {
+      delays.push(delay)
+      return setTimeout(run, delay)
+    }) as typeof setTimeout
+    try {
+      release()
+      await waitFor(() => requests === 2, 'the next pass')
+    } finally {
+      globalThis.setTimeout = setTimeout
+    }
     // An idle pass would have doubled the wait:
-    expect(Date.now() - start).lessThan(1700)
+    expect(delays.find(ms => ms === 1234 || ms === 2468)).equals(1234)
     await account.logout()
   })
 })

@@ -132,7 +132,8 @@ export async function waitFor(
   condition: () => boolean | Promise<boolean>,
   what: string = 'a test condition'
 ): Promise<void> {
-  for (let i = 0; i < 300; ++i) {
+  const end = Date.now() + 30000
+  while (Date.now() < end) {
     if (await condition()) return
     await new Promise(resolve => setTimeout(resolve, 10))
   }
