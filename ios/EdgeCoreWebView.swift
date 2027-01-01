@@ -82,6 +82,7 @@ class EdgeCoreWebView: RCTView, WKNavigationDelegate, WKScriptMessageHandler {
         .removeScriptMessageHandler(forName: "edgeCore")
       webView.removeFromSuperview()
       self.webView = nil
+      native.closeDatabases()
     }
   }
 
@@ -98,6 +99,7 @@ class EdgeCoreWebView: RCTView, WKNavigationDelegate, WKScriptMessageHandler {
 
   func webViewWebContentProcessDidTerminate(_: WKWebView) {
     // Reload if we run out of memory:
+    native.closeDatabases()
     visitPage()
   }
 

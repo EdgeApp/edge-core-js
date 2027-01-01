@@ -11,9 +11,13 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import org.json.JSONArray;
@@ -26,6 +30,15 @@ class EdgeNative {
   private final Disklet mDisklet;
   private final File mBase;
   private final ExecutorService mPool = Executors.newCachedThreadPool();
+
+  /** The databases the page has open. */
+  private final Set<Integer> mSqlHandles = new HashSet<>();
+
+  /** Every database call shares this, so none can run while the databases close. */
+  private final ReadWriteLock mSqlLock = new ReentrantReadWriteLock();
+
+  /** True once the page is gone. Guarded by `mSqlLock`. */
+  private boolean mSqlClosed = false;
 
   public EdgeNative(File base) {
     mDisklet = new Disklet(base);
@@ -44,12 +57,46 @@ class EdgeNative {
           @Override
           public void run() {
             try {
-              handleCall(name, new JSONArray(args), promise);
+              if (name.startsWith("sql")) handleSqlCall(name, new JSONArray(args), promise);
+              else handleCall(name, new JSONArray(args), promise);
             } catch (Throwable error) {
               promise.reject(error.getMessage());
             }
           }
         });
+  }
+
+  /**
+   * Closes what the page left open, and refuses any later call. A page that goes away takes the
+   * numbers of its databases with it, so nothing else can close them.
+   */
+  public void closeDatabases() {
+    mPool.execute(
+        new Runnable() {
+          @Override
+          public void run() {
+            mSqlLock.writeLock().lock();
+            try {
+              mSqlClosed = true;
+              for (int handle : mSqlHandles) sqlClose(handle);
+              mSqlHandles.clear();
+            } finally {
+              mSqlLock.writeLock().unlock();
+            }
+          }
+        });
+  }
+
+  private void handleSqlCall(
+      @NonNull String name, @NonNull JSONArray args, @NonNull PendingCall promise)
+      throws IOException, JSONException {
+    mSqlLock.readLock().lock();
+    try {
+      if (mSqlClosed) promise.reject("The page is gone");
+      else handleCall(name, args, promise);
+    } finally {
+      mSqlLock.readLock().unlock();
+    }
   }
 
   private void handleCall(
@@ -113,7 +160,11 @@ class EdgeNative {
       case "sqlOpen":
         {
           byte[] key = Base64.decode(args.getString(1), Base64.DEFAULT);
-          promise.resolve(sqlOpen(toUtf8(databasePath(args.getString(0))), key));
+          int handle = sqlOpen(toUtf8(databasePath(args.getString(0))), key);
+          synchronized (mSqlHandles) {
+            mSqlHandles.add(handle);
+          }
+          promise.resolve(handle);
         }
         break;
 
@@ -156,6 +207,9 @@ class EdgeNative {
 
       case "sqlClose":
         sqlClose(args.getInt(0));
+        synchronized (mSqlHandles) {
+          mSqlHandles.remove(args.getInt(0));
+        }
         promise.resolve(null);
         break;
 

@@ -5,6 +5,20 @@ class EdgeNative {
   /** Databases get their own thread, so a query never waits behind a file. */
   let sqlQueue = DispatchQueue(label: "app.edge.reactnative.core.sql")
 
+  /** The databases the page has open. Only `sqlQueue` may use this. */
+  var sqlHandles = Set<Int32>()
+
+  /**
+   * Closes what the page left open. A page that goes away takes the numbers of
+   * its databases with it, so nothing else can close them.
+   */
+  func closeDatabases() {
+    sqlQueue.async {
+      for handle in self.sqlHandles { edgeSqlClose(handle) }
+      self.sqlHandles.removeAll()
+    }
+  }
+
   /**
    * Handles a native method call on a separate worker thread.
    *
@@ -126,6 +140,7 @@ class EdgeNative {
       if handle < 0 {
         return promise.reject(takeError(&error, "Cannot open the database"))
       }
+      sqlHandles.insert(handle)
       return promise.resolve(Int(handle))
     }
 
@@ -186,6 +201,7 @@ class EdgeNative {
 
     if name == "sqlClose", let handle = args[0] as? Int {
       edgeSqlClose(Int32(handle))
+      sqlHandles.remove(Int32(handle))
       return promise.resolve(nil)
     }
 
