@@ -11,7 +11,7 @@ import { loginFetch } from './login-fetch'
 export async function fetchLoginMessages(
   ai: ApiInput
 ): Promise<EdgeLoginMessage[]> {
-  const { stashes } = ai.props.state.login
+  const { stashes } = ai.props.getLogin()
 
   const loginMap: { [loginId: string]: string } = {} // loginId -> username
   const loginIds: Uint8Array[] = []

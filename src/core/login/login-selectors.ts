@@ -23,20 +23,37 @@ export function getStashByUsername(
   ai: ApiInput,
   username: string
 ): LoginStash | undefined {
-  const { stashes } = ai.props.state.login
+  const { stashes } = ai.props.getLogin()
   for (const rootStash of stashes) {
     if (rootStash.username === username) return rootStash
   }
 }
 
+/**
+ * Finds the login with the given id, anywhere in the tree.
+ */
+export function findLogin(
+  stashTree: LoginStash | undefined,
+  loginId: Uint8Array
+): LoginStash | undefined {
+  if (stashTree == null) return
+  return searchTree(stashTree, stash => verifyData(stash.loginId, loginId))
+}
+
+/**
+ * Finds the account that contains the given login, at any depth.
+ */
+export function findStashTree(
+  stashes: LoginStash[],
+  loginId: Uint8Array
+): LoginStash | undefined {
+  return stashes.find(stashTree => findLogin(stashTree, loginId) != null)
+}
+
 export function getStashById(ai: ApiInput, loginId: Uint8Array): StashLeaf {
-  const { stashes } = ai.props.state.login
-  for (const rootStash of stashes) {
-    const stashTree = rootStash
-    const stash = searchTree(stashTree, stash =>
-      verifyData(stash.loginId, loginId)
-    )
-    if (stash != null) return { stashTree, stash }
+  const stashTree = findStashTree(ai.props.getLogin().stashes, loginId)
+  if (stashTree != null) {
+    return { stashTree, stash: getChildStash(stashTree, loginId) }
   }
   throw new Error(`Cannot find stash '${base64.stringify(loginId)}'`)
 }
@@ -45,9 +62,7 @@ export function getChildStash(
   stashTree: LoginStash,
   loginId: Uint8Array
 ): LoginStash {
-  const stash = searchTree(stashTree, stash =>
-    verifyData(stash.loginId, loginId)
-  )
+  const stash = findLogin(stashTree, loginId)
   if (stash != null) return stash
   throw new Error(`Cannot find child stash '${base64.stringify(loginId)}'`)
 }

@@ -22,11 +22,12 @@ import {
   asEdgeSnrp
 } from '../../types/server-cleaners'
 import { EdgeBox, EdgeKeyBox, EdgeSnrp } from '../../types/server-types'
-import { EdgeLog, EdgePendingVoucher } from '../../types/types'
+import { EdgeIo, EdgeLog, EdgePendingVoucher } from '../../types/types'
 import { verifyData } from '../../util/crypto/verify'
 import { base58 } from '../../util/encoding'
 import { ApiInput } from '../root-pixie'
 import { searchTree } from './login'
+import { mergeCreatedStash } from './stored-keys'
 
 /**
  * The login data we store on disk.
@@ -95,6 +96,35 @@ export async function loadStashes(
   return out
 }
 
+// The last pending write for each root login:
+const stashQueues = new WeakMap<EdgeIo, Map<string, Promise<void>>>()
+
+/**
+ * Runs a task once all the earlier tasks for the same root login are done.
+ * This way, each change to a login starts from the result of the last one.
+ */
+function queueStashTask<T>(
+  ai: ApiInput,
+  rootLoginId: Uint8Array,
+  task: () => Promise<T>
+): Promise<T> {
+  const { io } = ai.props
+  const queue = stashQueues.get(io) ?? new Map<string, Promise<void>>()
+  stashQueues.set(io, queue)
+
+  const id = base58.stringify(rootLoginId)
+  const previous = queue.get(id) ?? Promise.resolve()
+  const out = previous.then(task)
+
+  // Only the caller sees a failure. The next task still runs:
+  const done = (): void => {
+    if (queue.get(id) === tail) queue.delete(id)
+  }
+  const tail: Promise<void> = out.then(done, done)
+  queue.set(id, tail)
+  return out
+}
+
 /**
  * Removes any login stash that may be stored for the given username.
  */
@@ -104,27 +134,89 @@ export async function removeStash(
 ): Promise<void> {
   const { dispatch, io } = ai.props
 
-  const paths = await io.disklet.list('logins').then(justFiles)
-  for (const path of paths) {
-    try {
-      const stash = asLoginStash(JSON.parse(await io.disklet.getText(path)))
-      if (verifyData(stash.loginId, loginId)) await io.disklet.delete(path)
-    } catch (error: unknown) {}
-  }
+  await queueStashTask(ai, loginId, async () => {
+    const paths = await io.disklet.list('logins').then(justFiles)
+    for (const path of paths) {
+      try {
+        const stash = asLoginStash(JSON.parse(await io.disklet.getText(path)))
+        if (verifyData(stash.loginId, loginId)) await io.disklet.delete(path)
+      } catch (error: unknown) {}
+    }
 
-  dispatch({
-    type: 'LOGIN_STASH_DELETED',
-    payload: loginId
+    dispatch({
+      type: 'LOGIN_STASH_DELETED',
+      payload: loginId
+    })
   })
 }
 
 /**
- * Saves a login stash tree to disk.
+ * Saves a new login.
+ * To change a login that is already stored, use `updateStash`.
  */
 export async function saveStash(
   ai: ApiInput,
   stashTree: LoginStash
 ): Promise<void> {
+  const { loginId } = stashTree
+
+  await queueStashTask(ai, loginId, async () => {
+    // Another login may have already found this account on the server:
+    const stored = ai.props
+      .getLogin()
+      .stashes.find(stash => verifyData(stash.loginId, loginId))
+    await writeStash(
+      ai,
+      stored == null ? stashTree : mergeCreatedStash(stored, stashTree)
+    )
+  })
+}
+
+/**
+ * Changes a stored login.
+ * @param update Receives the newest stored login tree, if there is one,
+ * and returns the tree to store. Returning `undefined` changes nothing.
+ * @param onWriteError Runs if saving fails, before the next change starts.
+ * @returns The new tree, or `undefined` if nothing changed.
+ */
+export async function updateStash(
+  ai: ApiInput,
+  rootLoginId: Uint8Array,
+  update: (stashTree: LoginStash | undefined) => LoginStash | undefined,
+  onWriteError: () => void = () => {}
+): Promise<LoginStash | undefined> {
+  return await queueStashTask(ai, rootLoginId, async () => {
+    const stashTree = update(
+      ai.props
+        .getLogin()
+        .stashes.find(stashTree => verifyData(stashTree.loginId, rootLoginId))
+    )
+    if (stashTree != null) {
+      try {
+        await writeStash(ai, stashTree)
+      } catch (error: unknown) {
+        onWriteError()
+        throw error
+      }
+    }
+    return stashTree
+  })
+}
+
+/**
+ * Saves the date of a login that didn't need the server.
+ */
+export async function setLastLogin(
+  ai: ApiInput,
+  rootLoginId: Uint8Array,
+  lastLogin: Date
+): Promise<void> {
+  await updateStash(ai, rootLoginId, stashTree =>
+    stashTree == null ? undefined : { ...stashTree, lastLogin }
+  )
+}
+
+async function writeStash(ai: ApiInput, stashTree: LoginStash): Promise<void> {
   const { dispatch, io } = ai.props
   const { appId, loginId } = stashTree
 

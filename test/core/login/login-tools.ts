@@ -16,7 +16,11 @@ import {
   searchTree
 } from '../../../src/core/login/login'
 import { getStashById } from '../../../src/core/login/login-selectors'
-import { asLoginStash, LoginStash } from '../../../src/core/login/login-stash'
+import {
+  asLoginStash,
+  LoginStash,
+  updateStash
+} from '../../../src/core/login/login-stash'
 import { SessionKey } from '../../../src/core/login/login-types'
 import { ApiInput } from '../../../src/core/root-pixie'
 import {
@@ -306,6 +310,17 @@ export async function makeUsedDevice(
   )
   await account.logout()
   return device
+}
+
+/** Changes the stored root login directly. */
+export async function changeStash(
+  device: TestDevice,
+  changes: Partial<LoginStash>
+): Promise<void> {
+  await updateStash(device.ai, rootKey.loginId, stash => {
+    if (stash == null) throw new Error('No login')
+    return { ...stash, ...changes }
+  })
 }
 
 /** Records the login-server routes that receive requests. */

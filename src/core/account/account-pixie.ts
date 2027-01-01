@@ -27,6 +27,8 @@ import {
   walletCacheLoaderHooks
 } from '../currency/wallet/wallet-cache-loader'
 import { syncLogin } from '../login/login'
+import { canSettleWipChange } from '../login/login-changes'
+import { LoginStash } from '../login/login-stash'
 import { waitForPlugins } from '../plugins/plugins-selectors'
 import { RootProps, toApiInput } from '../root-pixie'
 import { makeLocalDisklet } from '../storage/repo'
@@ -292,18 +294,26 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
         }
       })
 
+      let lastStashTree: LoginStash | undefined
+      let loginInterval = SYNC_INTERVAL
+
       return {
         update() {
           if (input.props.accountOutput?.accountApi == null) return
 
           const { accountId } = input.props
-          const { stashTree } = input.props.state.accounts[accountId]
+          const { sessionKey, stashTree } =
+            input.props.state.accounts[accountId]
 
-          // Speed up the login-stash sync interval while there is a WIP change:
-          const loginInterval =
-            stashTree.wipChange != null
+          // Speed up the login-stash sync interval while there is a WIP change
+          // that our own login can settle. This runs on every state change,
+          // so only look again if the login is different:
+          if (stashTree !== lastStashTree) {
+            lastStashTree = stashTree
+            loginInterval = canSettleWipChange(stashTree, sessionKey.loginId)
               ? EXPEDITED_SYNC_INTERVAL
               : SYNC_INTERVAL
+          }
 
           dataTask.setDelay(SYNC_INTERVAL)
           loginTask.setDelay(loginInterval)

@@ -7,6 +7,7 @@ import { Dispatch } from './actions'
 import { context, ContextOutput } from './context/context-pixie'
 import { currency, CurrencyOutput } from './currency/currency-pixie'
 import { LogBackend } from './log/log'
+import { LoginState } from './login/login-reducer'
 import { RootState } from './root-reducer'
 import { scrypt, ScryptOutput } from './scrypt/scrypt-pixie'
 
@@ -22,6 +23,14 @@ export interface RootOutput {
 export interface RootProps extends ReduxProps<RootState, Dispatch> {
   readonly apiSigner?: EdgeApiSigner
   readonly close: () => void
+
+  /**
+   * The newest login state. An account's `state` stops updating
+   * once it logs out, so anything that waits for a request
+   * needs to read the logins from here.
+   */
+  readonly getLogin: () => LoginState
+
   readonly io: EdgeIo
   readonly log: EdgeLog
   readonly logBackend: LogBackend

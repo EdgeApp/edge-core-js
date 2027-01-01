@@ -5,7 +5,7 @@ import { ApiInput } from '../root-pixie'
 import { makeSnrp, scrypt, userIdSnrp } from '../scrypt/scrypt-selectors'
 import { applyKit, serverLogin, syncLogin } from './login'
 import { hashUsername } from './login-selectors'
-import { LoginStash, saveStash } from './login-stash'
+import { LoginStash, setLastLogin } from './login-stash'
 import { LoginKit, LoginTree, SessionKey } from './login-types'
 
 const passwordAuthSnrp = userIdSnrp
@@ -37,8 +37,9 @@ async function loginPasswordOffline(
   }
 
   // Save the date:
-  stashTree.lastLogin = now
-  saveStash(ai, stashTree).catch(() => {})
+  setLastLogin(ai, stashTree.loginId, now).catch((error: unknown) =>
+    ai.props.log.warn(`Could not save the login date: ${String(error)}`)
+  )
 
   // Since we logged in offline, update the stash in the background:
   // TODO: If the user provides an OTP token, add that to the stash.

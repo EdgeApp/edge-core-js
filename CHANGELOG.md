@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: Overlapping changes to a login are merged into the newest stored login.
+
 ## 2.56.1 (2027-01-01)
 
 - fixed: Android native fetch returns HTTP error replies with their status and body instead of failing with the request URL.

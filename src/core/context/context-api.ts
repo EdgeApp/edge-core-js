@@ -30,11 +30,13 @@ import {
 import { loginFetch } from '../login/login-fetch'
 import { fetchLoginMessages } from '../login/login-messages'
 import {
+  findStashTree,
+  getChildStash,
   getEmptyStash,
   getStashById,
   getStashByUsername
 } from '../login/login-selectors'
-import { LoginStash, removeStash, saveStash } from '../login/login-stash'
+import { LoginStash, removeStash, setLastLogin } from '../login/login-stash'
 import { SessionKey } from '../login/login-types'
 import { resetOtp } from '../login/otp'
 import { loginPassword } from '../login/password'
@@ -204,8 +206,9 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
       }
 
       // Save the date:
-      stashTree.lastLogin = now
-      saveStash(ai, stashTree).catch(() => {})
+      setLastLogin(ai, stashTree.loginId, now).catch((error: unknown) =>
+        ai.props.log.warn(`Could not save the login date: ${String(error)}`)
+      )
 
       // Since we logged in offline, update the stash in the background:
       syncLogin(ai, sessionKey).catch(error => ai.props.onError(error))
@@ -306,9 +309,23 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
                 mainStash,
                 pin,
                 opts
-              ).catch(
-                async () => await loginPin2(ai, stashTree, mainStash, pin, opts)
-              )
+              ).catch(async () => {
+                // The first try may have stored a voucher, so use that:
+                const { loginId } = mainStash
+                const stored = findStashTree(
+                  ai.props.getLogin().stashes,
+                  loginId
+                )
+                return stored == null
+                  ? await loginPin2(ai, stashTree, mainStash, pin, opts)
+                  : await loginPin2(
+                      ai,
+                      stored,
+                      getChildStash(stored, loginId),
+                      pin,
+                      opts
+                    )
+              })
             : await loginPin2(ai, stashTree, mainStash, pin, opts)
         // Make the account for the main account
         return await makeAccount(ai, sessionKey, 'pinLogin', opts)

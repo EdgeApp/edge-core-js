@@ -184,6 +184,7 @@ export async function makeContext(
           closePlugins()
           redux.dispatch({ type: 'CLOSE' })
         },
+        getLogin: () => redux.getState().login,
         io,
         log,
         logBackend,
