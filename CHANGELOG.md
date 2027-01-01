@@ -10,6 +10,7 @@
 - changed: Every login opens a transaction database, using a temporary one if the stored one cannot open
 - changed: Warm logins load the account and wallets from the database instead of the wallet cache files
 - changed: Rename `EdgeCurrencyEngineOptions.walletLocalDisklet` to `legacyDisklet` and make it read-only (breaking)
+- fixed: An engine that rejects new user settings or custom tokens no longer closes the account
 
 ## 2.56.1 (2027-01-01)
 

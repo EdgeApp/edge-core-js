@@ -1011,6 +1011,49 @@ describe('engine history', function () {
     }
   })
 
+  for (const refused of ['settings', 'tokens']) {
+    it(`reads a new token after the engine refuses ${refused}`, async function () {
+      this.timeout(15000)
+      fakePluginTestConfig.engineHistory = [
+        { txid: 'old1', nativeAmount: '10' }
+      ]
+      const world = await makeFakeEdgeWorld([fakeUser], quiet)
+      const { account, context, wallet } = await login(world, 'phone')
+      const errors: string[] = []
+      context.on('error', error => errors.push(String(error)))
+      const config = account.currencyConfig.fakecoin
+      const tokens = createEngineGate()
+      try {
+        await waitForTxids(wallet, ['old1'])
+        if (refused === 'settings') {
+          await config.changeUserSettings({ balance: 'not a number' })
+        } else {
+          tokens.gate.catch(() => {})
+          tokens.fail(new Error('Cannot take the tokens'))
+          fakePluginTestConfig.changeCustomTokensGate = tokens.gate
+        }
+        const tokenId = await config.addCustomToken({
+          currencyCode: 'COFFEE',
+          denominations: [{ multiplier: '1000', name: 'COFFEE' }],
+          displayName: 'Coffee Token',
+          networkLocation: { contractAddress: '0xC0FFEE' }
+        })
+        await wallet.changeEnabledTokenIds([tokenId])
+        await waitFor(
+          async () => (await peek(wallet, tokenId)) === '',
+          'the token history'
+        )
+        // Once for each wallet that has an engine for this coin:
+        const { length } = Object.values(account.currencyWallets).filter(
+          wallet => wallet.currencyInfo.pluginId === 'fakecoin'
+        )
+        expect(errors).has.lengthOf(length)
+      } finally {
+        await account.logout()
+      }
+    })
+  }
+
   for (const isRefused of [false, true]) {
     const outcome = isRefused ? 'is refused' : 'lands'
     it(`asks again about a token with no definition as a resync ${outcome}`, async function () {

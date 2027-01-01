@@ -849,7 +849,13 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
       const userSettings =
         accountState.userSettings[pluginId] ?? lastUserSettings
       if (lastUserSettings !== userSettings) {
-        await engine.changeUserSettings(userSettings)
+        // An error that got out of here would restart every pixie, which closes
+        // the account the app is using:
+        try {
+          await engine.changeUserSettings(userSettings)
+        } catch (error: unknown) {
+          input.props.onError(error)
+        }
       }
       lastUserSettings = userSettings
 
@@ -858,7 +864,11 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
       const tokensChanged = lastTokens !== customTokens
       if (tokensChanged) {
         if (engine.changeCustomTokens != null) {
-          await engine.changeCustomTokens(customTokens)
+          try {
+            await engine.changeCustomTokens(customTokens)
+          } catch (error: unknown) {
+            input.props.onError(error)
+          }
         } else if (engine.addCustomToken != null) {
           for (const tokenId of Object.keys(customTokens)) {
             const token = customTokens[tokenId]
