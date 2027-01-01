@@ -317,6 +317,26 @@ describe('wallet events', function () {
     }
   })
 
+  it('announces a report that changes only the details', async function () {
+    const fixture = await setup()
+    const { events } = fixture
+    const tx = { nativeAmount: '1', blockHeight: 50 }
+    try {
+      await fixture.changeSettings({ blockHeight: 100, txs: { a: tx } })
+      await waitFor(() => events.length > 0, 'the first event')
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      events.length = 0
+      await fixture.changeSettings({
+        txs: { a: { ...tx, txSecret: 'open sesame' } }
+      })
+      await waitFor(() => events.length > 0, 'the event with the details')
+      expect(events.map(tx => tx.txSecret)).deep.equals(['open sesame'])
+    } finally {
+      await fixture.account.logout()
+    }
+  })
+
   it('reports a higher count for a transaction no reader waits on', async function () {
     const { currencyInfo } = fakeCurrencyPlugin
     currencyInfo.requiredConfirmations = 10

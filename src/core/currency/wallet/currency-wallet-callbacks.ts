@@ -285,7 +285,11 @@ export function makeCurrencyWalletCallbacks(
 
       // Verify that something has changed:
       const reduxTx = mergeTx(tx, reduxTxs[txid])
-      if (compare(reduxTx, reduxTxs[txid]) && tx.metadata == null) {
+      if (
+        !hasNewDetails &&
+        compare(reduxTx, reduxTxs[txid]) &&
+        tx.metadata == null
+      ) {
         reportedTxs.push(tx)
         continue
       }
