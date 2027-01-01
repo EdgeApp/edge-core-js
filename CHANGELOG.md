@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.56.1 (2027-01-01)
+
 - fixed: Android native fetch returns HTTP error replies with their status and body instead of failing with the request URL.
 - fixed: Android native fetch times out after 60 seconds without data, as on iOS.
 - fixed: Failed swap quotes report a provider's stated limit ahead of one with no amount.
