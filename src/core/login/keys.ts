@@ -109,42 +109,46 @@ export function makeKeysKit(
  * Flattens an array of key structures, removing duplicates.
  */
 export function mergeKeyInfos(keyInfos: EdgeWalletInfo[]): EdgeWalletInfo[] {
-  const out: EdgeWalletInfo[] = []
-  const ids = new Map<string, number>() // Maps ID's to output array indexes
+  const out = new Map<string, EdgeWalletInfo>()
+  for (const keyInfo of keyInfos) addKeyInfo(out, keyInfo)
+  return [...out.values()]
+}
 
-  for (const keyInfo of keyInfos) {
-    const { id, keys, type } = keyInfo
-    if (id == null || base64.parse(id).length !== 32) {
-      throw new Error(`Key integrity violation: invalid id ${id}`)
-    }
+/**
+ * Adds a key to a collection, or throws if it doesn't agree with what's there.
+ */
+function addKeyInfo(
+  keyInfos: Map<string, EdgeWalletInfo>,
+  keyInfo: EdgeWalletInfo
+): void {
+  const { id, keys, type } = keyInfo
+  if (id == null || base64.parse(id).length !== 32) {
+    throw new Error(`Key integrity violation: invalid id ${id}`)
+  }
 
-    const index = ids.get(id)
-    if (index != null) {
-      // We have already seen this id, so check for conflicts:
-      const old = out[index]
-      if (old.type !== type) {
-        throw new Error(
-          `Key integrity violation for ${id}: type ${type} does not match ${old.type}`
-        )
-      }
-      for (const key of Object.keys(keys)) {
-        if (old.keys[key] != null && old.keys[key] !== keys[key]) {
-          throw new Error(
-            `Key integrity violation for ${id}: ${key} keys do not match`
-          )
-        }
-      }
+  const old = keyInfos.get(id)
+  if (old == null) {
+    // We haven't seen this id, so insert it:
+    keyInfos.set(id, keyInfo)
+    return
+  }
 
-      // Do the update:
-      out[index] = { id, keys: { ...old.keys, ...keys }, type }
-    } else {
-      // We haven't seen this id, so insert it:
-      ids.set(id, out.length)
-      out.push(keyInfo)
+  // We have already seen this id, so check for conflicts:
+  if (old.type !== type) {
+    throw new Error(
+      `Key integrity violation for ${id}: type ${type} does not match ${old.type}`
+    )
+  }
+  for (const key of Object.keys(keys)) {
+    if (old.keys[key] != null && old.keys[key] !== keys[key]) {
+      throw new Error(
+        `Key integrity violation for ${id}: ${key} keys do not match`
+      )
     }
   }
 
-  return out
+  // Do the update:
+  keyInfos.set(id, { id, keys: { ...old.keys, ...keys }, type })
 }
 
 /**
