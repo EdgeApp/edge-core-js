@@ -21,17 +21,13 @@ import {
 import { ApiInput } from '../root-pixie'
 import { getChildStash } from './login-selectors'
 import { LoginStash } from './login-stash'
-import {
-  asEdgeWalletInfo,
-  LoginKit,
-  SessionKey,
-  wasEdgeWalletInfo
-} from './login-types'
+import { LoginKit, SessionKey, wasEdgeWalletInfo } from './login-types'
 import {
   asEdgeStorageKeys,
   createStorageKeys,
   wasEdgeStorageKeys
 } from './storage-keys'
+import { DecryptBox, decryptKeyBox, UnlistedKeyBox } from './stored-keys'
 
 /**
  * Returns the first keyInfo with a matching type.
@@ -153,12 +149,44 @@ function addKeyInfo(
 
 /**
  * Decrypts the private keys contained in a login.
+ * @param onSkip Receives the reason for each key that does not fit.
  */
 export function decryptKeyInfos(
   stash: LoginStash,
   loginKey: Uint8Array,
-  keyDates = new Map<string, Date>()
+  decryptBox?: DecryptBox,
+  onSkip?: (error: unknown) => void
 ): EdgeWalletInfo[] {
+  const keyInfos = decryptListedKeys(
+    stash,
+    loginKey,
+    decryptBox,
+    undefined,
+    onSkip
+  )
+  addUnlistedKeys(
+    [{ keyInfos, loginKey, stash }],
+    [],
+    decryptBox,
+    undefined,
+    onSkip
+  )
+  return [...keyInfos.values()].map(fixWalletInfo)
+}
+
+/**
+ * Decrypts the keys the server has listed, and the ones in the older fields.
+ * These still need to go through `fixWalletInfo`.
+ * Throws if there is a problem with any of them, except for a mnemonic
+ * that does not match its root key, which it skips.
+ */
+function decryptListedKeys(
+  stash: LoginStash,
+  loginKey: Uint8Array,
+  decryptBox?: DecryptBox,
+  onDate: (walletId: string, date?: Date) => void = () => {},
+  onSkip: (error: unknown) => void = () => {}
+): Map<string, EdgeWalletInfo> {
   const { appId, keyBoxes = [] } = stash
 
   const legacyKeys: EdgeWalletInfo[] = []
@@ -168,11 +196,17 @@ export function decryptKeyInfos(
   if (mnemonicBox != null && rootKeyBox != null) {
     const rootKey = decrypt(rootKeyBox, loginKey)
     const infoKey = hmacSha256(rootKey, utf8.parse('infoKey'))
-    const keys = {
-      mnemonic: decryptText(mnemonicBox, infoKey),
-      rootKey: base64.stringify(rootKey)
+    let mnemonic: string | undefined
+    try {
+      mnemonic = decryptText(mnemonicBox, infoKey)
+    } catch (error: unknown) {
+      // The boxes can come from different answers, so they may not match:
+      onSkip(error)
     }
-    legacyKeys.push(makeKeyInfo('wallet:bitid', keys, rootKey))
+    if (mnemonic != null) {
+      const keys = { mnemonic, rootKey: base64.stringify(rootKey) }
+      legacyKeys.push(makeKeyInfo('wallet:bitid', keys, rootKey))
+    }
   }
 
   // Account settings:
@@ -184,15 +218,68 @@ export function decryptKeyInfos(
   }
 
   // Keys:
-  const keyInfos = keyBoxes.map(box => {
-    const keys = asEdgeWalletInfo(JSON.parse(decryptText(box, loginKey)))
-    const created = mergeKeyDate(box.created, keyDates.get(keys.id))
-    if (created != null) keyDates.set(keys.id, created)
-    return keys
-  })
-  return mergeKeyInfos([...legacyKeys, ...keyInfos]).map(walletInfo =>
-    fixWalletInfo(walletInfo)
-  )
+  const out = new Map<string, EdgeWalletInfo>()
+  for (const info of legacyKeys) addKeyInfo(out, info)
+  for (const box of keyBoxes) {
+    const info = decryptKeyBox(box, loginKey, decryptBox)
+    onDate(info.id, box.created)
+    addKeyInfo(out, info)
+  }
+  return out
+}
+
+interface DecryptedLogin {
+  /** The keys as they are in the boxes, before `fixWalletInfo`. */
+  keyInfos: Map<string, EdgeWalletInfo>
+  loginKey: Uint8Array
+  stash: LoginStash
+}
+
+/**
+ * Adds the keys that are not in the server's list to each login.
+ * The listed keys always win, so this skips any key that doesn't decrypt,
+ * or that doesn't agree with the ones that are already there.
+ */
+function addUnlistedKeys(
+  logins: DecryptedLogin[],
+  legacyWalletInfos: EdgeWalletInfo[],
+  decryptBox?: DecryptBox,
+  onAdd: (
+    walletId: string,
+    box: UnlistedKeyBox,
+    stash: LoginStash
+  ) => void = () => {},
+  onSkip: (error: unknown) => void = () => {}
+): void {
+  for (const login of logins) {
+    const { keyInfos, loginKey, stash } = login
+    for (const box of stash.unlistedKeyBoxes ?? []) {
+      try {
+        const info = decryptKeyBox(box, loginKey, decryptBox)
+        const { id } = info
+
+        // A login can have several boxes for one key, each with a part of it,
+        // so merge those before adding any missing values:
+        const old = keyInfos.get(id)
+        const [merged] = mergeKeyInfos(old == null ? [info] : [old, info])
+
+        // Make sure the result agrees with the other logins. A value can replace
+        // `null`, but not the other way around, so the order needs to be
+        // the same as in `decryptAllWalletInfos`:
+        const copies = legacyWalletInfos.filter(legacy => legacy.id === id)
+        for (const other of logins) {
+          const copy = other === login ? merged : other.keyInfos.get(id)
+          if (copy != null) copies.push(fixWalletInfo(copy))
+        }
+        mergeKeyInfos(copies)
+
+        keyInfos.set(id, merged)
+        onAdd(id, box, stash)
+      } catch (error: unknown) {
+        onSkip(error)
+      }
+    }
+  }
 }
 
 /**
@@ -202,12 +289,24 @@ export function decryptAllWalletInfos(
   stashTree: LoginStash,
   sessionKey: SessionKey,
   legacyWalletInfos: EdgeWalletInfo[],
-  walletStates: EdgeWalletStates
+  walletStates: EdgeWalletStates,
+  decryptBox?: DecryptBox
 ): EdgeWalletInfoFull[] {
   // Maps from walletId's to appId's:
   const dates = new Map<string, Date>()
   const appIdMap = new Map<string, string[]>()
   const walletInfos: EdgeWalletInfo[] = [...legacyWalletInfos]
+
+  function addDate(walletId: string, date?: Date): void {
+    const created = mergeKeyDate(date, dates.get(walletId))
+    if (created != null) dates.set(walletId, created)
+  }
+
+  function addAppId(walletId: string, appId: string): void {
+    const appIds = appIdMap.get(walletId)
+    if (appIds != null) appIds.push(appId)
+    else appIdMap.set(walletId, [appId])
+  }
 
   // Navigate to the starting node:
   const stash = getChildStash(stashTree, sessionKey.loginId)
@@ -215,25 +314,18 @@ export function decryptAllWalletInfos(
   // Add the legacy wallets first:
   for (const info of legacyWalletInfos) {
     walletInfos.push(info)
-
-    const appIds = appIdMap.get(info.id)
-    if (appIds != null) appIds.push(stash.appId)
-    else appIdMap.set(info.id, [stash.appId])
+    addAppId(info.id, stash.appId)
   }
 
+  const logins: DecryptedLogin[] = []
   function getAllWalletInfosLoop(
     stash: LoginStash,
     loginKey: Uint8Array
   ): void {
     // Add our own walletInfos:
-    const keyInfos = decryptKeyInfos(stash, loginKey, dates)
-    for (const info of keyInfos) {
-      walletInfos.push(info)
-
-      const appIds = appIdMap.get(info.id)
-      if (appIds != null) appIds.push(stash.appId)
-      else appIdMap.set(info.id, [stash.appId])
-    }
+    const keyInfos = decryptListedKeys(stash, loginKey, decryptBox, addDate)
+    for (const id of keyInfos.keys()) addAppId(id, stash.appId)
+    logins.push({ keyInfos, loginKey, stash })
 
     // Add our children's walletInfos:
     for (const child of stash.children ?? []) {
@@ -242,6 +334,18 @@ export function decryptAllWalletInfos(
     }
   }
   getAllWalletInfosLoop(stash, sessionKey.loginKey)
+
+  // Add the unlisted keys last, once we know all the listed ones:
+  addUnlistedKeys(logins, legacyWalletInfos, decryptBox, (id, box, stash) => {
+    addDate(id, box.created)
+    if (appIdMap.get(id)?.includes(stash.appId) !== true) {
+      addAppId(id, stash.appId)
+    }
+  })
+  // This needs to be in the same order as the check in `addUnlistedKeys`:
+  for (const { keyInfos } of logins) {
+    walletInfos.push(...[...keyInfos.values()].map(fixWalletInfo))
+  }
 
   return mergeKeyInfos(walletInfos).map(info => {
     return {

@@ -12,6 +12,7 @@ import { loginFetch } from './login-fetch'
 import { getStashById, hashUsername } from './login-selectors'
 import { LoginStash, updateStash } from './login-stash'
 import { LoginKit, LoginTree } from './login-types'
+import { setOtpKeyAside } from './stored-keys'
 
 /**
  * Gets the current OTP for a logged-in account.
@@ -117,7 +118,17 @@ async function setTempOtp(
 ): Promise<void> {
   await updateStash(ai, rootLoginId, stashTree => {
     if (stashTree == null) return
-    return { ...stashTree, otpKey }
+    const { wipChange } = stashTree
+    const out: LoginStash = {
+      ...stashTree,
+      otpKey,
+      // A PIN login can use this copy, so it needs the same key:
+      wipChange: wipChange == null ? undefined : { ...wipChange, otpKey }
+    }
+    out.asideOtpKeys = setOtpKeyAside(out, stashTree)
+    // The unfinished change can have a key of its own:
+    out.asideOtpKeys = setOtpKeyAside(out, wipChange)
+    return out
   })
 }
 

@@ -156,7 +156,9 @@ export function canSettleWipChange(
 }
 
 function hasChanges(stash: LoginStash, wip: LoginStash): boolean {
-  const boxIds = new Set(stash.keyBoxes?.map(getBoxId))
+  const boxIds = new Set(
+    [...(stash.keyBoxes ?? []), ...(stash.unlistedKeyBoxes ?? [])].map(getBoxId)
+  )
   return (
     loginMethods.some(method => !isSameMethod(method, stash, wip)) ||
     (wip.keyBoxes ?? []).some(box => !boxIds.has(getBoxId(box)))

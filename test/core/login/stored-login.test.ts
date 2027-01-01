@@ -300,6 +300,7 @@ describe('stored login', function () {
     sync.release()
     await syncing
     expect(getStash(device).wipChange).not.equals(undefined)
+    expect(getStash(device).asideBoxes).equals(undefined)
 
     await syncLogin(device.ai, rootKey)
     expect(getStash(device).wipChange).equals(undefined)
@@ -866,8 +867,35 @@ describe('stored login', function () {
       expect(stash.wipChange).equals(undefined)
       const child = findNew(stash)
       expect(child?.keyBoxes?.map(getBoxId)).deep.equals(keyBoxes.map(getBoxId))
+      expect(child?.asideBoxes).equals(undefined)
       expectNoRepeats(stash)
     }
+  })
+
+  it('keeps a key if its login leaves during the change', async function () {
+    const { device } = await setup()
+    const childKey = getAppKey(device, 'test-child')
+    const answer = holdAnswer('/v2/login/keys')
+    const creation = applyWallet(device, 1, childKey)
+    await answer.arrived
+    const { children = [], wipChange } = getStash(device)
+    const wipChild = wipChange?.children?.find(
+      child => child.appId === 'test-child'
+    )
+    const lastBox = wipChild?.keyBoxes?.slice(-1)[0]
+    if (lastBox == null) throw new Error('No key')
+    await changeStash(device, {
+      asideChildren: children.filter(child => child.appId === 'test-child'),
+      children: children.filter(child => child.appId !== 'test-child')
+    })
+    answer.release()
+    await creation
+
+    const { asideChildren = [], ...stash } = await readStash(device.disklet)
+    expect(stash.wipChange).equals(undefined)
+    expect(asideChildren[0].asideBoxes?.map(getBoxId)).deep.equals([
+      getBoxId(lastBox)
+    ])
   })
 
   it('a late creation keeps the login that is there', async function () {

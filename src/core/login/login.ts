@@ -41,9 +41,14 @@ import { LoginKit, LoginTree, SessionKey } from './login-types'
 import { getStashOtp } from './otp'
 import {
   addKeyBoxes,
+  findStoredChild,
   mergeCreatedStash,
   mergeKeyBoxes,
-  renameStash
+  renameStash,
+  setChildrenAside,
+  setFieldsAside,
+  setOtpKeyAside,
+  setWipKeysAside
 } from './stored-keys'
 
 /**
@@ -136,7 +141,12 @@ function applyLoginPayloadInner(
 
   // The server's answer describes the login as it was during the request.
   // If anything has been stored since then, we need to keep that:
-  const merged = mergeKeyBoxes(loginReply.keyBoxes ?? [], start, stored)
+  const merged = mergeKeyBoxes(
+    loginReply.keyBoxes ?? [],
+    start,
+    stored,
+    loginKey
+  )
   let { keptNew } = merged
 
   const out: LoginStash = {
@@ -156,11 +166,19 @@ function applyLoginPayloadInner(
     passwordKeySnrp,
     pin2TextBox,
     keyBoxes: merged.keyBoxes,
-    mnemonicBox,
-    rootKeyBox,
-    syncKeyBox,
-    syncToken
+    mnemonicBox: mnemonicBox ?? stored?.mnemonicBox,
+    rootKeyBox: rootKeyBox ?? stored?.rootKeyBox,
+    syncKeyBox: syncKeyBox ?? stored?.syncKeyBox,
+    syncToken,
+    unlistedKeyBoxes: merged.unlistedKeyBoxes
   }
+
+  // Keys can change, but the old ones stay on disk:
+  const asideBoxes = addKeyBoxes(
+    setFieldsAside(out, stored),
+    merged.coveredBoxes
+  )
+  if (asideBoxes.length > 0) out.asideBoxes = asideBoxes
 
   // Preserve client-only data:
   const lastLogin = stored?.lastLogin ?? given?.lastLogin
@@ -193,6 +211,9 @@ function applyLoginPayloadInner(
     }
   }
 
+  // The 2FA key can change too:
+  out.asideOtpKeys = setOtpKeyAside(out, stored)
+
   // Sort children oldest to newest:
   children.sort((a, b) => a.created.valueOf() - b.created.valueOf())
 
@@ -207,8 +228,8 @@ function applyLoginPayloadInner(
     const inner = applyLoginPayloadInner(
       {
         given: findChild(given, child.loginId),
-        start: findChild(start, child.loginId),
-        stored: findChild(stored, child.loginId)
+        start: findStoredChild(start, child.loginId),
+        stored: findStoredChild(stored, child.loginId)
       },
       childKey,
       child
@@ -228,12 +249,19 @@ function applyLoginPayloadInner(
   for (const child of stored?.children ?? []) {
     if (
       findChild(loginReply, child.loginId) == null &&
-      findChild(start, child.loginId) == null
+      findStoredChild(start, child.loginId) == null
     ) {
       out.children.push(child)
       keptNew = true
     }
   }
+
+  // Other children we have stored are not in use, but they stay on disk:
+  out.asideChildren = setChildrenAside(
+    out.children,
+    stored?.children,
+    stored?.asideChildren
+  )
 
   // If the server's answer is out of date, the next sync needs a new one:
   if (keptNew) out.syncToken = undefined
@@ -269,14 +297,16 @@ export function applyLoginPayload(
 
   const { stash } = applyLoginPayloadInner(
     {
-      // A different account can only tell us about the username:
+      // An empty login or a different account can only tell us about
+      // the username. It has no children to compare with the server's answer,
+      // so any that the answer leaves out are set aside:
       given: given ?? {
         ...(findLogin(storedTree, loginId) ?? {
           appId,
           loginId,
           pendingVouchers: []
         }),
-        children: findLogin(startTree, loginId)?.children,
+        children: [],
         username: givenTree.username
       },
       start: findLogin(startTree, loginId),
@@ -339,7 +369,10 @@ export async function saveLoginPayload(
       !isChanging &&
       coversWipChange(storedTree, loginReply)
     ) {
-      return { ...out, wipChange: undefined }
+      return setWipKeysAside(
+        { ...out, wipChange: undefined },
+        storedTree.wipChange
+      )
     }
 
     // The change can still replace what this answer has told us. The answer
@@ -422,13 +455,12 @@ function makeLoginTreeInner(
   login.recovery2Key = stash.recovery2Key
 
   // Recurse into children:
-  login.children = stashChildren.map(child => {
-    if (child.parentBox == null) {
-      throw new Error('Key integrity violation: No parentBox on child login.')
-    }
+  for (const child of stashChildren) {
+    // An edge login can bring the name of a login we can't open yet:
+    if (child.parentBox == null) continue
     const childKey = decrypt(child.parentBox, loginKey)
-    return makeLoginTreeInner(child, childKey)
-  })
+    login.children.push(makeLoginTreeInner(child, childKey))
+  }
 
   return login
 }
@@ -485,7 +517,7 @@ export function sanitizeLoginStash(
   return updateTree(
     stashTree,
     stash => stash.appId === appId,
-    stash => stash,
+    removePrivateData,
     (stash, children): LoginStash => {
       const { appId, loginId, username } = stash
       return {
@@ -497,6 +529,20 @@ export function sanitizeLoginStash(
       }
     }
   )
+}
+
+/**
+ * Unfinished changes, and things we have set aside, never leave this device.
+ */
+function removePrivateData(stash: LoginStash): LoginStash {
+  return {
+    ...stash,
+    asideBoxes: undefined,
+    asideChildren: undefined,
+    asideOtpKeys: undefined,
+    children: stash.children?.map(removePrivateData),
+    wipChange: undefined
+  }
 }
 
 /**
@@ -780,7 +826,7 @@ async function applyKitInner(
       if (storedTree == null) return
       const out = applyKitStash(storedTree, kit)
       if (!isFinished) return out
-      return { ...out, wipChange: undefined }
+      return setWipKeysAside({ ...out, wipChange: undefined }, out.wipChange)
     },
     () => keepWipChange(ai, rootLoginId)
   )
@@ -836,14 +882,24 @@ function applyKitStash(stashTree: LoginStash, kit: LoginKit): LoginStash {
   return updateLogin(stashTree, kit.loginId, stash => ({
     ...stash,
     ...kit.stash,
-    // A sync may have already delivered some of these:
+    // A sync may have already delivered some of these,
+    // and another login may have set them aside since then:
+    asideChildren: stash.asideChildren?.filter(
+      child => findChild(kit.stash, child.loginId) == null
+    ),
     children: softCat(
       stash.children?.map(child =>
         mergeCreatedStash(child, findChild(kit.stash, child.loginId))
       ),
-      kitChildren.filter(child => findChild(stash, child.loginId) == null)
+      kitChildren
+        .filter(child => findChild(stash, child.loginId) == null)
+        .map(child => {
+          const aside = findStoredChild(stash, child.loginId)
+          return aside == null ? child : mergeCreatedStash(aside, child)
+        })
     ),
-    keyBoxes: addKeyBoxes(stash.keyBoxes, kit.stash.keyBoxes)
+    keyBoxes: addKeyBoxes(stash.keyBoxes, kit.stash.keyBoxes),
+    asideOtpKeys: setOtpKeyAside({ ...stash, ...kit.stash }, stash)
   }))
 }
 
@@ -920,7 +976,7 @@ export function decryptChildKey(
     loginKey: Uint8Array
   ): SessionKey | undefined {
     for (const child of childList) {
-      // This will never happen, but TypeScript doesn't know that:
+      // An edge login can bring the name of a login we can't open yet:
       if (child.parentBox == null) continue
 
       // If this is the right one, return it:

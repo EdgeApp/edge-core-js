@@ -13,6 +13,7 @@ import { makeLobby } from './lobby'
 import { searchTree, syncLogin } from './login'
 import { findLogin } from './login-selectors'
 import { asLoginStash, LoginStash, updateStash } from './login-stash'
+import { mergeReceivedStash } from './stored-keys'
 
 export interface LobbyLoginPayload {
   appId: string
@@ -59,7 +60,10 @@ async function unpackAccount(
       child.voucherAuth = old.voucherAuth
     }
 
-    return { ...receivedTree, lastLogin: now }
+    return {
+      ...mergeReceivedStash(receivedTree, storedTree, now),
+      lastLogin: now
+    }
   })
 
   // This is almost guaranteed to blow up spectacularly:

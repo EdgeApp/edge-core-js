@@ -10,8 +10,13 @@ import {
   makeKeyInfo,
   makeKeysKit
 } from '../login/keys'
-import { applyKit, decryptChildKey, searchTree } from '../login/login'
-import { getStashById } from '../login/login-selectors'
+import {
+  applyKit,
+  decryptChildKey,
+  searchTree,
+  syncLogin
+} from '../login/login'
+import { getChildStash, getStashById } from '../login/login-selectors'
 import { LoginStash } from '../login/login-stash'
 import { LoginKit, LoginType, SessionKey } from '../login/login-types'
 import { createStorageKeys, wasEdgeStorageKeys } from '../login/storage-keys'
@@ -62,7 +67,7 @@ export async function ensureAccountExists(
   const { log } = ai.props
 
   // If there is no app login, make that:
-  const appStash = searchTree(stashTree, stash => stash.appId === appId)
+  let appStash = searchTree(stashTree, stash => stash.appId === appId)
   if (appStash == null) {
     // For crash errors:
     ai.props.log.breadcrumb('createChildLogin', {})
@@ -72,8 +77,24 @@ export async function ensureAccountExists(
 
   // Decrypt the wallet keys:
   // TODO: Once we cache public keys, use those instead:
-  const appKey = decryptChildKey(stashTree, sessionKey, appStash.loginId)
-  const keyInfos = decryptKeyInfos(appStash, appKey.loginKey)
+  let appKey: SessionKey
+  try {
+    appKey = decryptChildKey(stashTree, sessionKey, appStash.loginId)
+  } catch (error: unknown) {
+    // An edge login may have only told us the name of the login in between,
+    // so the server needs to give us the rest:
+    log.warn(`Login: cannot open the app login yet: ${String(error)}`)
+    await syncLogin(ai, sessionKey)
+    stashTree = getStashById(ai, sessionKey.loginId).stashTree
+    appStash = getChildStash(stashTree, appStash.loginId)
+    appKey = decryptChildKey(stashTree, sessionKey, appStash.loginId)
+  }
+  const keyInfos = decryptKeyInfos(
+    appStash,
+    appKey.loginKey,
+    undefined,
+    error => log.warn(`Login: skipping a key: ${String(error)}`)
+  )
   log.warn(
     `Login: decrypted keys for user ${base64.stringify(stashTree.loginId)}`
   )

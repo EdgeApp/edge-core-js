@@ -11,6 +11,7 @@ import {
   makeLoginRequestText,
   parseReply
 } from './core/login/login-fetch'
+import { sortLoginPaths } from './core/login/login-paths'
 import { EdgeCoreBridge } from './io/react-native/react-native-webview'
 import { EdgeContextProps, EdgeFakeWorldProps } from './types/exports'
 import { asMessagesPayload } from './types/server-cleaners'
@@ -177,10 +178,9 @@ export async function fetchLoginMessages(
   // Load the login stashes from disk:
   const loginMap: { [loginId: string]: string } = {} // loginId -> username
   const listing = await disklet.list('logins')
+  const paths = Object.keys(listing).filter(path => listing[path] === 'file')
   const files: string[] = await Promise.all(
-    Object.keys(listing)
-      .filter(path => listing[path] === 'file')
-      .map(path => disklet.getText(path).catch(() => '{}'))
+    sortLoginPaths(paths).map(path => disklet.getText(path).catch(() => '{}'))
   )
   for (const text of files) {
     try {
