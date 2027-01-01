@@ -37,14 +37,6 @@ export interface TxFileJsons {
   [txidHash: string]: TransactionFile
 }
 
-/** Maps from txid hash to creation date. */
-export interface TxidHashes {
-  [txidHash: string]: {
-    date: number
-    txid?: string
-  }
-}
-
 export interface MergedTransaction {
   blockHeight: number
   chainAction?: EdgeTxAction
@@ -88,8 +80,6 @@ export interface CurrencyWalletState {
   readonly fiatGen: number
   readonly fiatLoaded: boolean
   readonly fileNames: TxFileNames
-  readonly files: TxFileJsons
-  readonly gotTxs: Set<EdgeTokenId>
   readonly height: number
   readonly name: string | null
   readonly nameGen: number
@@ -97,10 +87,8 @@ export interface CurrencyWalletState {
   readonly otherMethodNames: string[]
   readonly publicWalletInfo: EdgeWalletInfo | null
   readonly seenTxCheckpoint: string | null
-  readonly sortedTxidHashes: string[]
   readonly stakingStatus: EdgeStakingStatus
   readonly syncStatus: EdgeSyncStatus
-  readonly txidHashes: TxidHashes
   readonly txs: { [txid: string]: MergedTransaction }
   readonly unactivatedTokenIds: string[]
   readonly walletInfo: EdgeWalletInfoFull
@@ -395,25 +383,6 @@ const currencyWalletInner = buildReducer<
       : state
   },
 
-  files(state = {}, action): TxFileJsons {
-    switch (action.type) {
-      case 'CURRENCY_WALLET_FILE_CHANGED': {
-        const { json, txidHash } = action.payload
-        const out = { ...state }
-        out[txidHash] = json
-        return out
-      }
-      case 'CURRENCY_WALLET_FILES_LOADED': {
-        const { files } = action.payload
-        return {
-          ...state,
-          ...files
-        }
-      }
-    }
-    return state
-  },
-
   fileNames(state = {}, action): TxFileNames {
     switch (action.type) {
       case 'CURRENCY_WALLET_FILE_NAMES_LOADED': {
@@ -423,13 +392,16 @@ const currencyWalletInner = buildReducer<
           ...txFileNames
         }
       }
-      case 'CURRENCY_WALLET_FILE_CHANGED': {
-        const { fileName, creationDate, txidHash } = action.payload
-        if (
-          state[txidHash] == null ||
-          creationDate < state[txidHash].creationDate
-        ) {
-          state[txidHash] = { creationDate, fileName }
+      case 'CURRENCY_WALLET_FILES_NAMED': {
+        const { txFileNames } = action.payload
+        for (const txidHash of Object.keys(txFileNames)) {
+          const file = txFileNames[txidHash]
+          if (
+            state[txidHash] == null ||
+            file.creationDate < state[txidHash].creationDate
+          ) {
+            state[txidHash] = file
+          }
         }
         return state
       }
@@ -580,16 +552,6 @@ const currencyWalletInner = buildReducer<
       : state
   },
 
-  sortedTxidHashes: memoizeReducer(
-    next => next.self.txidHashes,
-    txidHashes =>
-      Object.keys(txidHashes).sort((txidHash1, txidHash2) => {
-        if (txidHashes[txidHash1].date > txidHashes[txidHash2].date) return -1
-        if (txidHashes[txidHash1].date < txidHashes[txidHash2].date) return 1
-        return 0
-      })
-  ),
-
   stakingStatus(state = { stakedAmounts: [] }, action): EdgeStakingStatus {
     switch (action.type) {
       case 'CURRENCY_ENGINE_CHANGED_STAKING':
@@ -600,25 +562,6 @@ const currencyWalletInner = buildReducer<
         // reports its whole cached balance as spendable until the
         // engine reports the real stake:
         return action.payload.stakingStatus ?? state
-    }
-    return state
-  },
-
-  txidHashes(state = {}, action) {
-    switch (action.type) {
-      case 'CURRENCY_ENGINE_CHANGED_TXS': {
-        return mergeTxidHashes(state, action.payload.txidHashes)
-      }
-      case 'CURRENCY_WALLET_FILE_NAMES_LOADED': {
-        const { txFileNames } = action.payload
-        const newTxidHashes: TxidHashes = {}
-        for (const txidHash of Object.keys(txFileNames)) {
-          newTxidHashes[txidHash] = {
-            date: txFileNames[txidHash].creationDate
-          }
-        }
-        return mergeTxidHashes(state, newTxidHashes)
-      }
     }
     return state
   },
@@ -657,21 +600,6 @@ const currencyWalletInner = buildReducer<
     return state
   },
 
-  gotTxs(state = new Set(), action): Set<EdgeTokenId> {
-    switch (action.type) {
-      case 'CURRENCY_ENGINE_GOT_TXS': {
-        const { tokenId } = action.payload
-        const out = new Set(state)
-        out.add(tokenId)
-        return out
-      }
-      case 'CURRENCY_ENGINE_CLEARED':
-        return new Set()
-      default:
-        return state
-    }
-  },
-
   walletInfo(state, action, next) {
     return next.root.login.walletInfos[next.id]
   },
@@ -687,22 +615,6 @@ const currencyWalletInner = buildReducer<
     return state
   }
 })
-
-function mergeTxidHashes(a: TxidHashes, b: TxidHashes): TxidHashes {
-  const out: TxidHashes = { ...a }
-  for (const hash of Object.keys(b)) {
-    const oldItem = out[hash]
-    const newItem = b[hash]
-    out[hash] =
-      oldItem == null
-        ? newItem
-        : {
-            date: Math.min(newItem.date, oldItem.date),
-            txid: newItem.txid ?? oldItem.txid
-          }
-  }
-  return out
-}
 
 export const currencyWalletReducer = filterReducer<
   CurrencyWalletState,

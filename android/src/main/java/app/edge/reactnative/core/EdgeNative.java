@@ -10,9 +10,14 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import org.json.JSONArray;
@@ -23,10 +28,21 @@ class EdgeNative {
   private static final int FETCH_TIMEOUT_MS = 60000;
 
   private final Disklet mDisklet;
+  private final File mBase;
   private final ExecutorService mPool = Executors.newCachedThreadPool();
+
+  /** The databases the page has open. */
+  private final Set<Integer> mSqlHandles = new HashSet<>();
+
+  /** Every database call shares this, so none can run while the databases close. */
+  private final ReadWriteLock mSqlLock = new ReentrantReadWriteLock();
+
+  /** True once the page is gone. Guarded by `mSqlLock`. */
+  private boolean mSqlClosed = false;
 
   public EdgeNative(File base) {
     mDisklet = new Disklet(base);
+    mBase = base;
   }
 
   /**
@@ -41,12 +57,46 @@ class EdgeNative {
           @Override
           public void run() {
             try {
-              handleCall(name, new JSONArray(args), promise);
+              if (name.startsWith("sql")) handleSqlCall(name, new JSONArray(args), promise);
+              else handleCall(name, new JSONArray(args), promise);
             } catch (Throwable error) {
               promise.reject(error.getMessage());
             }
           }
         });
+  }
+
+  /**
+   * Closes what the page left open, and refuses any later call. A page that goes away takes the
+   * numbers of its databases with it, so nothing else can close them.
+   */
+  public void closeDatabases() {
+    mPool.execute(
+        new Runnable() {
+          @Override
+          public void run() {
+            mSqlLock.writeLock().lock();
+            try {
+              mSqlClosed = true;
+              for (int handle : mSqlHandles) sqlClose(handle);
+              mSqlHandles.clear();
+            } finally {
+              mSqlLock.writeLock().unlock();
+            }
+          }
+        });
+  }
+
+  private void handleSqlCall(
+      @NonNull String name, @NonNull JSONArray args, @NonNull PendingCall promise)
+      throws IOException, JSONException {
+    mSqlLock.readLock().lock();
+    try {
+      if (mSqlClosed) promise.reject("The page is gone");
+      else handleCall(name, args, promise);
+    } finally {
+      mSqlLock.readLock().unlock();
+    }
   }
 
   private void handleCall(
@@ -105,6 +155,67 @@ class EdgeNative {
           if (out == null) promise.reject("Failed scrypt");
           else promise.resolve(Base64.encodeToString(out, Base64.NO_WRAP));
         }
+        break;
+
+      case "sqlOpen":
+        {
+          byte[] key = Base64.decode(args.getString(1), Base64.DEFAULT);
+          int handle = sqlOpen(toUtf8(databasePath(args.getString(0))), key);
+          synchronized (mSqlHandles) {
+            mSqlHandles.add(handle);
+          }
+          promise.resolve(handle);
+        }
+        break;
+
+      case "sqlExec":
+        promise.resolve(fromUtf8(sqlExec(args.getInt(0), toUtf8(args.getString(1)))));
+        break;
+
+      case "sqlBatch":
+        promise.resolve(fromUtf8(sqlBatch(args.getInt(0), toUtf8(args.getString(1)))));
+        break;
+
+      case "sqlQuery":
+        promise.resolve(
+            fromUtf8(
+                sqlQuery(
+                    args.getInt(0),
+                    toUtf8(args.getString(1)),
+                    args.isNull(2) ? null : toUtf8(args.getString(2)))));
+        break;
+
+      case "sqlAttach":
+        sqlAttach(
+            args.getInt(0),
+            toUtf8(databasePath(args.getString(1))),
+            toUtf8(args.getString(2)));
+        promise.resolve(null);
+        break;
+
+      case "sqlQueryScoped":
+        promise.resolve(
+            fromUtf8(
+                sqlQueryScoped(
+                    args.getInt(0),
+                    toUtf8(args.getString(1)),
+                    toUtf8(args.getString(2)),
+                    args.isNull(3) ? null : toUtf8(args.getString(3)),
+                    toUtf8(args.getString(4)),
+                    args.isNull(5) ? null : toUtf8(args.getString(5)))));
+        break;
+
+      case "sqlClose":
+        sqlClose(args.getInt(0));
+        synchronized (mSqlHandles) {
+          mSqlHandles.remove(args.getInt(0));
+        }
+        promise.resolve(null);
+        break;
+
+      case "sqlDelete":
+        sqlDelete(toUtf8(databasePath(args.getString(0))));
+        promise.resolve(null);
         break;
 
       default:
@@ -200,6 +311,53 @@ class EdgeNative {
   }
 
   private native byte[] scrypt(byte[] data, byte[] salt, int n, int r, int p, int dklen);
+
+  /**
+   * Where an account's database lives.
+   *
+   * <p>Beside the disklet's own storage, so an account's database sits with the rest of its
+   * device-local state and is removed with it.
+   */
+  private String databasePath(String name) {
+    File folder = new File(mBase, "databases");
+    folder.mkdirs();
+    return new File(folder, name + ".db").getAbsolutePath();
+  }
+
+  /**
+   * Text for the SQL library, which reads UTF-8 up to a zero byte.
+   *
+   * <p>The JNI specification gives its own string functions a different encoding for emoji. Android
+   * does not follow it today, but calls that a bug, and a change would alter the text we store.
+   */
+  private static byte[] toUtf8(String text) {
+    if (text == null) return null;
+    byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+    return Arrays.copyOf(bytes, bytes.length + 1);
+  }
+
+  private static String fromUtf8(byte[] bytes) {
+    return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
+  }
+
+  // See android/src/main/cpp/edge-sql.h. These throw on failure, which `call`
+  // turns into a rejected promise like any other error. All text is `toUtf8`.
+  private native int sqlOpen(byte[] path, byte[] key);
+
+  private native byte[] sqlExec(int handle, byte[] statements);
+
+  private native byte[] sqlBatch(int handle, byte[] statements);
+
+  private native byte[] sqlQuery(int handle, byte[] sql, byte[] params);
+
+  private native void sqlAttach(int handle, byte[] path, byte[] alias);
+
+  private native byte[] sqlQueryScoped(
+      int handle, byte[] pluginId, byte[] walletPrefix, byte[] walletId, byte[] sql, byte[] params);
+
+  private native void sqlClose(int handle);
+
+  private native void sqlDelete(byte[] path);
 
   static {
     System.loadLibrary("edge-core-jni");

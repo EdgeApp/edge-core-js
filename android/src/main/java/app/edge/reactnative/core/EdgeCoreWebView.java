@@ -84,6 +84,7 @@ class EdgeCoreWebView extends WebView {
   protected void onDetachedFromWindow() {
     super.onDetachedFromWindow();
     destroy();
+    mNative.closeDatabases();
   }
 
   // file serving ----------------------------------------------------------

@@ -22,11 +22,9 @@ import { InfoCacheFile } from './context/info-cache-file'
 import {
   ChangeServiceSubscription,
   MergedTransaction,
-  TxFileJsons,
-  TxFileNames,
-  TxidHashes
+  TxFileNames
 } from './currency/wallet/currency-wallet-reducer'
-import { WalletCacheSeed } from './currency/wallet/wallet-cache-file'
+import { WalletCacheSeed } from './db/wallet-store'
 import { LoginStash } from './login/login-stash'
 import { LoginType, SessionKey } from './login/login-types'
 import {
@@ -63,6 +61,12 @@ export type RootAction =
         customTokens: EdgePluginMap<EdgeTokenMap>
         walletStates: EdgeWalletStates
       }
+    }
+  | {
+      // The account's wallet cache files could not be copied into its
+      // database, so this session must not write the cache either.
+      type: 'ACCOUNT_WALLET_CACHE_IMPORT_FAILED'
+      payload: { accountId: string }
     }
   | {
       // The account fires this when the user sorts or archives wallets.
@@ -217,7 +221,6 @@ export type RootAction =
       payload: {
         txs: EdgeTransaction[]
         walletId: string
-        txidHashes: TxidHashes
       }
     }
   | {
@@ -242,13 +245,6 @@ export type RootAction =
         detectedTokenIds: string[]
         enablingTokenIds: string[]
         walletId: string
-      }
-    }
-  | {
-      type: 'CURRENCY_ENGINE_GOT_TXS'
-      payload: {
-        walletId: string
-        tokenId: EdgeTokenId
       }
     }
   | {
@@ -372,22 +368,10 @@ export type RootAction =
       }
     }
   | {
-      // Called when a currency wallet's individual transaction metadata has changed.
-      type: 'CURRENCY_WALLET_FILE_CHANGED'
+      // Called when transactions get metadata files, on disk or only in memory.
+      type: 'CURRENCY_WALLET_FILES_NAMED'
       payload: {
-        creationDate: number
-        fileName: string
-        json: any
-        txid: string
-        txidHash: string
-        walletId: string
-      }
-    }
-  | {
-      // Called when a currency wallet's files have been loaded from disk.
-      type: 'CURRENCY_WALLET_FILES_LOADED'
-      payload: {
-        files: TxFileJsons
+        txFileNames: TxFileNames
         walletId: string
       }
     }
@@ -478,6 +462,7 @@ export type RootAction =
         changeServers: string[]
         infoCache: InfoCacheFile
         infoServers: string[]
+        ratesServer: string
         loginServers: string[]
         syncServers: string[]
         clientInfo: ClientInfo
@@ -486,6 +471,7 @@ export type RootAction =
         logSettings: EdgeLogSettings
         pluginsInit: EdgeCorePluginsInit
         skipBlockHeight: boolean
+        temporaryDatabase: boolean
         stashes: LoginStash[]
       }
     }

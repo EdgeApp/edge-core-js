@@ -1,23 +1,39 @@
 import { close, shareData } from 'yaob'
 
 import {
+  EdgeAccountTxQuery,
   EdgePasswordRules,
   EdgeStreamTransactionOptions,
   EdgeTransaction,
+  EdgeTx,
   EdgeWalletInfoFull
 } from './types/types'
 
-export interface InternalWalletStream {
+/**
+ * A stream as it crosses the bridge.
+ *
+ * YAOB carries an object with methods, but neither an async iterator nor the
+ * symbol that makes one, so the client side builds the iterator around this.
+ */
+export interface InternalStream<T> {
   next: () => Promise<{
     done: boolean
-    value: EdgeTransaction[]
+    value: T
   }>
 }
+
+export type InternalWalletStream = InternalStream<EdgeTransaction[]>
 
 export interface InternalWalletMethods {
   $internalStreamTransactions: (
     opts: EdgeStreamTransactionOptions
   ) => Promise<InternalWalletStream>
+}
+
+export interface InternalTransactionStoreMethods {
+  $internalStreamTxs: (
+    query: EdgeAccountTxQuery
+  ) => Promise<InternalStream<EdgeTx[]>>
 }
 
 /**
@@ -92,23 +108,27 @@ export function fixUsername(username: string): string {
 shareData({ fixUsername })
 
 /**
- * Synchronously constructs a transaction stream.
- * This method creates a secret internal stream,
- * which differs slightly from the AsyncIterableIterator protocol
- * because of YAOB limitations.
- * It then wraps the internal stream object with the correct API.
+ * Synchronously constructs an iterator around a stream on the core side,
+ * which opens on the first read.
  */
-export function streamTransactions(
-  this: InternalWalletMethods,
-  opts: EdgeStreamTransactionOptions
-): AsyncIterableIterator<EdgeTransaction[]> {
-  let stream: InternalWalletStream | undefined
+function iterateStream<T>(
+  open: () => Promise<InternalStream<T>>
+): AsyncIterableIterator<T> {
+  let stream: InternalStream<T> | undefined
   let streamClosed = false
 
-  const out: AsyncIterableIterator<EdgeTransaction[]> = {
+  const out: AsyncIterableIterator<T> = {
     next: async () => {
-      if (stream == null) stream = await this.$internalStreamTransactions(opts)
       if (!streamClosed) {
+        if (stream == null) {
+          const opened = await open()
+          // The client may have lost interest while the stream was opening:
+          if (streamClosed) {
+            close(opened)
+            return { done: true, value: undefined }
+          }
+          stream = opened
+        }
         const out = await stream.next()
         if (!out.done) return out
         close(stream)
@@ -122,10 +142,8 @@ export function streamTransactions(
      * This is necessary to prevent memory leaks over the bridge.
      */
     return: async () => {
-      if (stream != null && !streamClosed) {
-        close(stream)
-        streamClosed = true
-      }
+      if (stream != null && !streamClosed) close(stream)
+      streamClosed = true
       return { done: true, value: undefined }
     },
 
@@ -133,4 +151,21 @@ export function streamTransactions(
   }
   return out
 }
+
+/** One wallet's transactions, a batch at a time. */
+export function streamTransactions(
+  this: InternalWalletMethods,
+  opts: EdgeStreamTransactionOptions
+): AsyncIterableIterator<EdgeTransaction[]> {
+  return iterateStream(async () => await this.$internalStreamTransactions(opts))
+}
 shareData({ streamTransactions }, 'CurrencyWalletSync')
+
+/** Every page of an account-wide query, one after another. */
+export function streamTxs(
+  this: InternalTransactionStoreMethods,
+  query: EdgeAccountTxQuery
+): AsyncIterableIterator<EdgeTx[]> {
+  return iterateStream(async () => await this.$internalStreamTxs(query))
+}
+shareData({ streamTxs }, 'TransactionStoreSync')

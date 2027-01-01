@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- added: `EdgeAccount.transactions`, to query and search the transactions of every wallet in an encrypted database
+- added: `EdgeCurrencyEngineOptions.txDatabase` and `EdgeCorePluginOptions.pluginDatabase`, tables for plugin state
+- added: `damageAccountDatabases` for React Native, to test database recovery. It rejects unless the native code is built with `EDGE_CORE_TESTING`
+- added: `EdgeContextOptions.temporaryDatabase`, to log in without the stored transaction database
+- added: `EdgeFakeContextOptions.device` and `sqlDriver`, to share or replace a fake device's databases
+- changed: Every login opens a transaction database, using a temporary one if the stored one cannot open
+- changed: Warm logins load the account and wallets from the database instead of the wallet cache files
+- changed: Rename `EdgeCurrencyEngineOptions.walletLocalDisklet` to `legacyDisklet` and make it read-only (breaking)
+- fixed: An engine that rejects new user settings or custom tokens no longer closes the account
+
 ## 2.56.1 (2027-01-01)
 
 - fixed: Android native fetch returns HTTP error replies with their status and body instead of failing with the request URL.

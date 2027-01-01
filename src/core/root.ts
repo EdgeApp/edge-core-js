@@ -44,11 +44,13 @@ export async function makeContext(
     changeServer,
     hideKeys = false,
     infoServer,
+    ratesServer,
     loginServer,
     osType,
     osVersion,
     plugins: pluginsInit = {},
     skipBlockHeight = false,
+    temporaryDatabase = false,
     syncServer
   } = opts
   let { apiKey } = opts
@@ -67,6 +69,7 @@ export async function makeContext(
     'https://info1.edge.app',
     'https://info2.edge.app'
   ])
+  const ratesServerUrl = ratesServer ?? 'https://rates2.edge.app'
   const loginServers = toServerArray(
     loginServer,
     authServers.map(server => server.replace(/\/api$/, ''))
@@ -143,6 +146,7 @@ export async function makeContext(
       loginServers,
       infoCache,
       infoServers,
+      ratesServer: ratesServerUrl,
       syncServers,
       clientInfo,
       deviceDescription,
@@ -150,6 +154,7 @@ export async function makeContext(
       logSettings,
       pluginsInit,
       skipBlockHeight,
+      temporaryDatabase,
       stashes
     }
   })

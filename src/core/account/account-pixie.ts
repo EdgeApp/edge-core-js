@@ -13,35 +13,36 @@ import {
   EdgeAccount,
   EdgeCurrencyWallet,
   EdgePluginMap,
-  EdgeTokenMap,
-  EdgeWalletInfo,
-  EdgeWalletStates
+  EdgeTokenMap
 } from '../../types/types'
 import { makePeriodicTask } from '../../util/periodic-task'
 import { snooze } from '../../util/snooze'
+import { getCurrencyMultiplier } from '../currency/currency-selectors'
+import { importWalletCacheFiles } from '../currency/wallet/wallet-cache-import'
 import {
   bulkLoadWalletCaches,
-  forgetAccountCache,
-  rememberAccountCache,
-  seedWalletCachesFromAccount,
+  loadAccountSeed,
   walletCacheLoaderHooks
 } from '../currency/wallet/wallet-cache-loader'
+import {
+  closeAccountDatabase,
+  EdgeAccountDatabase,
+  findAccountDatabase,
+  getAccountDatabase,
+  openAccountDatabaseOnce
+} from '../db/account-database'
+import { fillFiatAmounts, TokenLookup } from '../db/rate-fill'
+import { logUnreadableTxs } from '../db/tx-query'
 import { syncLogin } from '../login/login'
 import { waitForPlugins } from '../plugins/plugins-selectors'
 import { RootProps, toApiInput } from '../root-pixie'
-import { makeLocalDisklet } from '../storage/repo'
 import {
   addStorageWallet,
   SYNC_INTERVAL,
   syncStorageWallet
 } from '../storage/storage-actions'
 import { makeAccountApi } from './account-api'
-import {
-  accountCacheSaverConfig,
-  loadAccountCache,
-  saveAccountCache
-} from './account-cache-file'
-import { AccountCacheFile, AccountCacheWallet } from './account-cleaners'
+import { AccountCacheSaver, makeAccountCacheSaver } from './account-cache-saver'
 import { loadAllWalletStates, reloadPluginSettings } from './account-files'
 import { AccountState, initialCustomTokens } from './account-reducer'
 import {
@@ -51,6 +52,18 @@ import {
 } from './custom-tokens'
 
 export const EXPEDITED_SYNC_INTERVAL = 5000
+
+/**
+ * How often to look for fiat amounts to fill.
+ *
+ * Not on every write: a hundred transactions arriving together want one pass,
+ * and the whole design is that a pass costs a query when there is nothing to
+ * do.
+ */
+export const fiatFillConfig = {
+  interval: 30 * 1000,
+  maxInterval: 10 * 60 * 1000
+}
 
 export interface AccountOutput {
   readonly accountApi: EdgeAccount
@@ -65,14 +78,18 @@ export type AccountProps = RootProps & {
 
 export type AccountInput = PixieInput<AccountProps>
 
-/**
- * The account cache saver's write chains, one per account (keyed by
- * the account's local disklet id). Module-level so a write left in
- * flight by a logout is still ahead of the next login's first save:
- * that save reads the newest slot only after the old write has
- * landed, and so never targets the slot the old write is filling.
- */
-const cacheWriteChains = new Map<string, Promise<void>>()
+/** Opens the account's database, or joins the open already under way. */
+function openDatabase(
+  input: AccountInput
+): Promise<EdgeAccountDatabase | null> {
+  const { accountId, accountState, state } = input.props
+  return openAccountDatabaseOnce(
+    toApiInput(input),
+    accountState.accountWalletInfo,
+    accountId,
+    { temporary: state.temporaryDatabase }
+  )
+}
 
 const accountPixie: TamePixie<AccountProps> = combinePixies({
   accountApi(input: AccountInput) {
@@ -103,7 +120,7 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
       async update() {
         const ai = toApiInput(input)
         const { accountId, accountState, log } = input.props
-        const { accountWalletInfo, accountWalletInfos } = accountState
+        const { accountWalletInfos } = accountState
 
         async function loadAllFiles(): Promise<void> {
           await Promise.all([
@@ -140,31 +157,52 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
           // Wait for the currency plugins (should already be loaded by now):
           await waitForPlugins(ai)
 
+          // Open the account database. `null` means the account logged out
+          // while it was opening. A device that cannot open one still logs
+          // in, so the user can always reach their keys:
+          const database = await openDatabase(input)
+          if (database == null) return await stopUpdates
+          if (database.openError != null) {
+            log.error(
+              `Login: using ${database.storage} storage: ${String(
+                database.openError
+              )}`
+            )
+          }
+          logUnreadableTxs(database.driver, message => log.error(message))
+          for (const warning of database.openWarnings) {
+            log.warn(`Login: ${warning}`)
+          }
+          if (database.reindexed.length > 0) {
+            log(`Login: reindexed ${database.reindexed.join(', ')}`)
+          }
+
+          // A device that still has the wallet cache files moves them into
+          // the database, once. The database itself is the marker. The files
+          // are deleted afterwards, so they only move into one that lasts:
+          if (database.storage === 'file') {
+            await importWalletCacheFiles(ai, accountId, database.driver)
+          }
+
           // Try the account boot cache. On a hit, seed Redux and emit
           // the API object right away, so wallets can start from their
-          // own caches without waiting for the repo sync or file loads.
+          // own rows without waiting for the repo sync or file loads.
           // The loads below then overwrite the seeded state
-          // authoritatively. On a miss (first login, schema bump,
-          // corruption) or an account with legacy Airbitz wallets
-          // (their infos cannot be cached), this is today's boot,
-          // unchanged:
-          const { cache: accountCache } = await loadAccountCache(
-            makeLocalDisklet(ai.props.io, accountWalletInfo.id)
-          )
-
-          // Keep the parsed file for the session, so a wallet the bulk
-          // seed misses looks its entry up here instead of re-reading
-          // both slots:
-          rememberAccountCache(accountId, accountCache)
-
-          if (accountCache != null && !accountCache.legacyWallets) {
+          // authoritatively. On a miss (first login, corruption) or an
+          // account with legacy Airbitz wallets (their infos cannot be
+          // cached), the account is emitted once everything has loaded:
+          const accountSeed =
+            database.storage === 'none'
+              ? undefined
+              : await loadAccountSeed(ai, database.driver)
+          if (accountSeed != null) {
             input.props.dispatch({
               type: 'ACCOUNT_CACHE_LOADED',
               payload: {
                 accountId,
-                configOtherMethodNames: accountCache.configOtherMethodNames,
-                customTokens: accountCache.customTokens,
-                walletStates: accountCache.walletStates
+                configOtherMethodNames: accountSeed.configOtherMethodNames,
+                customTokens: accountSeed.customTokens,
+                walletStates: accountSeed.walletStates
               }
             })
             input.onOutput(makeAccountApi(ai, accountId))
@@ -174,18 +212,8 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
               walletCacheLoaderHooks.onAccountSeed(accountId)
             }
 
-            // Seed every wallet's cache in one dispatch. The current
-            // schema carries them all in the file just read, so the
-            // warm path touches no further disk. A file written by an
-            // older version has none, so those wallets come from
-            // their own files this once, and the saver then folds
-            // them into the consolidated file:
-            const cachedWallets = Object.keys(accountCache.wallets)
-            if (cachedWallets.length > 0) {
-              seedWalletCachesFromAccount(ai, accountId, accountCache.wallets)
-            } else {
-              await bulkLoadWalletCaches(ai, accountId)
-            }
+            // Seed every wallet in one dispatch:
+            await bulkLoadWalletCaches(ai, accountId, database.driver)
 
             // The GUI already has the account, so retry transient
             // failures instead of leaving the session half-loaded
@@ -366,311 +394,32 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
   },
 
   /**
-   * Watches the account's cache-relevant Redux state and persists it
-   * to `accountCache.json`, so the next login can start its wallets
-   * before the account repo loads. Writes are throttled (trailing
-   * edge), never happen after logout, and stop after 3 consecutive
-   * failures to avoid log spam. The dirty set deliberately includes
-   * account-level `customTokens`: a saver that misses those wipes
-   * custom tokens on the next warm login.
+   * Keeps the account's boot state in the database, so the next login can
+   * start its wallets before the account repo loads. See
+   * `account-cache-saver.ts`; this is only the wiring.
    */
   cacheSaver(input: AccountInput) {
-    interface CacheSnapshot {
-      currencyWalletIds: string[]
-      customTokens: EdgePluginMap<EdgeTokenMap>
-      legacyWalletInfos: EdgeWalletInfo[]
-      walletStates: EdgeWalletStates
-
-      /**
-       * Reference identities of every active wallet's cache-relevant
-       * state. The Redux slices are immutable, so an unchanged
-       * reference means unchanged content, and this stays a cheap
-       * reference scan rather than a deep compare of the whole table.
-       */
-      walletStamp: unknown[]
-    }
-
-    function sameStamp(a: unknown[], b: unknown[]): boolean {
-      if (a.length !== b.length) return false
-      for (let i = 0; i < a.length; ++i) {
-        if (a[i] !== b[i]) return false
-      }
-      return true
-    }
-
-    let destroyed = false
-    let failures = 0
-    let lastSaved: CacheSnapshot | undefined
-    let timer: ReturnType<typeof setTimeout> | undefined
-
-    // Which of the two slots the next write lands in, resolved from
-    // disk on the first save. `undefined` means "not looked up yet":
-    let nextSlot: number | undefined
-
-    // Every write goes through one chain per account (keyed below by
-    // the account's local disklet id, in `cacheWriteChains`). `doSave`
-    // is async, so a throttle firing while a previous write is still
-    // in flight would otherwise let two saves read the same `nextSlot`
-    // and both write it, leaving the other slot two generations stale
-    // (and, on a platform whose writes are not atomic, interleaving in
-    // one file). The chain outlives this saver on purpose: a logout
-    // during a write cannot cancel the write, so the next login's
-    // saver waits behind it before resolving its own starting slot.
-
-    // Monotonic across writes, so a reader can tell the two slots
-    // apart. Seeded from whichever generation is on disk:
-    let sequence = 0
-
-    // The wallet table as last written, so wallets that are not
-    // running this session keep their cached state instead of being
-    // dropped by a save that only sees the active ones:
-    let lastWallets: { [walletId: string]: AccountCacheWallet } = {}
-
-    // The stamp computed by the `update` that armed the pending
-    // timer, so `doSave` records exactly what it wrote:
-    let pendingStamp: unknown[] = []
-
-    /**
-     * Reference identities of the state `collectWallets` reads, in a
-     * flat array, so `update` can tell whether anything the cache
-     * file actually stores has changed.
-     */
-    function collectWalletStamp(): unknown[] {
-      const { accountState, state } = input.props
-      const stamp: unknown[] = []
-      for (const walletId of accountState.activeWalletIds) {
-        const walletState = state.currency.wallets[walletId]
-        if (walletState == null) continue
-
-        // A wallet still loading its files is not written (see
-        // `collectWallets`), so its fields must not enter the stamp
-        // yet: a toggle made in that window would otherwise be
-        // stamped without being written, and a load that merges to
-        // the same list would never trigger the write that carries it:
-        const { fiatLoaded, nameLoaded, tokenFileEverLoaded } = walletState
-        if (!fiatLoaded || !nameLoaded || !tokenFileEverLoaded) {
-          stamp.push(null)
-          continue
-        }
-        stamp.push(
-          walletState.addresses,
-          walletState.balanceMap,
-          walletState.enabledTokenIds,
-          walletState.fiat,
-          walletState.name,
-          walletState.otherMethodNames,
-          walletState.publicWalletInfo,
-          walletState.stakingStatus
-        )
-      }
-      return stamp
-    }
-
-    /**
-     * Collects every active wallet's cache-relevant Redux state.
-     * This is the whole point of the consolidated file: one writer
-     * for the entire account, instead of one throttled writer per
-     * wallet all racing for the same bridge.
-     */
-    function collectWallets(): {
-      [walletId: string]: AccountCacheWallet
-    } {
-      const { accountState, state } = input.props
-
-      // Start from what the file already holds, so a wallet that is
-      // archived (or simply not running this session) keeps its cached
-      // boot state, the way its own file used to just sit on disk.
-      // Entries for wallets the account no longer has are dropped, so
-      // this cannot grow without bound. The wallet list is the test,
-      // not `walletStates`, which only lists wallets with an explicit
-      // state and would drop a plain wallet that is merely not loaded:
-      const wallets: { [walletId: string]: AccountCacheWallet } = {}
-      for (const walletId of Object.keys(lastWallets)) {
-        if (accountState.walletInfos[walletId] == null) continue
-        if (accountState.walletStates[walletId]?.deleted === true) continue
-        wallets[walletId] = lastWallets[walletId]
-      }
-
-      for (const walletId of accountState.activeWalletIds) {
-        const walletState = state.currency.wallets[walletId]
-        if (walletState == null) continue
-
-        // Skip a wallet that has not finished loading its
-        // authoritative files, so a cold start never caches
-        // placeholder values (the per-wallet saver's old guard). The
-        // token-file flag is the sticky one, so a resync, which clears
-        // `tokenFileLoaded` but keeps the enabled list, does not
-        // freeze this wallet's entry for the rest of the session:
-        const {
-          fiatLoaded,
-          nameLoaded,
-          publicWalletInfo,
-          tokenFileEverLoaded
-        } = walletState
-        if (!fiatLoaded || !nameLoaded || !tokenFileEverLoaded) continue
-        if (publicWalletInfo == null) continue
-
-        const balances: { [tokenId: string]: string } = {}
-        for (const [tokenId, balance] of walletState.balanceMap) {
-          balances[tokenId ?? ''] = balance
-        }
-
-        wallets[walletId] = {
-          walletInfo: publicWalletInfo,
-          name: walletState.name,
-          fiatCurrencyCode: walletState.fiat,
-          enabledTokenIds: walletState.enabledTokenIds,
-          balances,
-          addresses: walletState.addresses,
-          otherMethodNames: walletState.otherMethodNames,
-          stakingStatus: walletState.stakingStatus
-        }
-      }
-      return wallets
-    }
-
-    async function doSave(): Promise<void> {
-      const { accountId, accountState, state } = input.props
-
-      // Never write after logout. The destroy flag is what makes this
-      // reliable: redux-pixies serves a destroyed pixie its last props,
-      // so the state read below still reports the account as present
-      // and would let a write already on the chain through:
-      if (destroyed) return
-      if (state.accounts[accountId] == null) return
-
-      const snapshot: CacheSnapshot = {
-        currencyWalletIds: accountState.currencyWalletIds,
-        customTokens: accountState.customTokens,
-        legacyWalletInfos: accountState.legacyWalletInfos,
-        walletStates: accountState.walletStates,
-        walletStamp: pendingStamp
-      }
-
-      // Only legacy wallets that actually surface as currency wallets
-      // force a cold boot; a legacy repo whose wallet type has no
-      // loaded plugin was never visible in the first place:
-      const legacyWallets = snapshot.legacyWalletInfos.some(info =>
-        snapshot.currencyWalletIds.includes(info.id)
-      )
-
-      // Remember each plugin's otherMethods names. The plugin list is
-      // static for the whole session, so this needs no dirty tracking:
-      const configOtherMethodNames: EdgePluginMap<string[]> = {}
-      const { currency } = input.props.state.plugins
-      for (const pluginId of Object.keys(currency)) {
-        const { otherMethods } = currency[pluginId]
-        if (otherMethods == null) continue
-        const names = Object.keys(otherMethods).filter(
-          name => typeof (otherMethods as any)[name] === 'function'
-        )
-        if (names.length > 0) configOtherMethodNames[pluginId] = names
-      }
-
-      try {
-        const disklet = makeLocalDisklet(
-          input.props.io,
-          accountState.accountWalletInfo.id
-        )
-
-        // Resolve the starting slot once. A fresh session must not
-        // overwrite the generation it booted from, or a kill during
-        // this very first write would leave nothing intact:
-        if (nextSlot == null) {
-          const existing = await loadAccountCache(disklet)
-          nextSlot = existing.nextSlot
-          sequence = existing.cache?.sequence ?? 0
-          lastWallets = existing.cache?.wallets ?? {}
-        }
-
-        const wallets = collectWallets()
-        const file: AccountCacheFile = {
-          version: 2,
-          sequence: ++sequence,
-          customTokens: snapshot.customTokens,
-          legacyWallets,
-          walletStates: snapshot.walletStates,
-          configOtherMethodNames,
-          wallets
-        }
-        const startMs = Date.now()
-        nextSlot = await saveAccountCache(disklet, nextSlot, file)
-
-        // A wallet activated later this session seeds from the memo,
-        // so it has to follow the disk. A wallet created after boot
-        // has no entry anywhere else once it is archived. A logout
-        // during the write above already ran `forgetAccountCache`,
-        // and account ids never repeat, so re-memoing here would
-        // strand this file under an id that can never log in again:
-        if (!destroyed) rememberAccountCache(accountId, file)
-
-        // The write is this design's whole cost, and it is invisible
-        // from the outside. The saver's throttle bounds this to one
-        // line per `throttleMs`, but that runs for the whole session,
-        // so it ships at `info` and only a slow write earns `warn`:
-        const elapsedMs = Date.now() - startMs
-        const line = `Wallet cache: wrote generation ${sequence} with ${
-          Object.keys(wallets).length
-        } wallets in ${elapsedMs}ms`
-        if (elapsedMs > accountCacheSaverConfig.slowWriteMs) {
-          input.props.log.warn(line)
-        } else {
-          input.props.log(line)
-        }
-        lastWallets = wallets
-        failures = 0
-        lastSaved = snapshot
-      } catch (error: unknown) {
-        if (++failures >= 3) {
-          input.props.log.error(
-            `Account cache saver giving up after ${failures} failures: ${String(
-              error
-            )}`
-          )
-        }
-      }
-    }
+    let saver: AccountCacheSaver | undefined
 
     return {
       update() {
-        const { accountState } = input.props
-        if (accountState == null) return
-        if (failures >= 3 || timer != null) return
-
-        // Wait until the authoritative files have loaded,
-        // so a cold start never caches placeholder values:
-        const { customTokensLoaded, walletStatesLoaded } = accountState
-        if (!customTokensLoaded || !walletStatesLoaded) return
-
-        const walletStamp = collectWalletStamp()
-        if (
-          lastSaved != null &&
-          lastSaved.currencyWalletIds === accountState.currencyWalletIds &&
-          lastSaved.customTokens === accountState.customTokens &&
-          lastSaved.legacyWalletInfos === accountState.legacyWalletInfos &&
-          lastSaved.walletStates === accountState.walletStates &&
-          sameStamp(lastSaved.walletStamp, walletStamp)
-        ) {
-          return
-        }
-        pendingStamp = walletStamp
-
-        timer = setTimeout(() => {
-          timer = undefined
-          const key = accountState.accountWalletInfo.id
-          const chain = (cacheWriteChains.get(key) ?? Promise.resolve()).then(
-            doSave,
-            doSave
+        // The account exists only once its database is open, so the saver
+        // starts with it:
+        if (input.props.accountOutput?.accountApi == null) return
+        if (saver == null) {
+          const ai = toApiInput(input)
+          const { accountId } = input.props
+          const database = findAccountDatabase(ai, accountId)
+          if (database == null || database.storage === 'none') return
+          saver = makeAccountCacheSaver(input, () =>
+            getAccountDatabase(ai, accountId)
           )
-          cacheWriteChains.set(key, chain)
-          chain.catch(error => input.props.onError(error))
-        }, accountCacheSaverConfig.throttleMs)
+        }
+        saver.update()
       },
 
       destroy() {
-        destroyed = true
-        forgetAccountCache(input.props.accountId)
-        if (timer != null) clearTimeout(timer)
+        saver?.destroy()
       }
     }
   },
@@ -709,6 +458,221 @@ const accountPixie: TamePixie<AccountProps> = combinePixies({
       //   lastWallets = input.props.output.currency.wallets
       //   if (accountOutput.accountApi != null) update(accountOutput.accountApi)
       // }
+    }
+  },
+
+  /**
+   * Owns the account's database for the lifetime of the login.
+   *
+   * The login task opens it and reports a failure; this only makes sure the
+   * close happens on logout, whenever the open finishes. A rejected update
+   * would tear down the whole pixie tree, so the rejection is logged here
+   * and left to the login task to turn into a failed login.
+   */
+  database(input: AccountInput) {
+    return {
+      async update() {
+        const { log } = input.props
+        try {
+          await openDatabase(input)
+        } catch (error: unknown) {
+          log.error(error)
+        }
+        return await stopUpdates
+      },
+
+      destroy() {
+        closeAccountDatabase(toApiInput(input), input.props.accountId)
+      }
+    }
+  },
+
+  /**
+   * Keeps the fiat column filling.
+   *
+   * Runs on a timer rather than on every write, because coverage is the point:
+   * a hundred transactions arriving together want one pass, not a hundred.
+   * Every pass is a no-op once the cache covers what is stored, so the steady
+   * state costs one cheap query. While some amounts stay blank, passes that
+   * fill nothing get further apart, until a transaction changes. So do passes
+   * that fail, and only the first failure in a row is reported as an error.
+   * What a failure puts off is asking the server: a transaction that changes in
+   * the meantime still gets a pass, over the rates already in the cache.
+   *
+   * A periodic task runs its first pass the moment it starts, so it starts
+   * only once the database is open. An open that fails is the login task's
+   * to report, not this one's.
+   */
+  fiatFill(input: AccountInput) {
+    let destroyed = false
+    const missing = new Set<string>()
+
+    const lookupToken: TokenLookup = (pluginId, tokenId) => {
+      const { accountState, state } = input.props
+      if (tokenId != null) {
+        // Until these load, a custom token can hide the builtin one it shares
+        // an id with:
+        if (accountState.builtinTokens[pluginId] == null) return
+        const token = accountState.allTokens[pluginId]?.[tokenId]
+        // Without a multiplier an amount has no value to show:
+        const multiplier = token?.denominations[0]?.multiplier
+        if (token == null || multiplier == null) return
+        return { currencyCode: token.currencyCode, multiplier }
+      }
+      const plugin = state.plugins.currency[pluginId]
+      if (plugin == null) return
+      const { currencyInfo } = plugin
+      return {
+        currencyCode: currencyInfo.currencyCode,
+        multiplier: getCurrencyMultiplier(
+          currencyInfo,
+          {},
+          currencyInfo.currencyCode
+        )
+      }
+    }
+
+    // The tokens whose multipliers the stored ones have been compared with:
+    let checkedTokens: EdgePluginMap<EdgeTokenMap> | undefined
+
+    // Consecutive passes that failed, and that had nothing new to fill:
+    let failures = 0
+    let lastCause: string | undefined
+    let idlePasses = 0
+
+    // After a failure, when the server may be asked again:
+    let retryAt = 0
+    // Whether something changed that no pass since has looked at:
+    let changed = false
+    let running = false
+
+    /** The usual delay, longer the more passes have come to nothing. */
+    function backoff(): number {
+      const { interval, maxInterval } = fiatFillConfig
+      const waits = Math.max(failures, idlePasses)
+      return Math.min(interval * 2 ** waits, maxInterval)
+    }
+
+    function updateDelay(): void {
+      if (failures === 0) return task.setDelay(backoff())
+      const wait = Math.max(0, retryAt - Date.now())
+      task.setDelay(changed ? Math.min(fiatFillConfig.interval, wait) : wait)
+    }
+
+    /** Fills until there is no progress to make, and says if there was any. */
+    async function fill(
+      cacheOnly: boolean,
+      onError: (error: unknown) => void
+    ): Promise<boolean> {
+      let progress = false
+      // Passes run back to back while there is progress to make, so a long
+      // history does not wait out the interval between one and the next. One
+      // the server refused any part of ends it, so the task can back off:
+      // eslint-disable-next-line no-unmodified-loop-condition -- `destroy` sets it
+      while (!destroyed) {
+        const { accountId, accountState, io, state } = input.props
+        const database = getAccountDatabase(toApiInput(input), accountId)
+        if (database.rateDriver == null) return progress
+        const { allTokens } = accountState
+
+        const missingBefore = missing.size
+        let failed = false
+        const result = await fillFiatAmounts({
+          driver: database.driver,
+          rateDriver: database.rateDriver,
+          fetch: io.fetch,
+          server: state.ratesServer,
+          cacheOnly,
+          checkTokens: allTokens !== checkedTokens,
+          lookupToken,
+          missing,
+          onError(error) {
+            failed = true
+            onError(error)
+          },
+          onFetch: () => database.fiatBackfill.set(true)
+        })
+        checkedTokens = allTokens
+        // The account may have logged out during the pass:
+        if (destroyed) return progress
+        if (result.changed.length > 0) database.changed(result.changed)
+        if (result.complete) database.fiatBackfill.set(false)
+
+        const advanced = result.rates > 0 || missing.size > missingBefore
+        progress = progress || advanced || result.changed.length > 0
+        if (result.complete || failed || !advanced) return progress
+      }
+      return progress
+    }
+
+    const task = makePeriodicTask(async () => {
+      const errors: unknown[] = []
+      const cacheOnly = failures > 0 && Date.now() < retryAt
+      running = true
+      changed = false
+      const progress = await fill(cacheOnly, error => errors.push(error)).catch(
+        (error: unknown) => {
+          errors.push(error)
+          return false
+        }
+      )
+      running = false
+      if (destroyed) return
+
+      if (errors.length === 0 && cacheOnly) {
+        // This says nothing about whether the server works again.
+      } else if (errors.length === 0) {
+        if (failures > 0) {
+          input.props.log.warn(
+            `Fiat rates: working again after ${failures} failures`
+          )
+        }
+        failures = 0
+        lastCause = undefined
+        idlePasses = progress || changed ? 0 : idlePasses + 1
+      } else {
+        const cause = String(errors[0])
+        if (failures === 0) input.props.onError(errors[0])
+        else if (cause !== lastCause)
+          input.props.log.warn(`Fiat rates: ${cause}`)
+        lastCause = cause
+        ++failures
+        retryAt = Date.now() + backoff()
+      }
+      updateDelay()
+    }, fiatFillConfig.interval)
+
+    /** Goes back to the short interval, since there may be amounts to fill. */
+    function wake(): void {
+      if (destroyed) return
+      if (failures > 0 || running) {
+        // One pass covers every change before it, and one that is running sets
+        // the delay itself once it is done:
+        if (changed) return
+        changed = true
+        if (running) return
+      } else {
+        if (idlePasses === 0) return
+        idlePasses = 0
+      }
+      updateDelay()
+      task.stop()
+      task.start({ wait: true })
+    }
+
+    return {
+      async update() {
+        const database = await openDatabase(input).catch(() => null)
+        if (database != null && !destroyed) {
+          database.onChanged(wake)
+          task.start()
+        }
+        return await stopUpdates
+      },
+      destroy() {
+        destroyed = true
+        task.stop()
+      }
     }
   },
 

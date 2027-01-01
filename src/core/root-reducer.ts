@@ -19,11 +19,13 @@ export interface RootState {
   readonly hideKeys: boolean
   readonly infoCache: InfoCacheFile
   readonly infoServers: string[]
+  readonly ratesServer: string
   readonly lastAccountId: string
   readonly logSettings: EdgeLogSettings
   readonly paused: boolean
   readonly ready: boolean
   readonly skipBlockHeight: boolean
+  readonly temporaryDatabase: boolean
   readonly syncServers: string[]
 
   // Children reducers:
@@ -118,6 +120,10 @@ export const reducer = buildReducer<RootState, RootAction, RootState>({
     return state
   },
 
+  ratesServer(state = '', action): string {
+    return action.type === 'INIT' ? action.payload.ratesServer : state
+  },
+
   infoServers(state = [], action): string[] {
     return action.type === 'INIT' ? action.payload.infoServers : state
   },
@@ -146,6 +152,10 @@ export const reducer = buildReducer<RootState, RootAction, RootState>({
 
   skipBlockHeight(state = false, action): boolean {
     return action.type === 'INIT' ? action.payload.skipBlockHeight : state
+  },
+
+  temporaryDatabase(state = false, action): boolean {
+    return action.type === 'INIT' ? action.payload.temporaryDatabase : state
   },
 
   syncServers(state = [], action): string[] {

@@ -30,6 +30,7 @@ export async function addStorageWallet(
     payload: {
       id: walletInfo.id,
       initialState: {
+        changeCount: 0,
         localDisklet,
         paths,
         status,

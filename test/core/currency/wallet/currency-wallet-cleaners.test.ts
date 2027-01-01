@@ -1,7 +1,11 @@
 import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
-import { asEdgeTxAction } from '../../../../src/core/currency/wallet/currency-wallet-cleaners'
+import {
+  asEdgeTxAction,
+  asTransactionFile
+} from '../../../../src/core/currency/wallet/currency-wallet-cleaners'
+import { toTxMetaDoc } from '../../../../src/core/db/meta-writer'
 import {
   EdgeTxActionSwap,
   EdgeTxActionSwapSend
@@ -92,5 +96,34 @@ describe('currency wallet cleaners', function () {
         payoutAddress: 'somewhere'
       })
     ).to.throw()
+  })
+  it('keeps the rest of a file whose fiat amount is no number', function () {
+    const makeRaw = (amount: number | null): object => ({
+      txid: 'a',
+      internal: true,
+      creationDate: 1500000000,
+      currencies: {},
+      tokens: {
+        '': {
+          metadata: {
+            exchangeAmount: { 'iso:EUR': amount, 'iso:USD': 2 },
+            name: 'Rent'
+          }
+        }
+      }
+    })
+    const expected = { exchangeAmount: { 'iso:USD': 2 }, name: 'Rent' }
+
+    // JSON has no `NaN`, so an older version saved it as `null`:
+    const file = asTransactionFile(makeRaw(null))
+    expect(file.tokens.get(null)?.metadata).deep.includes(expected)
+
+    // It does not reach the disk any more:
+    const doc = toTxMetaDoc(
+      asTransactionFile(makeRaw(NaN)),
+      {},
+      { fileDirty: true }
+    )
+    expect(JSON.parse(doc).tokens[''].metadata).deep.equals(expected)
   })
 })

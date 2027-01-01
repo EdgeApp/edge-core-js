@@ -30,6 +30,7 @@ declare module 'react-native' {
       bundleBaseUri: string
       rootBaseUri: string
     }
+    damageAccountDatabases: (mode: string) => Promise<unknown>
   }
 
   interface NativeModulesStatic {
