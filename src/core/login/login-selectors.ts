@@ -32,8 +32,9 @@ export function getStashByUsername(
 
 /**
  * Finds the login stash to use when asking the server about a username.
- * If the server has given us a voucher for that name, this is where it is.
- * The voucher can be an old one, if the name has moved to another account.
+ * If the name has moved to an account this device has not opened yet,
+ * that one is just a name with a voucher, so it comes first.
+ * The voucher can be an old one, if the name has moved again.
  * That costs one failed try, and then `saveOtpError` removes the voucher.
  */
 export function getVoucherStashByUsername(
@@ -42,7 +43,7 @@ export function getVoucherStashByUsername(
 ): LoginStash | undefined {
   return (
     findStashesByUsername(ai, username).find(
-      stash => stash.voucherId != null
+      stash => stash.voucherId != null && !hasContents(stash)
     ) ?? getStashByUsername(ai, username)
   )
 }

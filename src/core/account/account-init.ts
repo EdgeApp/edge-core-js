@@ -155,18 +155,23 @@ export async function makeAccount(
     }
   })
 
-  return await waitForAccount(ai, ai.props.state.lastAccountId)
+  return await waitForAccount(ai, ai.props.state.lastAccountId, sessionKey)
 }
 
 /**
  * Waits for the account API to appear and returns it.
  */
-function waitForAccount(ai: ApiInput, accountId: string): Promise<EdgeAccount> {
+function waitForAccount(
+  ai: ApiInput,
+  accountId: string,
+  sessionKey: SessionKey
+): Promise<EdgeAccount> {
   const out: Promise<EdgeAccount> = ai.waitFor(
     (props: RootProps): EdgeAccount | undefined => {
       const accountState: AccountState | undefined =
         props.state.accounts[accountId]
-      if (accountState == null) {
+      // A closing context adds no account, so this can be an older one:
+      if (accountState?.sessionKey !== sessionKey) {
         throw new Error('The account closed before the login finished')
       }
       if (accountState.loadFailure != null) throw accountState.loadFailure

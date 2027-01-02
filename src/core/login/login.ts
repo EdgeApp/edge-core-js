@@ -54,6 +54,7 @@ import {
   findDueBoxes,
   findStoredChild,
   getBoxId,
+  hasContents,
   mergeCreatedStash,
   mergeKeyBoxes,
   renameStash,
@@ -702,10 +703,13 @@ async function saveOtpError(
   const storedRootId = findRootId(ai, requestStart, loginId)
 
   // If the username belongs to a different login than the one we have asked
-  // with, then the voucher we have sent is of no more use for that name:
+  // with, then a login that is just a name has no more use for its voucher.
+  // A login with contents can still need it, since its PIN does not go by name:
   if (!isKnown && givenTree.voucherId != null) {
     await updateStash(ai, givenTree.loginId, stash =>
-      stash == null || stash.voucherId !== givenTree.voucherId
+      stash == null ||
+      hasContents(stash) ||
+      stash.voucherId !== givenTree.voucherId
         ? undefined
         : { ...stash, voucherAuth: undefined, voucherId: undefined }
     )
@@ -1116,6 +1120,9 @@ async function sendLoginKeys(
     keyBoxes: boxes,
     newSyncKeys: []
   })
+
+  // A closing context does not wait for this. The keys stay stored,
+  // so at worst a later sync sends them again:
   await loginFetch(ai, 'POST', '/v2/login/keys', request)
 
   // The boxes stay unlisted until the server lists them:

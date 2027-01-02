@@ -41,6 +41,7 @@ import {
   addWallet,
   applyWallet,
   changeStash,
+  edgeLogin,
   getAppKey,
   getDbLogin,
   getStash,
@@ -527,16 +528,9 @@ describe('stored login', function () {
         voucherId: 'old-voucher'
       }
       const path = `logins/${base58.stringify(loginId)}.json`
-      // Only the voucher goes, since it is not for this name:
-      const text = JSON.stringify(
-        wasLoginStash({
-          ...oldTree,
-          voucherAuth: undefined,
-          voucherId: undefined
-        })
-      )
+      const text = JSON.stringify(wasLoginStash(oldTree))
       const disklet = makeMemoryDisklet()
-      await disklet.setText(path, JSON.stringify(wasLoginStash(oldTree)))
+      await disklet.setText(path, text)
       const device = await world.makeDevice({ cleanDevice: true, disklet })
       getDbLogin(world.db).otpKey = new Uint8Array(10).fill(7)
       if (!hasVoucher) hideVouchers(device)
@@ -597,11 +591,6 @@ describe('stored login', function () {
       const loginId = new Uint8Array(32).fill(7)
       for (const stash of [
         {
-          ...getStash(source),
-          otpKey: dbLogin.otpKey,
-          passwordBox: undefined
-        },
-        {
           ...(isOpened ? getStash(source) : getEmptyStash('js test 0')),
           lastLogin: new Date('2020-01-01'),
           loginId,
@@ -609,6 +598,11 @@ describe('stored login', function () {
           passwordBox: undefined,
           voucherAuth: new Uint8Array(32),
           voucherId: 'old-voucher'
+        },
+        {
+          ...getStash(source),
+          otpKey: dbLogin.otpKey,
+          passwordBox: undefined
         }
       ]) {
         await disklet.setText(
@@ -638,15 +632,62 @@ describe('stored login', function () {
       }
       expect(dbLogin.vouchers.length).equals(1)
 
-      // The other login is still there, just without the voucher:
+      // The other login is still there. Its PIN can need the voucher:
       const { stash } = getStashById(ai, loginId)
       expect(stash.username).equals('js test 0')
-      expect(stash.voucherId).equals(undefined)
+      expect(stash.voucherId).equals(isOpened ? 'old-voucher' : undefined)
       expect(stash.keyBoxes?.map(getBoxId)).deep.equals(
         isOpened ? getStash(source).keyBoxes?.map(getBoxId) : undefined
       )
       expect((await listLoginFiles(disklet)).length).equals(2)
     }
+  })
+
+  it('a one-time-code error without a voucher changes nothing', async function () {
+    for (const isOpened of [false, true]) {
+      const world = makeTestWorld()
+      const device = await makeUsedDevice(world)
+      const before: LoginStash = {
+        ...(isOpened ? getStash(device) : getEmptyStash('js test 0')),
+        lastLogin: new Date('2020-01-01'),
+        loginId: rootKey.loginId,
+        passwordBox: undefined,
+        voucherAuth: new Uint8Array(32),
+        voucherId: 'voucher'
+      }
+      await updateStash(device.ai, rootKey.loginId, () => before)
+      getDbLogin(world.db).otpKey = new Uint8Array(10).fill(7)
+      hideVouchers(device)
+      await expectRejection(
+        device.context.loginWithPassword(username, password),
+        'OtpError: Invalid OTP token'
+      )
+      expect(getStash(device)).deep.equals(before)
+      await device.context.close()
+    }
+  })
+
+  it('a device that has only opened an app login finds it by name', async function () {
+    const world = await setup()
+    const appId = 'test-child'
+    const device = await world.makeDevice({ appId, cleanDevice: true })
+    const { ai, context } = device
+    await (await edgeLogin(world.account, device)).logout()
+
+    // The root login is just a name here, and so is this newer one:
+    expect(getStash(device).loginAuthBox).equals(undefined)
+    const loginId = new Uint8Array(32).fill(7)
+    await updateStash(ai, loginId, () => ({
+      ...getEmptyStash('js test 0'),
+      loginId,
+      voucherAuth: new Uint8Array(32),
+      voucherId: 'voucher'
+    }))
+    expect(getStashByUsername(ai, 'js test 0')?.loginId).deep.equals(
+      rootKey.loginId
+    )
+    const account = await context.loginWithPIN(username, pin)
+    expect(account.appId).equals(appId)
   })
 
   it('an offline login opens the account this device knows', async function () {
@@ -1625,24 +1666,30 @@ describe('stored login', function () {
   })
 
   it('closing a context waits for a new login key', async function () {
-    const world = makeTestWorld()
-    const device = await world.makeDevice()
-    getDbLogin(world.db).loginAuthBox = undefined
-    const answer = holdAnswer('/v2/login/secret')
-    const login = device.context.loginWithPIN(username, pin)
-    const failing = expectRejection(
-      login,
-      'Error: The account closed before the login finished'
-    )
-    await answer.arrived
-    const closing = device.context.close()
-    await snooze(20)
-    answer.release()
-    await closing
-    await failing
-    const { loginAuthBox } = await readStash(device.disklet)
-    expect(loginAuthBox).not.equals(undefined)
-    expect(loginAuthBox).deep.equals(getDbLogin(world.db).loginAuthBox)
+    // Another open account must not take the place of this one:
+    for (const hasOther of [false, true]) {
+      const world = makeTestWorld()
+      const device = await world.makeDevice()
+      if (hasOther) {
+        await device.context.createAccount({ username: 'another one', pin })
+      }
+      getDbLogin(world.db).loginAuthBox = undefined
+      const answer = holdAnswer('/v2/login/secret')
+      const login = device.context.loginWithPIN(username, pin)
+      const failing = expectRejection(
+        login,
+        'Error: The account closed before the login finished'
+      )
+      await answer.arrived
+      const closing = device.context.close()
+      await snooze(20)
+      answer.release()
+      await closing
+      await failing
+      const { loginAuthBox } = await readStash(device.disklet)
+      expect(loginAuthBox).not.equals(undefined)
+      expect(loginAuthBox).deep.equals(getDbLogin(world.db).loginAuthBox)
+    }
   })
 
   it('a closing context does not send a new login key', async function () {

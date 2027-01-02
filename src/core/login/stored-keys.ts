@@ -694,7 +694,7 @@ function useOlderStash(
   const unlistedKeyBoxes = unlistKeyBoxes(
     keyBoxes,
     merged.unlistedKeyBoxes,
-    newer.keyBoxes,
+    merged.keyBoxes,
     now
   )
   const out: LoginStash = {

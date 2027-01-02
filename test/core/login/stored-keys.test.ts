@@ -458,6 +458,29 @@ describe('stored keys', function () {
     expect((await context.loginWithPIN(username, pin)).appId).equals('')
   })
 
+  it('a new duress session drops the PIN setting of a login set aside', async function () {
+    const { account, db, device } = await setup()
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    const duress = await device.context.loginWithPIN(username, '0000')
+    await duress.changePin({ enableLogin: false })
+    await duress.logout()
+    const { loginId } = getAppKey(device, '.duress')
+    const { children = [] } = getStash(device)
+    await changeStash(device, {
+      asideChildren: children.filter(child => child.appId === '.duress'),
+      children: children.filter(child => child.appId !== '.duress')
+    })
+    expect(getStash(device).asideChildren?.[0].fakePinDisabled).equals(true)
+    device.ai.props.dispatch({ type: 'LOGIN_DURESS_MODE_DISABLED' })
+    device.ai.props.dispatch({ type: 'LOGIN_DURESS_MODE_ENABLED' })
+
+    // The server still lists this login, so it comes back:
+    touchServer(db)
+    await syncLogin(device.ai, rootKey)
+    expect(getStash(device, loginId).pin2Key).not.equals(undefined)
+    expect(getStash(device, loginId).fakePinDisabled).equals(undefined)
+  })
+
   it('keeps a PIN setting that changes during a sync', async function () {
     const { db, device } = await setup()
     for (const fakePinDisabled of [true, false]) {
@@ -588,6 +611,10 @@ describe('stored keys', function () {
       unlistedKeyBoxes: [{ ...first, ...extra }]
     })
 
+    // The newer one of two files can be just a name:
+    const name = makeStash(1, { keyBoxes: [box] })
+    const older = { ...unlistedFirst, keyBoxes: [makePlainBox(2)] }
+
     // The server can leave out a key that it has listed again:
     const merged = mergeKeyBoxes([], listed, listed, rootKey.loginKey)
     for (const stash of [
@@ -596,7 +623,8 @@ describe('stored keys', function () {
       mergeReceivedStash(unlistedFirst, unlisted),
       mergeReceivedStash(unlisted, unlistedFirst),
       mergeOlderStash(unlisted, listed),
-      mergeOlderStash(unlisted, unlistedFirst)
+      mergeOlderStash(unlisted, unlistedFirst),
+      mergeOlderStash(name, older)
     ]) {
       const text = JSON.stringify(wasLoginStash(stash))
       const { unlistedKeyBoxes = [] } = asLoginStash(JSON.parse(text))
@@ -1773,7 +1801,14 @@ describe('stored keys', function () {
         child.appId === childAppId
           ? {
               ...child,
-              unlistedKeyBoxes: [{ ...makeDated(2, 2000, childKey), ...extra }]
+              unlistedKeyBoxes: [
+                {
+                  // The server has listed this one with a later date:
+                  ...makeDated(2, 9000, childKey),
+                  ...extra,
+                  firstCreated: new Date(2000)
+                }
+              ]
             }
           : child
       ),
