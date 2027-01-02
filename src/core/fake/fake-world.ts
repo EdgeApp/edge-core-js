@@ -100,12 +100,14 @@ async function saveRepo(
  * or a writer on the file it already wrote, and interleave something
  * else in that window. The fetch hook runs before each request to the
  * fake server, so a test can fail one by throwing, or slip another
- * request in ahead of it.
+ * request in ahead of it. `onFetched` runs once the server has answered,
+ * so throwing there loses the answer but not the request.
  */
 export const fakeWorldTestConfig: {
   readGate?: Promise<void>
   writeGate?: Promise<void>
   onFetch?: (method: string, uri: string) => Promise<void>
+  onFetched?: (method: string, uri: string) => Promise<void>
 } = {}
 
 function makeGatedDisklet(disklet: Disklet): Disklet {
@@ -163,7 +165,9 @@ export function makeFakeWorld(
       const serverFetch = makeFetchFunction(fakeServer)
       const fakeFetch: EdgeFetchFunction = async (uri, opts) => {
         await fakeWorldTestConfig.onFetch?.(opts?.method ?? 'GET', uri)
-        return await serverFetch(uri, opts)
+        const out = await serverFetch(uri, opts)
+        await fakeWorldTestConfig.onFetched?.(opts?.method ?? 'GET', uri)
+        return out
       }
       const fetch: EdgeFetchFunction = !allowNetworkAccess
         ? fakeFetch

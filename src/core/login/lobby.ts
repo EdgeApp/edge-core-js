@@ -11,12 +11,17 @@ import {
   EdgeLobbyRequest,
   LobbyPayload
 } from '../../types/server-types'
-import { EdgeIo } from '../../types/types'
+import {
+  asMaybeUsernameError,
+  EdgeIo,
+  WalletShareError
+} from '../../types/types'
 import { decryptText, encrypt } from '../../util/crypto/crypto'
 import { hmacSha256, sha256 } from '../../util/crypto/hashes'
 import { verifyData } from '../../util/crypto/verify'
 import { base58, utf8 } from '../../util/encoding'
 import { makePeriodicTask } from '../../util/periodic-task'
+import { timeout } from '../../util/promise'
 import { snooze } from '../../util/snooze'
 import { ApiInput } from '../root-pixie'
 import { loginFetch } from './login-fetch'
@@ -29,6 +34,15 @@ type KeyPair = elliptic.ec.KeyPair
 // How many times to read a lobby back after replying to it, and how far apart:
 const READ_BACK_TRIES = 3
 const READ_BACK_GAP_MS = 1000
+
+// A lobby that keeps failing gets polled less often, down to this fraction:
+const MAX_POLL_SLOWDOWN = 10
+
+/** Mutable, so tests do not have to wait as long as a person would. */
+export const lobbyConfig = {
+  // How long to keep trying to read a lobby back, all tries together:
+  readBackLimitMs: 10000
+}
 
 interface LobbyEvents {
   // A reply arrived that we cannot decrypt or parse.
@@ -44,7 +58,10 @@ export interface LobbyInstance {
   readonly on: OnEvents<LobbyEvents>
 
   /**
-   * Stops listening, and answers our own request so nobody else can.
+   * Stops listening, and answers our own request. The server still takes
+   * replies after that, so this only ends the lobby for senders that use
+   * `sendFirstLobbyReply`, which refuse one that has any reply at all.
+   * Nobody reads what the answer says.
    * Only the first call sends anything; later ones share its result.
    */
   readonly shut: () => Promise<void>
@@ -122,7 +139,11 @@ export async function makeLobby(
   // Create the task:
   const [on, emit]: Events<LobbyEvents> = makeEvents()
   const replies: unknown[] = []
+  let failures = 0
   const pollLobby = async (): Promise<void> => {
+    // The app is in the background, so wait until it comes back:
+    if (ai.props.state.paused) return
+
     const clean = asLobbyPayload(
       await loginFetch(ai, 'GET', '/v2/lobby/' + lobbyId)
     )
@@ -140,9 +161,13 @@ export async function makeLobby(
       emit('reply', fixedReply)
       replies.push(fixedReply)
     }
+    failures = 0
+    task.setDelay(period)
   }
   const task = makePeriodicTask(pollLobby, period, {
     onError(error) {
+      task.setDelay(period * Math.min(2 ** failures, MAX_POLL_SLOWDOWN))
+      ++failures
       emit('error', error)
     }
   })
@@ -228,29 +253,45 @@ async function postLobbyReply(
 /**
  * Encrypts and sends a reply to a lobby that takes only one.
  * Throws if the lobby already has a reply, or if another reply beats ours.
+ * @param onSend Runs right before the reply goes out, and can throw to stop it.
  */
 export async function sendFirstLobbyReply(
   ai: ApiInput,
   lobbyId: string,
-  replyData: unknown
+  replyData: unknown,
+  onSend: () => void = () => {}
 ): Promise<void> {
   const { io } = ai.props
 
-  const { replies, request } = await fetchLobby(ai, lobbyId)
-  if (replies.length > 0) throw new Error('This request is no longer open')
+  const { replies, request } = await fetchLobby(ai, lobbyId).catch(
+    (error: unknown) => {
+      // The server has one status code for every kind of missing thing:
+      if (asMaybeUsernameError(error) == null) throw error
+      throw new WalletShareError('notFound')
+    }
+  )
+  if (replies.length > 0) throw new WalletShareError('closed')
 
   const reply = encryptLobbyReply(io, request.publicKey, replyData)
-  await postLobbyReply(ai, lobbyId, reply)
+  onSend()
+  let failure: { error: unknown } | undefined
+  try {
+    await postLobbyReply(ai, lobbyId, reply)
+  } catch (error: unknown) {
+    // The reply may still have arrived, if only the server's answer got lost:
+    failure = { error }
+  }
 
   // The server keeps every reply, in order, so see whose came first:
   const first = await readFirstReply(ai, lobbyId)
   if (first != null && !verifyData(first.publicKey, reply.publicKey)) {
-    throw new Error('This request is no longer open')
+    throw new WalletShareError('closed')
   }
+  if (first == null && failure != null) throw failure.error
 }
 
 /**
- * Reads the first reply in a lobby we have just replied to.
+ * Reads the first reply in a lobby we have just replied to, if any.
  * If the lobby stays unreadable, returns undefined instead of failing:
  * our reply is already there, so the other side may well have it.
  */
@@ -258,10 +299,14 @@ async function readFirstReply(
   ai: ApiInput,
   lobbyId: string
 ): Promise<EdgeLobbyReply | undefined> {
-  for (let i = 0; i < READ_BACK_TRIES; ++i) {
+  const deadline = Date.now() + lobbyConfig.readBackLimitMs
+  for (let i = 0; i < READ_BACK_TRIES && Date.now() < deadline; ++i) {
     if (i > 0) await snooze(READ_BACK_GAP_MS)
     try {
-      const { replies } = await fetchLobby(ai, lobbyId)
+      const { replies } = await timeout(
+        fetchLobby(ai, lobbyId),
+        deadline - Date.now()
+      )
       return replies[0]
     } catch (error: unknown) {
       ai.props.log.warn('Could not read the lobby back:', error)

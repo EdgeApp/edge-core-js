@@ -10,6 +10,7 @@ import {
 } from '../../../src/core/login/lobby'
 import { makeFakeEdgeWorld, makeFakeIo } from '../../../src/index'
 import { wasEdgeLobbyReply } from '../../../src/types/server-cleaners'
+import { snooze } from '../../../src/util/snooze'
 import { expectRejection } from '../../expect-rejection'
 
 const quiet = { onLog() {} }
@@ -21,6 +22,7 @@ const contextOptions = { apiKey: '', appId: '' }
 describe('edge login lobby', function () {
   afterEach(function () {
     fakeWorldTestConfig.onFetch = undefined
+    fakeWorldTestConfig.onFetched = undefined
   })
 
   it('round-trip data', function () {
@@ -94,6 +96,43 @@ describe('edge login lobby', function () {
     await expectRejection(broken.shut())
     expect(failures).equals(failuresOnce)
     broken.close()
+  })
+
+  it('waits while the context is paused', async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+    const lobby = await getInternalStuff(context).makeLobby({}, 10)
+    await context.changePaused(true)
+    await snooze(50)
+    let polls = 0
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (method === 'GET' && uri.endsWith(lobby.lobbyId)) ++polls
+    }
+    await snooze(200)
+    expect(polls).equals(0)
+    await context.changePaused(false)
+    await snooze(200)
+    expect(polls).greaterThan(0)
+    lobby.close()
+  })
+
+  it('polls less often while polls fail', async function () {
+    const world = await makeFakeEdgeWorld([], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+    const lobby = await getInternalStuff(context).makeLobby({}, 20)
+    const errors: number[] = []
+    lobby.on('error', () => {
+      errors.push(Date.now())
+    })
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (uri.endsWith(lobby.lobbyId)) throw new Error('No signal')
+    }
+    await snooze(1200)
+    lobby.close()
+
+    // The gaps grow to 200 ms, where a steady 20 ms would give about 60:
+    expect(errors.length).greaterThan(3)
+    expect(errors.length).lessThan(15)
   })
 
   it('reports an unreadable reply as an error', async function () {
