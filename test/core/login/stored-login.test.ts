@@ -1507,6 +1507,56 @@ describe('stored login', function () {
     expect(listKeys(device2)).includes(id)
   })
 
+  it('closing a context waits for a voucher change', async function () {
+    const world = await setup()
+    const { account, db, device } = world
+    const other = await world.makeDevice({ cleanDevice: true })
+    await expectRejection(other.context.loginWithPassword(username, password))
+    const [{ voucherId }] = getDbLogin(db).vouchers
+    touchServer(db)
+    await syncLogin(device.ai, rootKey)
+    expect(getStash(device).pendingVouchers.length).equals(1)
+    const { loginTree } =
+      device.ai.props.state.accounts[device.ai.props.state.lastAccountId]
+
+    const answer = holdAnswer('/v2/login/vouchers')
+    const rejecting = account.rejectVoucher(voucherId)
+    await answer.arrived
+    const closing = device.context.close()
+    await snooze(20)
+    answer.release()
+    await closing
+    await rejecting
+    expect((await readStash(device.disklet)).pendingVouchers).deep.equals([])
+
+    // Once the context is closed, nothing reaches the server:
+    const requests = watchRequests()
+    await expectRejection(
+      changeVoucherStatus(device.ai, loginTree, {
+        approvedVouchers: [voucherId]
+      }),
+      'Error: Cannot save a login after closing the context'
+    )
+    expect(requests).deep.equals([])
+  })
+
+  it('closing a context waits for a new login key', async function () {
+    const world = makeTestWorld()
+    const device = await world.makeDevice()
+    getDbLogin(world.db).loginAuthBox = undefined
+    const answer = holdAnswer('/v2/login/secret')
+    const login = device.context.loginWithPIN(username, pin)
+    login.catch(() => {})
+    await answer.arrived
+    const closing = device.context.close()
+    await snooze(20)
+    answer.release()
+    await closing
+    const { loginAuthBox } = await readStash(device.disklet)
+    expect(loginAuthBox).not.equals(undefined)
+    expect(loginAuthBox).deep.equals(getDbLogin(world.db).loginAuthBox)
+  })
+
   it('closing a context does not wait forever', async function () {
     const world = await setup()
     const { device } = world

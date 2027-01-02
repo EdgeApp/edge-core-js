@@ -7,6 +7,7 @@ import { ApiInput } from '../root-pixie'
 import { makeAuthJson, saveLoginPayload, startLoginRequest } from './login'
 import { loginFetch } from './login-fetch'
 import { getStashById } from './login-selectors'
+import { checkOpen, runLoginChange } from './login-stash'
 import { LoginTree } from './login-types'
 
 /**
@@ -26,12 +27,15 @@ export async function changeVoucherStatus(
 
   // We would normally use `applyKit` instead of a direct fetch,
   // but we need the server to tell us what changed, not the diff:
-  const requestStart = startLoginRequest(ai)
-  const reply = await loginFetch(ai, 'POST', '/v2/login/vouchers', request)
-  await saveLoginPayload(ai, {
-    givenTree: stashTree,
-    loginKey: login.loginKey,
-    loginReply: asLoginPayload(reply),
-    requestStart
+  await runLoginChange(ai, async () => {
+    checkOpen(ai)
+    const requestStart = startLoginRequest(ai)
+    const reply = await loginFetch(ai, 'POST', '/v2/login/vouchers', request)
+    await saveLoginPayload(ai, {
+      givenTree: stashTree,
+      loginKey: login.loginKey,
+      loginReply: asLoginPayload(reply),
+      requestStart
+    })
   })
 }

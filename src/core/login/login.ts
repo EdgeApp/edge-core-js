@@ -40,7 +40,12 @@ import {
   getEmptyStash,
   getStashById
 } from './login-selectors'
-import { LoginStash, runLoginChange, updateStash } from './login-stash'
+import {
+  checkOpen,
+  LoginStash,
+  runLoginChange,
+  updateStash
+} from './login-stash'
 import { LoginKit, LoginTree, SessionKey } from './login-types'
 import { getStashOtp } from './otp'
 import {
@@ -636,15 +641,18 @@ export async function serverLogin(
       otp: getStashOtp(stash, opts),
       data: secretKit.server
     }
-    const requestStart = startLoginRequest(ai)
-    const secretReply = asLoginPayload(
-      await loginFetch(ai, 'POST', secretKit.serverPath, request)
-    )
-    await saveLoginPayload(ai, {
-      givenTree: savedTree,
-      loginKey,
-      loginReply: secretReply,
-      requestStart
+    await runLoginChange(ai, async () => {
+      checkOpen(ai)
+      const requestStart = startLoginRequest(ai)
+      const secretReply = asLoginPayload(
+        await loginFetch(ai, 'POST', secretKit.serverPath, request)
+      )
+      await saveLoginPayload(ai, {
+        givenTree: savedTree,
+        loginKey,
+        loginReply: secretReply,
+        requestStart
+      })
     })
   }
 
