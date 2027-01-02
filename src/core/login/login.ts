@@ -12,6 +12,7 @@ import { decrypt, decryptText } from '../../util/crypto/crypto'
 import { totp } from '../../util/crypto/hotp'
 import { verifyData } from '../../util/crypto/verify'
 import { utf8 } from '../../util/encoding'
+import { makeTaskQueue } from '../../util/task-queue'
 import { softCat } from '../../util/util'
 import { ApiInput } from '../root-pixie'
 import { loginFetch } from './login-fetch'
@@ -414,6 +415,63 @@ export async function serverLogin(
   return { loginId, loginKey }
 }
 
+// Saves that start from the latest stash, one at a time for each account:
+const stashQueue = makeTaskQueue()
+
+/**
+ * Changes the latest version of a stash, both in memory and on disk.
+ */
+async function updateStash(
+  ai: ApiInput,
+  stashTree: LoginStash,
+  change: (stashTree: LoginStash) => LoginStash
+): Promise<LoginStash> {
+  const { io } = ai.props
+  return await stashQueue(io, base64.stringify(stashTree.loginId), async () => {
+    // Logging out takes the login state away:
+    const { login } = ai.props.state
+    const latest = login?.stashes.find(stash =>
+      verifyData(stash.loginId, stashTree.loginId)
+    )
+    const out = change(latest ?? stashTree)
+    await saveStash(ai, out)
+    return out
+  })
+}
+
+/**
+ * Applies a login kit to a stash. A sync may have brought some of the kit's
+ * keys and logins from the server already, so this only adds the missing ones.
+ */
+function applyKitStash(stashTree: LoginStash, kit: LoginKit): LoginStash {
+  return updateTree<LoginStash, LoginStash>(
+    stashTree,
+    stash => verifyData(stash.loginId, kit.loginId),
+    stash => {
+      const { children = [], keyBoxes = [] } = stash
+      const newChildren = kit.stash.children?.filter(
+        child => !children.some(old => verifyData(old.loginId, child.loginId))
+      )
+      const newKeyBoxes = kit.stash.keyBoxes?.filter(
+        box =>
+          !keyBoxes.some(
+            old =>
+              verifyData(old.iv_hex, box.iv_hex) &&
+              verifyData(old.data_base64, box.data_base64)
+          )
+      )
+      return {
+        ...stash,
+        ...kit.stash,
+        children: softCat(children, newChildren),
+        keyBoxes: softCat(keyBoxes, newKeyBoxes),
+        wipChange: undefined
+      }
+    },
+    (stash, children) => ({ ...stash, children, wipChange: undefined })
+  )
+}
+
 /**
  * Changing a login involves updating the server, the in-memory login,
  * and the on-disk stash. A login kit contains all three elements,
@@ -429,23 +487,12 @@ export async function applyKit(
   const { stashTree } = getStashById(ai, kit.loginId)
   const { deviceDescription } = ai.props.state.login.deviceInfo
 
-  const newStashTree = updateTree<LoginStash, LoginStash>(
-    stashTree,
-    stash => verifyData(stash.loginId, kit.loginId),
-    stash => ({
-      ...stash,
-      ...kit.stash,
-      children: softCat(stash.children, kit.stash.children),
-      keyBoxes: softCat(stash.keyBoxes, kit.stash.keyBoxes),
-      wipChange: undefined
-    }),
-    (stash, children) => ({ ...stash, children, wipChange: undefined })
-  )
-
   // Save the WIP change to disk:
   if (serverPath !== '') {
-    stashTree.wipChange = newStashTree
-    await saveStash(ai, stashTree)
+    await updateStash(ai, stashTree, stashTree => {
+      stashTree.wipChange = applyKitStash(stashTree, kit)
+      return stashTree
+    })
   }
 
   // Don't make server-side changes if the server path is faked:
@@ -464,9 +511,10 @@ export async function applyKit(
     }
   }
 
-  await saveStash(ai, newStashTree)
-
-  return newStashTree
+  // Other changes may have landed while we were waiting for the server:
+  return await updateStash(ai, stashTree, stashTree =>
+    applyKitStash(stashTree, kit)
+  )
 }
 
 /**

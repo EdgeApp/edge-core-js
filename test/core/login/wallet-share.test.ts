@@ -7,6 +7,7 @@ import {
   getInternalStuff
 } from '../../../src/core/context/internal-api'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
+import { lobbyConfig } from '../../../src/core/login/lobby'
 import {
   asWalletShareHandshake,
   asWalletSharePayload,
@@ -40,13 +41,16 @@ const quiet = { onLog() {} }
 const contextOptions = {
   apiKey: '',
   appId: '',
-  plugins: { fakecoin: true, unsafecoin: true }
+  plugins: { fakecoin: true, signcoin: true, unsafecoin: true }
 }
 
 async function waitForShare(
   pending: EdgePendingWalletShare
 ): Promise<EdgePendingWalletShare> {
-  if (pending.state === 'done' || pending.state === 'error') return pending
+  // The share may have ended before we got here:
+  if (pending.state === 'done') return pending
+  if (pending.state === 'error') throw pending.error
+  if (pending.state === 'closed') throw new Error('share closed')
   return await new Promise((resolve, reject) => {
     pending.watch('state', state => {
       if (state === 'done') resolve(pending)
@@ -150,6 +154,42 @@ async function sendBadReply(
   await internals.authRequest('POST', `/v2/lobby/${lobbyId}`, { data })
 }
 
+const closedShare = 'WalletShareError: This request is no longer open'
+const missingLobby = 'WalletShareError: This share link has expired'
+const loggedOut = 'Error: The account was logged out'
+
+/** A promise somebody else can resolve. */
+function makeGate(): { gate: Promise<void>; release: () => void } {
+  let release: () => void = () => {}
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  return { gate, release }
+}
+
+/** Shares one wallet through a request. */
+async function shareWallet(
+  from: EdgeAccount,
+  to: EdgeAccount,
+  walletId: string,
+  mode: 'viewOnly' | 'spend'
+): Promise<void> {
+  const pending = await to.requestWalletShare()
+  const done = waitForShare(pending)
+  await from.approveWalletShare(pending.id, [{ walletId, mode }])
+  await done
+}
+
+/** Answers a request with wallets of our own making. */
+async function sendWallets(
+  internals: EdgeInternalStuff,
+  lobbyId: string,
+  wallets: unknown[]
+): Promise<void> {
+  const request = await internals.fetchLobbyRequest(lobbyId)
+  await internals.sendLobbyReply(lobbyId, request, { version: 1, wallets })
+}
+
 describe('wallet share cleaners', function () {
   it('round-trips payload', function () {
     const raw = {
@@ -192,6 +232,12 @@ describe('wallet share cleaners', function () {
     expect(clean.lobbyId).equals('abc123')
   })
 
+  it('takes only lobby ids in a handshake', function () {
+    for (const lobbyId of ['', '../login', 'a/b', 'abc?x=1', 'O0']) {
+      expect(() => asWalletShareHandshake({ version: 1, lobbyId })).throws()
+    }
+  })
+
   it('round-trips the share uri', function () {
     const uri = makeWalletShareUri('request', 'abc123', 'Ada Lovelace')
     expect(uri).equals(
@@ -215,6 +261,18 @@ describe('wallet share cleaners', function () {
     expect(
       parseWalletShareUri('edge://request-wallets/xyz?name=').displayName
     ).equals(undefined)
+    expect(
+      parseWalletShareUri('edge://request-wallets/xyz?name=Ada+L').displayName
+    ).equals('Ada L')
+
+    // A name we cannot read does not break the link:
+    expect(
+      parseWalletShareUri('edge://request-wallets/xyz?name=%E0%A4%A')
+    ).deep.equals({
+      direction: 'request',
+      lobbyId: 'xyz',
+      displayName: undefined
+    })
     expect(() => parseWalletShareUri('https://example.com/nope')).throws(
       SyntaxError
     )
@@ -621,7 +679,7 @@ describe('wallet share cancel and refusal', function () {
 
     await expectRejection(
       accountA.approveWalletShare(id, [{ walletId: wallet.id, mode: 'spend' }]),
-      'Error: This request is no longer open'
+      closedShare
     )
     expect(wallet.sharingState?.sharedWith ?? []).deep.equals([])
     expect(accountB.allKeys.map(info => info.id)).not.includes(wallet.id)
@@ -655,7 +713,7 @@ describe('wallet share cancel and refusal', function () {
 
     await waitForEnd(offer)
     expect(offer.state).equals('error')
-    expect(String(offer.error)).equals('Error: This request is no longer open')
+    expect(String(offer.error)).equals(closedShare)
     expect(wallet.sharingState?.sharedWith ?? []).deep.equals([])
     expect(accountB.allKeys.map(info => info.id)).not.includes(wallet.id)
   })
@@ -685,7 +743,7 @@ describe('wallet share cancel and refusal', function () {
     expect(pending.error).equals(undefined)
     await expectRejection(
       accountA.approveWalletShare(id, [{ walletId: wallet.id, mode: 'spend' }]),
-      'Error: This request is no longer open'
+      closedShare
     )
   })
 
@@ -750,7 +808,7 @@ describe('wallet share cancel and refusal', function () {
       accountA.approveWalletShare(id, [
         { walletId: second.id, mode: 'viewOnly' }
       ]),
-      'Error: This request is no longer open'
+      closedShare
     )
     await done
 
@@ -774,7 +832,7 @@ describe('wallet share cancel and refusal', function () {
     }
     await expectRejection(
       accountA.approveWalletShare(id, [{ walletId: wallet.id, mode: 'spend' }]),
-      'Error: This request is no longer open'
+      closedShare
     )
     expect(raced).equals(true)
     expect(wallet.sharingState?.sharedWith ?? []).deep.equals([])
@@ -882,9 +940,6 @@ describe('wallet share cancel and refusal', function () {
   })
 })
 
-// The login server has one status code for every kind of missing thing:
-const missingLobby = 'UsernameError: Account does not exist on server'
-
 describe('wallet share rules', function () {
   this.timeout(60000)
 
@@ -935,7 +990,7 @@ describe('wallet share rules', function () {
     const nameLength = maxText - overhead - count * (entry.length + 1) + 1
     const fits = 'x'.repeat(nameLength)
     const tooLong = 'x'.repeat(nameLength + 1)
-    const message = 'Error: Too many wallets to share at once'
+    const message = 'WalletShareError: Too many wallets to share at once'
 
     const pending = await accountB.requestWalletShare()
     const { id } = pending
@@ -1201,14 +1256,17 @@ describe('wallet share rules', function () {
     expect(walletB.canSign).equals(true)
   })
 
-  for (const place of ['one device', 'two devices']) {
+  for (const place of ['one device', 'two logins', 'two devices']) {
     it(`saves shares one after another on ${place}`, async function () {
-      const { world, accountA, accountB, internals } = await makeShareWorld()
+      const { world, accountA, accountB, contextB, internals } =
+        await makeShareWorld()
       const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
       const other = await accountA.createCurrencyWallet('wallet:fakecoin')
       const accountB2 =
         place === 'one device'
           ? accountB
+          : place === 'two logins'
+          ? await contextB.loginWithPIN('share-receiver', '4321')
           : await (
               await world.makeEdgeContext({
                 ...contextOptions,
@@ -1228,7 +1286,8 @@ describe('wallet share rules', function () {
           wallets: [{ id: wallet.id, type: wallet.type, keys, mode: 'spend' }]
         })
       }
-      // Both replies arrive before either one is saved:
+      // On one device, both replies arrive before either one is saved.
+      // On two, the second device finds the first share when it syncs:
       fakeWorldTestConfig.onFetch = async (method, uri) => {
         if (uri.endsWith('/v2/login/keys')) await snooze(1500)
       }
@@ -1410,5 +1469,593 @@ describe('wallet share rules', function () {
         }
       }
     ])
+  })
+})
+
+describe('wallet share saving', function () {
+  this.timeout(60000)
+
+  afterEach(function () {
+    fakeWorldTestConfig.onFetch = undefined
+    fakeWorldTestConfig.onFetched = undefined
+    fakePluginTestConfig.onBroadcast = undefined
+  })
+
+  const isKeySave = (method: string, uri: string): boolean =>
+    method === 'POST' && uri.endsWith('/v2/login/keys')
+
+  it('refuses a cancel while the keys are being saved', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const pending = await accountB.requestWalletShare()
+
+    const { gate, release } = makeGate()
+    let saving = false
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (!isKeySave(method, uri)) return
+      saving = true
+      await gate
+    }
+    await accountA.approveWalletShare(pending.id, [
+      { walletId: wallet.id, mode: 'spend' }
+    ])
+    await waitUntil(() => saving)
+    const done = waitForShare(pending)
+    await expectRejection(pending.cancelRequest(), closedShare)
+    expect(pending.state).equals('started')
+
+    release()
+    await done
+    expect(pending.receivedWalletIds).deep.equals([wallet.id])
+  })
+
+  it('stops for a cancel before the keys are saved', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const pending = await accountB.requestWalletShare()
+
+    // Hold the sync that comes before saving:
+    const { gate, release } = makeGate()
+    let held = false
+    let saves = 0
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (isKeySave(method, uri)) ++saves
+      if (!uri.endsWith('/v2/login')) return
+      held = true
+      await gate
+    }
+    await accountA.approveWalletShare(pending.id, [
+      { walletId: wallet.id, mode: 'spend' }
+    ])
+    await waitUntil(() => held)
+    await pending.cancelRequest()
+    release()
+    await snooze(200)
+
+    expect(pending.state).equals('closed')
+    expect(saves).equals(0)
+    expect(accountB.allKeys.map(info => info.id)).not.includes(wallet.id)
+  })
+
+  it('refuses to cancel an offer whose keys are being sent', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const offer = await accountA.offerWalletShare([
+      { walletId: wallet.id, mode: 'spend' }
+    ])
+    const offerId = offer.id
+
+    const { gate, release } = makeGate()
+    let sending = false
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (method !== 'POST' || !uri.includes('/v2/lobby/')) return
+      if (uri.endsWith(offerId)) return
+      sending = true
+      await gate
+    }
+    const accept = await accountB.acceptWalletShare(offerId)
+    await waitUntil(() => sending)
+    const ends = Promise.all([waitForShare(offer), waitForShare(accept)])
+    await expectRejection(offer.cancelRequest(), closedShare)
+    release()
+    await ends
+    expect(wallet.sharingState?.sharedWith.length).equals(1)
+  })
+
+  it('refuses a second answer to an offer', async function () {
+    const { accountA, accountB, internals } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const offer = await accountA.offerWalletShare([
+      { walletId: wallet.id, mode: 'viewOnly' }
+    ])
+    const { id } = offer
+    await sendBadReply(internals, id, 'malformed')
+    await expectRejection(accountB.acceptWalletShare(id), closedShare)
+    await waitForEnd(offer)
+  })
+
+  for (const kind of badReplyKinds) {
+    it(`ends an accepted share on a reply that is ${kind}`, async function () {
+      const { accountB, internals } = await makeShareWorld()
+      const keyCount = accountB.allKeys.length
+      const lobby = await internals.makeLobby({}, 10)
+      const accept = await accountB.acceptWalletShare(lobby.lobbyId)
+      await sendBadReply(internals, accept.id, kind)
+      await waitForEnd(accept)
+      expect(accept.state).equals('error')
+      expect(accountB.allKeys.length).equals(keyCount)
+      lobby.close()
+    })
+  }
+
+  it('reports a failed poll of an accepted share', async function () {
+    const { accountB, internals } = await makeShareWorld()
+    const lobby = await internals.makeLobby({}, 10)
+    const accept = await accountB.acceptWalletShare(lobby.lobbyId)
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (uri.endsWith(accept.id)) throw new Error('No signal')
+    }
+    await waitUntil(() => accept.error != null)
+    expect(accept.state).equals('pending')
+    fakeWorldTestConfig.onFetch = undefined
+    await accept.cancelRequest()
+    lobby.close()
+  })
+
+  it('tries again when the network fails', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const pending = await accountB.requestWalletShare()
+    const done = waitForShare(pending)
+
+    // One failed try asks every server once:
+    let failing = true
+    let failures = 0
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (!failing || !isKeySave(method, uri)) return
+      ++failures
+      setTimeout(() => {
+        failing = false
+      }, 500)
+      throw new Error('No signal')
+    }
+    await accountA.approveWalletShare(pending.id, [
+      { walletId: wallet.id, mode: 'spend' }
+    ])
+    await done
+    expect(failures).greaterThan(0)
+    expect(pending.receivedWalletIds).deep.equals([wallet.id])
+  })
+
+  it('accepts a save whose answer was lost', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    let saves = 0
+    fakeWorldTestConfig.onFetched = async (method, uri) => {
+      if (!isKeySave(method, uri)) return
+      ++saves
+      throw new Error('No signal')
+    }
+    await shareWallet(accountA, accountB, wallet.id, 'spend')
+    expect(saves).greaterThan(0)
+    const walletB = await accountB.waitForCurrencyWallet(wallet.id)
+    expect(walletB.canSign).equals(true)
+  })
+
+  it('accepts a reply whose answer was lost', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    fakeWorldTestConfig.onFetched = async (method, uri) => {
+      if (method === 'POST' && uri.includes('/v2/lobby/')) {
+        throw new Error('No signal')
+      }
+    }
+    await shareWallet(accountA, accountB, wallet.id, 'spend')
+    expect(wallet.sharingState?.sharedWith.length).equals(1)
+  })
+
+  it('stops waiting to read a reply back', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const pending = await accountB.requestWalletShare()
+    const { id } = pending
+    const { gate, release } = makeGate()
+    let posted = false
+    fakeWorldTestConfig.onFetched = async (method, uri) => {
+      if (!uri.endsWith(id)) return
+      if (method === 'POST') posted = true
+      else if (posted) await gate
+    }
+    lobbyConfig.readBackLimitMs = 300
+    await accountA
+      .approveWalletShare(id, [{ walletId: wallet.id, mode: 'spend' }])
+      .finally(() => {
+        lobbyConfig.readBackLimitMs = 10000
+      })
+    expect(posted).equals(true)
+    const done = waitForShare(pending)
+    release()
+    await done
+  })
+
+  it('ends open shares at logout', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const request = await accountB.requestWalletShare()
+    const offer = await accountA.offerWalletShare([
+      { walletId: wallet.id, mode: 'spend' }
+    ])
+    await Promise.all([accountA.logout(), accountB.logout()])
+    await Promise.all([waitForEnd(request), waitForEnd(offer)])
+    for (const share of [request, offer]) {
+      expect(share.state).equals('error')
+      expect(String(share.error)).equals(loggedOut)
+    }
+  })
+
+  it('reports a logout during a share', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const pending = await accountB.requestWalletShare()
+    const { id } = pending
+
+    // Log the receiver out while its login syncs:
+    let out = false
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (out || !uri.endsWith('/v2/login')) return
+      out = true
+      await accountB.logout()
+    }
+    await accountA.approveWalletShare(id, [
+      { walletId: wallet.id, mode: 'spend' }
+    ])
+    await waitForEnd(pending)
+    expect(out).equals(true)
+    expect(String(pending.error)).equals(loggedOut)
+  })
+
+  it('sends nothing once the sharer has logged out', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const pending = await accountB.requestWalletShare()
+    const { id } = pending
+
+    // Hold the first look at the request, whoever takes it:
+    const { gate, release } = makeGate()
+    let posts = 0
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (!uri.endsWith(id)) return
+      if (method === 'POST') ++posts
+      await gate
+    }
+    const offer = await accountA.offerWalletShare([
+      { walletId: wallet.id, mode: 'spend' }
+    ])
+    const approval = accountA
+      .approveWalletShare(id, [{ walletId: wallet.id, mode: 'spend' }])
+      .then(
+        () => 'sent',
+        (error: unknown) => String(error)
+      )
+    await snooze(500)
+    await accountA.logout()
+    release()
+    await Promise.race([approval, waitForEnd(offer).then(() => snooze(500))])
+    expect(posts).equals(0)
+  })
+
+  it('keeps a wallet created while a share is saved', async function () {
+    const { accountA, accountB, contextB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const pending = await accountB.requestWalletShare()
+    const done = waitForShare(pending)
+
+    const { gate, release } = makeGate()
+    let saves = 0
+    fakeWorldTestConfig.onFetched = async (method, uri) => {
+      if (isKeySave(method, uri) && ++saves === 1) await gate
+    }
+    await accountA.approveWalletShare(pending.id, [
+      { walletId: wallet.id, mode: 'spend' }
+    ])
+    await waitUntil(() => saves > 0)
+    await accountB.createCurrencyWallet('wallet:fakecoin').then(async own => {
+      release()
+      await done
+      const ids = accountB.allKeys.map(info => info.id)
+      expect(ids).includes(own.id)
+      expect(ids).includes(wallet.id)
+
+      // The copy on disk has both too:
+      fakeWorldTestConfig.onFetch = async (method, uri) => {
+        if (uri.includes('/v2/')) throw new Error('No signal')
+      }
+      await accountB.logout()
+      const again = await contextB.loginWithPassword(
+        'share-receiver',
+        'Password123!'
+      )
+      expect(again.allKeys.map(info => info.id)).to.include.members([
+        own.id,
+        wallet.id
+      ])
+    })
+  })
+
+  it('records shares made at the same time', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const requests = [
+      await accountB.requestWalletShare(),
+      await accountB.requestWalletShare()
+    ]
+    const names = ['Bob', 'x'.repeat(100)]
+    await Promise.all(
+      requests.map((request, i) =>
+        accountA.approveWalletShare(
+          request.id,
+          [{ walletId: wallet.id, mode: 'viewOnly' }],
+          { counterpartyName: names[i] }
+        )
+      )
+    )
+    const records = wallet.sharingState?.sharedWith ?? []
+    expect(records.map(record => record.name)).to.have.members([
+      'Bob',
+      'x'.repeat(64)
+    ])
+    await Promise.all(requests.map(waitForEnd))
+  })
+
+  it('checks a view-only share against the wallet it has', async function () {
+    const { accountA, accountB, internals } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const { id, type } = wallet
+    const { dataKey, syncKey } = await accountA.getRawPrivateKey(id)
+    const publicKeys = { fakeAddress: 'FakePublicAddress' }
+    const send = async (keys: object): Promise<string> => {
+      const pending = await accountB.requestWalletShare()
+      await sendWallets(internals, pending.id, [
+        { id, type, keys, mode: 'viewOnly' }
+      ])
+      return (await waitForEnd(pending)).state
+    }
+
+    // The optional fields need their proper types:
+    const keys = { dataKey, syncKey, publicKeys }
+    expect(await send({ ...keys, format: 7 })).equals('error')
+    expect(await send({ ...keys, imported: 'yes' })).equals('error')
+    expect(await send({ ...keys, publicKeys: {} })).equals('error')
+    expect(await send({ ...keys, format: 'bip49' })).equals('done')
+    expect(await accountB.getRawPrivateKey(id)).deep.equals({
+      ...keys,
+      format: 'bip49'
+    })
+
+    // A repeat is fine, but not one for another wallet:
+    expect(await send(keys)).equals('done')
+    const other = { fakeAddress: 'OtherAddress' }
+    expect(await send({ ...keys, publicKeys: other })).equals('error')
+    expect(await send({ ...keys, dataKey: syncKey })).equals('error')
+  })
+
+  it('uses derived public keys once a wallet can sign', async function () {
+    const { accountA, accountB, contextB, internals } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const { id, type } = wallet
+    const { dataKey, syncKey } = await accountA.getRawPrivateKey(id)
+
+    const pending = await accountB.requestWalletShare()
+    const publicKeys = { fakeAddress: 'OldAddress' }
+    await sendWallets(internals, pending.id, [
+      { id, type, keys: { dataKey, syncKey, publicKeys }, mode: 'viewOnly' }
+    ])
+    await waitForShare(pending)
+    const viewOnly = await accountB.waitForCurrencyWallet(id)
+    expect((await accountB.getRawPublicKey(id)).fakeAddress).equals(
+      'OldAddress'
+    )
+
+    // The wallet starts over, since its public keys are different:
+    await shareWallet(accountA, accountB, id, 'spend')
+    await waitUntil(() => {
+      const walletB = accountB.currencyWallets[id]
+      return walletB != null && walletB !== viewOnly
+    })
+    const expected = { fakeAddress: 'FakePublicAddress' }
+    expect(await accountB.getRawPublicKey(id)).deep.equals(expected)
+    await accountB.waitForCurrencyWallet(id)
+
+    await accountB.logout()
+    const again = await contextB.loginWithPIN('share-receiver', '4321')
+    const walletB = await again.waitForCurrencyWallet(id)
+    expect(walletB.canSign).equals(true)
+    expect(await again.getRawPublicKey(id)).deep.equals(expected)
+  })
+
+  it('keeps the wallet object if the public keys stay the same', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const { id } = await accountA.createCurrencyWallet('wallet:fakecoin')
+    await shareWallet(accountA, accountB, id, 'viewOnly')
+    const walletB = await accountB.waitForCurrencyWallet(id)
+    await shareWallet(accountA, accountB, id, 'spend')
+    await waitUntil(() => walletB.canSign)
+    await snooze(200)
+    expect(accountB.currencyWallets[id]).equals(walletB)
+  })
+
+  it('splits a view-only wallet unless that needs a signature', async function () {
+    const { world } = await makeShareWorld()
+    const plugins = {
+      bitcoin: true,
+      ecashbitcoin: true,
+      fakecoin: true,
+      tulipcoin: true
+    }
+    const context = await world.makeEdgeContext({ ...contextOptions, plugins })
+    const receiving = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins,
+      cleanDevice: true
+    })
+    const from = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const to = await receiving.createAccount({
+      username: 'split-receiver',
+      pin: '4321'
+    })
+    const coin = await from.createCurrencyWallet('wallet:fakecoin')
+    const bitcoin = await from.createCurrencyWallet('wallet:bitcoin')
+    await shareWallet(from, to, coin.id, 'viewOnly')
+    await shareWallet(from, to, bitcoin.id, 'viewOnly')
+    const coinB = await to.waitForCurrencyWallet(coin.id)
+    const bitcoinB = await to.waitForCurrencyWallet(bitcoin.id)
+
+    expect(await from.listSplittableWalletTypes(bitcoin.id)).deep.equals([
+      'wallet:ecashbitcoin'
+    ])
+    expect(await to.listSplittableWalletTypes(bitcoin.id)).deep.equals([])
+    const before = to.allKeys.length
+    const results = await bitcoinB
+      .split([{ walletType: 'wallet:ecashbitcoin' }])
+      .then(
+        () => 'split',
+        (error: unknown) => String(error)
+      )
+    expect(results).includes('ReadOnlyWalletError')
+    expect(to.allKeys.length).equals(before)
+
+    expect(await to.listSplittableWalletTypes(coin.id)).deep.equals([
+      'wallet:tulipcoin'
+    ])
+    const [split] = await coinB.split([{ walletType: 'wallet:tulipcoin' }])
+    expect(split.ok).equals(true)
+    if (split.ok) expect(split.result.canSign).equals(false)
+
+    // The wallet object splits with the keys it has now:
+    await shareWallet(from, to, bitcoin.id, 'spend')
+    await waitUntil(() => to.currencyWallets[bitcoin.id]?.canSign)
+    const [ecash] = await to.currencyWallets[bitcoin.id].split([
+      { walletType: 'wallet:ecashbitcoin' }
+    ])
+    expect(ecash.ok).equals(true)
+    if (ecash.ok) {
+      expect(ecash.result.canSign).equals(true)
+      const keys = await to.getRawPrivateKey(ecash.result.id)
+      expect(keys.publicKeys).equals(undefined)
+    }
+  })
+
+  it('refuses every way to sign with a view-only wallet', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const { id } = await accountA.createCurrencyWallet('wallet:signcoin')
+    await shareWallet(accountA, accountB, id, 'viewOnly')
+    const wallet = await accountB.waitForCurrencyWallet(id)
+    const spendInfo = {
+      tokenId: null,
+      spendTargets: [{ publicAddress: 'somewhere', nativeAmount: '0' }]
+    }
+    const unsigned = await accountA
+      .waitForCurrencyWallet(id)
+      .then(wallet => wallet.makeSpend(spendInfo))
+    let broadcasts = 0
+    fakePluginTestConfig.onBroadcast = () => {
+      ++broadcasts
+    }
+
+    const refusal =
+      'ReadOnlyWalletError: Cannot spend or sign with a view-only wallet'
+    await expectRejection(wallet.makeSpend(spendInfo), refusal)
+    await expectRejection(wallet.broadcastTx(unsigned), refusal)
+    await expectRejection(wallet.signMessage('hello'), refusal)
+    expect(broadcasts).equals(0)
+    expect(await wallet.otherMethods.testKeys()).equals('undefined')
+
+    // The same object works once it can sign:
+    await shareWallet(accountA, accountB, id, 'spend')
+    await waitUntil(() => wallet.canSign)
+    await wallet.makeSpend(spendInfo)
+    await wallet.broadcastTx(unsigned)
+    expect(broadcasts).equals(1)
+    expect(await wallet.signMessage('hello')).equals(
+      'FakePrivateKey signed hello'
+    )
+    expect(await wallet.otherMethods.testKeys()).equals('FakePrivateKey')
+  })
+
+  it('reports keys by account, and sorts a new wallet last', async function () {
+    const { world, accountA } = await makeShareWorld()
+    const context = await world.makeEdgeContext(contextOptions)
+    const from = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const to = await context.createAccount({
+      username: 'same-device',
+      pin: '1'
+    })
+    const { id } = await from.createCurrencyWallet('wallet:fakecoin')
+    const own = await to.createCurrencyWallet('wallet:fakecoin')
+    await to.changeWalletStates({ [own.id]: { sortIndex: 0 } })
+    await shareWallet(from, to, id, 'viewOnly')
+
+    const find = (account: EdgeAccount): EdgeAccount['allKeys'][number] => {
+      const info = account.allKeys.find(info => info.id === id)
+      if (info == null) throw new Error('Missing wallet')
+      return info
+    }
+    expect(find(from).viewOnly).equals(false)
+    expect(find(from).sharing?.sharedWith.length).equals(1)
+    expect(find(to).viewOnly).equals(true)
+    expect(find(to).sharing?.sharedFrom.length).equals(1)
+    expect(find(to).sortIndex).greaterThan(0)
+    for (const { type, viewOnly } of to.allKeys) {
+      if (type.startsWith('account')) expect(viewOnly).equals(undefined)
+    }
+
+    // The wallet follows the strongest keys on the device:
+    const wallet = await to.waitForCurrencyWallet(id)
+    expect(wallet.canSign).equals(true)
+    await accountA.logout()
+  })
+
+  it('logs in with two stored keys that disagree', async function () {
+    const { world, accountA, accountB, internals } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const other = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const makeDevice = async (): Promise<EdgeAccount> => {
+      const context = await world.makeEdgeContext({
+        ...contextOptions,
+        cleanDevice: true
+      })
+      return await context.loginWithPassword('share-receiver', 'Password123!')
+    }
+    const accounts = [accountB, await makeDevice()]
+    const shares = await Promise.all(
+      accounts.map(account => account.requestWalletShare())
+    )
+
+    // Neither device has seen what the other is saving:
+    const { gate, release } = makeGate()
+    let saves = 0
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (!isKeySave(method, uri)) return
+      if (++saves === 2) release()
+      await gate
+    }
+    await Promise.all(
+      [wallet.id, other.id].map(async (walletId, i) => {
+        const keys = await accountA.getRawPrivateKey(walletId)
+        await sendWallets(internals, shares[i].id, [
+          { id: wallet.id, type: wallet.type, keys, mode: 'spend' }
+        ])
+      })
+    )
+    await Promise.all(shares.map(waitForEnd))
+    expect(saves).equals(2)
+    fakeWorldTestConfig.onFetch = undefined
+
+    // Every later login agrees on one of them:
+    const again = [await makeDevice(), await makeDevice()]
+    const keys = await Promise.all(
+      again.map(account => account.getRawPrivateKey(wallet.id))
+    )
+    expect(keys[0]).deep.equals(keys[1])
   })
 })

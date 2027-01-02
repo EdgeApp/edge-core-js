@@ -221,6 +221,7 @@ export type EdgeWalletInfoFull = EdgeWalletInfo & {
    * Prefer this over `EdgeCurrencyWallet.viewOnly` when several accounts are
    * logged in at once: a wallet id shared between two accounts has one wallet
    * object but a different answer per account.
+   * Undefined for keys that are not a wallet.
    */
   viewOnly?: boolean
   /** This wallet's sharing history, as recorded by this account. */
@@ -1407,6 +1408,7 @@ export interface EdgeCurrencyWallet {
    * A wallet object is shared by every account in the context that holds its
    * id, so with several accounts logged in at once, read
    * `EdgeWalletInfoFull.viewOnly` from `account.allKeys` instead.
+   * The wallet object itself uses the strongest keys any of them holds.
    */
   readonly viewOnly?: boolean
   /**
@@ -1941,19 +1943,6 @@ export interface EdgeLobby {
   // walletRequest: EdgeWalletRequest | undefined
 }
 
-/** A wallet-share link, taken apart. */
-export interface EdgeParsedWalletShareUri {
-  /**
-   * Which side created the link, and therefore what the scanner must do:
-   * `request` wants wallets and is answered with `approveWalletShare`,
-   * `offer` is handing them out and is answered with `acceptWalletShare`.
-   */
-  direction: 'request' | 'offer'
-  lobbyId: string
-  /** The link creator's chosen identity, if they gave one. */
-  displayName?: string
-}
-
 export type EdgeWalletShareMode = 'viewOnly' | 'spend'
 
 /** One wallet to share, with the mode chosen for that wallet alone. */
@@ -1963,7 +1952,11 @@ export interface EdgeWalletShareSpec {
 }
 
 export interface EdgeWalletShareOptions {
-  /** Lobby timeout in seconds. Defaults to the lobby helper default (10 min). */
+  /**
+   * How long to ask the login server to keep the request or offer, in seconds.
+   * The server keeps each one for at least a day, and nothing ends it here,
+   * so use `cancelRequest` to end one sooner.
+   */
   timeout?: number
 
   /**
@@ -2004,6 +1997,9 @@ export interface EdgeWalletShareRecord {
  *
  * This is history, not authority. It grants nothing, cannot revoke, and each
  * account keeps its own copy, so the two sides may disagree.
+ *
+ * Only the name tells parties apart, so a repeat under the same name
+ * and mode is not recorded.
  */
 export interface EdgeWalletSharingState {
   /** Parties this account gave the wallet to. */
@@ -2025,6 +2021,9 @@ export interface EdgePendingWalletShare {
   /**
    * QR / paste URI, e.g. `https://deep.edge.app/request-wallets/<id>` or
    * `https://deep.edge.app/share-wallets/<id>`.
+   *
+   * The one from `acceptWalletShare` is for the sharer's device only,
+   * so do not show it.
    */
   readonly uri: string
 
@@ -2034,11 +2033,24 @@ export interface EdgePendingWalletShare {
   readonly sharedWallets?: EdgeWalletShareSpec[]
   /**
    * The other party's chosen identity, once they have identified themselves.
-   * Undefined until then, or if they gave no name.
+   * Undefined until then, or if they gave no name. `acceptWalletShare` starts
+   * with the name from its options. Long names are cut to 64 characters.
    */
   readonly counterpartyName?: string
   readonly error?: unknown
 
+  /**
+   * Ends the share. It becomes `closed` right away, even when offline.
+   *
+   * For a request or an accept, this then tells the login server, and rejects
+   * if that fails. The share is still closed here, but the other party can
+   * answer it in vain. The link of a cancelled offer still opens,
+   * but no wallets arrive.
+   *
+   * Once the keys are being saved or sent, it is too late to cancel. This
+   * rejects with a `WalletShareError` whose reason is `closed`, and the share
+   * goes on to `done` or `error`. Calls after the share ends reject too.
+   */
   readonly cancelRequest: () => Promise<void>
 }
 

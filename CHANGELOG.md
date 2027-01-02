@@ -4,6 +4,10 @@
 
 - added: Share wallets between accounts, view-only or with spending, using `EdgeAccount.requestWalletShare`, `offerWalletShare`, `approveWalletShare`, and `acceptWalletShare`. Cancelling a request to receive wallets ends it, so it can no longer be answered. A share too large for the login server is refused before anything is sent.
 - added: `EdgeCurrencyWallet.canSign`, `viewOnly`, and `sharingState`.
+- added: `EdgeWalletInfoFull.viewOnly` and `sharing`, which answer for one account when several are logged in.
+- added: `ReadOnlyWalletError` and `asMaybeReadOnlyWalletError`, for spending or signing with a view-only wallet.
+- added: `WalletShareError` and `asMaybeWalletShareError`, with a `reason` of `closed`, `notFound`, or `tooLarge`.
+- changed: Skip a stored wallet key that does not agree with an earlier one for the same wallet, instead of failing the login.
 
 ## 2.56.0 (2026-12-26)
 

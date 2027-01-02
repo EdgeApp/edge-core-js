@@ -1,16 +1,20 @@
 import {
   asArray,
+  asBoolean,
   asMaybe,
+  asNumber,
   asObject,
   asOptional,
   asString,
   asValue,
+  Cleaner,
   uncleaner
 } from 'cleaners'
+import { base64 } from 'rfc4648'
 import { bridgifyObject, close, update, watchMethod } from 'yaob'
 
 import {
-  EdgeParsedWalletShareUri,
+  asMaybeNetworkError,
   EdgePendingWalletShare,
   EdgeWalletInfo,
   EdgeWalletShareMode,
@@ -19,12 +23,22 @@ import {
   EdgeWalletShareSpec,
   EdgeWalletSharingState,
   EdgeWalletStates,
-  JsonObject
+  JsonObject,
+  WalletShareError
 } from '../../types/types'
 import { getMaxEncryptedSize } from '../../util/crypto/crypto'
-import { utf8 } from '../../util/encoding'
-import { changeWalletStates } from '../account/account-files'
-import { walletCanSign } from '../currency/wallet/currency-wallet-api'
+import { base58, utf8 } from '../../util/encoding'
+import { snooze } from '../../util/snooze'
+import { makeTaskQueue } from '../../util/task-queue'
+import {
+  changeWalletStates,
+  waitForWalletStates
+} from '../account/account-files'
+import { AccountState } from '../account/account-reducer'
+import {
+  getSharedPublicKeys,
+  walletCanSign
+} from '../currency/wallet/currency-wallet-api'
 import { getPublicWalletInfo } from '../currency/wallet/currency-wallet-pixie'
 import {
   findCurrencyPluginId,
@@ -32,13 +46,13 @@ import {
 } from '../plugins/plugins-selectors'
 import { ApiInput } from '../root-pixie'
 import { makeLocalDisklet } from '../storage/repo'
-import { fixWalletInfo, makeWalletShareKeysKit, mergeKeyInfos } from './keys'
 import {
-  fetchLobbyRequest,
-  makeLobby,
-  sendFirstLobbyReply,
-  sendLobbyReply
-} from './lobby'
+  fixWalletInfo,
+  isAccountKeyType,
+  makeWalletShareKeysKit,
+  mergeKeyInfos
+} from './keys'
+import { LobbyInstance, makeLobby, sendFirstLobbyReply } from './lobby'
 import { applyKit, decryptChildKey, syncLogin } from './login'
 import { asEdgeWalletInfo, wasEdgeWalletInfo } from './login-types'
 import { asEdgeStorageKeys } from './storage-keys'
@@ -71,11 +85,24 @@ export function makeWalletShareUri(
   return `${prefix}${lobbyId}${suffix}`
 }
 
+/** A wallet-share link, taken apart. */
+interface ParsedWalletShareUri {
+  /**
+   * Which side created the link, and therefore what the scanner must do:
+   * `request` wants wallets and is answered with `approveWalletShare`,
+   * `offer` is handing them out and is answered with `acceptWalletShare`.
+   */
+  direction: 'request' | 'offer'
+  lobbyId: string
+  /** The link creator's chosen identity, if they gave one we can read. */
+  displayName?: string
+}
+
 /**
  * Takes a wallet-share link apart. Accepts the `https://deep.edge.app` form
  * and the `edge://` scheme, with or without a `name` parameter.
  */
-export function parseWalletShareUri(uri: string): EdgeParsedWalletShareUri {
+export function parseWalletShareUri(uri: string): ParsedWalletShareUri {
   const match =
     /^(?:https:\/\/deep\.edge\.app\/|edge:\/\/)(request-wallets|share-wallets)\/([^/?#]+)(\?[^#]*)?/.exec(
       uri.trim()
@@ -88,7 +115,11 @@ export function parseWalletShareUri(uri: string): EdgeParsedWalletShareUri {
   let displayName: string | undefined
   const nameMatch = /[?&]name=([^&]*)/.exec(query)
   if (nameMatch != null) {
-    displayName = decodeURIComponent(nameMatch[1].replace(/\+/g, ' '))
+    try {
+      displayName = decodeURIComponent(nameMatch[1].replace(/\+/g, ' '))
+    } catch (error: unknown) {
+      // The link works without a name, so ignore a broken one.
+    }
     if (displayName === '') displayName = undefined
   }
 
@@ -99,39 +130,37 @@ export function parseWalletShareUri(uri: string): EdgeParsedWalletShareUri {
   }
 }
 
+/** A lobby ID becomes part of a server path, so it has to be base58. */
+const asLobbyId: Cleaner<string> = raw => {
+  const clean = asString(raw)
+  if (base58.parse(clean).length === 0) {
+    throw new TypeError('Expected a lobby ID')
+  }
+  return clean
+}
+
+const asShareMode: Cleaner<EdgeWalletShareMode> = asValue('viewOnly', 'spend')
+
 /** A shared wallet's key material plus the mode it was shared in. */
-export interface WalletShareEntry extends EdgeWalletInfo {
-  mode: EdgeWalletShareMode
-}
-
-export interface WalletSharePayload {
-  version: 1
-  /** The sharer's chosen identity, shown to the receiver. */
-  senderName?: string
-  wallets: WalletShareEntry[]
-}
-
-export interface WalletShareHandshake {
-  version: 1
-  lobbyId: string
-  /** The receiver's chosen identity, shown to the sharer. */
-  displayName?: string
-}
-
-export const asWalletShareEntry = asObject<WalletShareEntry>({
+export type WalletShareEntry = ReturnType<typeof asWalletShareEntry>
+export const asWalletShareEntry = asObject({
   ...asEdgeWalletInfo.shape,
-  mode: asValue('viewOnly', 'spend')
+  mode: asShareMode
 })
 
-export const asWalletSharePayload = asObject<WalletSharePayload>({
+export type WalletSharePayload = ReturnType<typeof asWalletSharePayload>
+export const asWalletSharePayload = asObject({
   version: asValue(1),
+  /** The sharer's chosen identity, shown to the receiver. */
   senderName: asOptional(asString),
   wallets: asArray(asWalletShareEntry)
 })
 
-export const asWalletShareHandshake = asObject<WalletShareHandshake>({
+export type WalletShareHandshake = ReturnType<typeof asWalletShareHandshake>
+export const asWalletShareHandshake = asObject({
   version: asValue(1),
-  lobbyId: asString,
+  lobbyId: asLobbyId,
+  /** The receiver's chosen identity, shown to the sharer. */
   displayName: asOptional(asString)
 })
 
@@ -143,23 +172,19 @@ const wasWalletShareHandshake = uncleaner(asWalletShareHandshake)
 const MAX_REPLY_SIZE = 65536
 const IV_SIZE = 16
 
-const VIEW_ONLY_KEY_FIELDS = new Set([
-  'syncKey',
-  'dataKey',
-  'imported',
-  'publicKeys',
-  // Injected by fixWalletInfo for legacy UTXO wallet types; not private material.
-  'format',
-  'coinType'
-])
+// The longest name to keep, in characters:
+const MAX_NAME_LENGTH = 64
 
-/**
- * True for the key types that hold an account's own data, not a wallet.
- * The empty type is a legacy name for the account repo.
- */
-function isAccountKeyType(type: string): boolean {
-  return type === '' || /^account(-repo)?:/.test(type)
-}
+// How many times to try saving a share we have received, and how far apart:
+const SAVE_TRIES = 3
+const SAVE_GAP_MS = 1000
+
+/** The types of the optional fields in a view-only wallet. */
+const asViewOnlyDetails = asObject({
+  imported: asOptional(asBoolean),
+  format: asOptional(asString),
+  coinType: asOptional(asNumber)
+})
 
 /** True if the keys can open a wallet's sync repo. */
 function hasStorageKeys(keys: JsonObject): boolean {
@@ -189,16 +214,122 @@ function makePendingShare(
     state: 'pending',
     receivedWalletIds: undefined,
     sharedWallets: undefined,
-    counterpartyName,
+    counterpartyName: trimName(counterpartyName),
     error: undefined
   }
 }
 
 /**
+ * Shortens the name another party gave us to what we are willing to store.
+ */
+function trimName(name: string): string
+function trimName(name: string | undefined): string | undefined
+function trimName(name: string | undefined): string | undefined {
+  if (name == null) return
+  return Array.from(name).slice(0, MAX_NAME_LENGTH).join('')
+}
+
+/**
+ * Finds an account, or throws an error that says it is gone.
+ * Logging out can happen during any `await`.
+ */
+function getAccountState(ai: ApiInput, accountId: string): AccountState {
+  const accountState = ai.props.state.accounts[accountId]
+  if (accountState == null) throw new Error('The account was logged out')
+  return accountState
+}
+
+/**
+ * Logging out breaks whatever is still running in all sorts of ways,
+ * so this finds the error to report instead.
+ */
+function fixShareError(
+  ai: ApiInput,
+  accountId: string,
+  error: unknown
+): unknown {
+  return ai.props.state.accounts[accountId] == null
+    ? new Error('The account was logged out')
+    : error
+}
+
+/**
+ * Creates a lobby for a share, unless the account logs out first.
+ */
+async function makeShareLobby(
+  ai: ApiInput,
+  accountId: string,
+  opts: EdgeWalletShareOptions
+): Promise<LobbyInstance> {
+  const lobby = await makeLobby(ai, { timeout: opts.timeout }).catch(
+    (error: unknown) => {
+      throw fixShareError(ai, accountId, error)
+    }
+  )
+  try {
+    getAccountState(ai, accountId)
+  } catch (error: unknown) {
+    lobby.close()
+    throw error
+  }
+  return lobby
+}
+
+/** Decides between a cancel and the keys that are about to move. */
+interface ShareGuard {
+  readonly cancelled: boolean
+
+  /** Cancels the share, or throws if `commit` came first. */
+  readonly cancel: () => void
+
+  /** Throws if the share is cancelled, or if its account has logged out. */
+  readonly check: () => void
+
+  /** Runs `check` right before the keys move. It is too late to cancel then. */
+  readonly commit: () => void
+}
+
+function makeShareGuard(ai: ApiInput, accountId: string): ShareGuard {
+  let committed = false
+  const out = {
+    cancelled: false,
+    cancel() {
+      if (committed) throw new WalletShareError('closed')
+      out.cancelled = true
+    },
+    check() {
+      getAccountState(ai, accountId)
+      if (out.cancelled) throw new WalletShareError('closed')
+    },
+    commit() {
+      out.check()
+      committed = true
+    }
+  }
+  return out
+}
+
+// Work that starts from an account's stored data, one at a time:
+const attachQueue = makeTaskQueue()
+const recordQueue = makeTaskQueue()
+
+/**
+ * Identifies the login a share writes to,
+ * which several sessions in the same context can have open.
+ */
+function getQueueKey(ai: ApiInput, accountId: string): string {
+  return base64.stringify(getAccountState(ai, accountId).rootLoginId)
+}
+
+/**
  * Appends share records to the wallets' sharing history in the account repo.
  *
- * A repeat of a share we already recorded - same party, same capability -
- * adds nothing, so re-scanning a QR does not pad the audit trail.
+ * A repeat of a share we already recorded - same name, same capability -
+ * adds nothing, so re-scanning a QR does not pad the audit trail. The name is
+ * all we know about a party, so two parties with one name count as the same.
+ *
+ * The keys have already moved by the time this runs,
+ * so it logs any problem instead of failing the share.
  */
 async function recordShares(
   ai: ApiInput,
@@ -207,7 +338,31 @@ async function recordShares(
   specs: EdgeWalletShareSpec[],
   name: string
 ): Promise<void> {
-  const { walletStates } = ai.props.state.accounts[accountId]
+  try {
+    // The history might still be loading:
+    await waitForWalletStates(ai, accountId)
+    await recordQueue(
+      ai.props.io,
+      getQueueKey(ai, accountId),
+      async () =>
+        await recordSharesInner(ai, accountId, side, specs, trimName(name))
+    )
+  } catch (error: unknown) {
+    ai.props.log.warn(
+      'Could not record a wallet share:',
+      fixShareError(ai, accountId, error)
+    )
+  }
+}
+
+async function recordSharesInner(
+  ai: ApiInput,
+  accountId: string,
+  side: 'sharedWith' | 'sharedFrom',
+  specs: EdgeWalletShareSpec[],
+  name: string
+): Promise<void> {
+  const { walletStates } = getAccountState(ai, accountId)
   const sharingDate = new Date().toISOString()
 
   const newStates: EdgeWalletStates = {}
@@ -228,7 +383,6 @@ async function recordShares(
       sharingDate
     }
     newStates[walletId] = {
-      ...walletStates[walletId],
       sharing: {
         sharedWith: [...old.sharedWith],
         sharedFrom: [...old.sharedFrom],
@@ -250,8 +404,9 @@ async function buildSharedWalletInfo(
   walletId: string,
   mode: EdgeWalletShareMode
 ): Promise<WalletShareEntry> {
-  const infos = ai.props.state.accounts[accountId].allWalletInfosFull
-  const info = infos.find(key => key.id === walletId)
+  const info = getAccountState(ai, accountId).allWalletInfosFull.find(
+    key => key.id === walletId
+  )
   if (info == null || isAccountKeyType(info.type)) {
     throw new Error(`Invalid wallet id ${walletId}`)
   }
@@ -277,19 +432,20 @@ async function buildSharedWalletInfo(
         `Cannot share wallet ${walletId} in spend mode: this account only has view-only keys`
       )
     }
-    return {
-      id: info.id,
-      type: info.type,
-      keys: { ...info.keys },
-      mode
-    }
+    return { ...removePublicKeys(info), mode }
   }
 
   // viewOnly: storage keys + already-derived public keys.
   const { syncKey, dataKey, imported } = info.keys
+  const cachedInfo = ai.props.state.currency.wallets[walletId]?.publicWalletInfo
   const tools = await getCurrencyTools(ai, pluginId)
   const disklet = makeLocalDisklet(ai.props.io, walletId)
-  const publicInfo = await getPublicWalletInfo(info, disklet, tools)
+  const publicInfo = await getPublicWalletInfo(
+    info,
+    disklet,
+    tools,
+    cachedInfo ?? undefined
+  )
   if (Object.keys(publicInfo.keys).length === 0) {
     throw new Error(
       `Wallet ${walletId} has no public keys available for viewOnly sharing`
@@ -332,32 +488,38 @@ async function buildSharePayload(
   const text = JSON.stringify(wasWalletSharePayload(payload))
   const replySize = getMaxEncryptedSize(utf8.parse(text).length) + IV_SIZE
   if (replySize >= MAX_REPLY_SIZE) {
-    throw new Error('Too many wallets to share at once')
+    throw new WalletShareError('tooLarge')
   }
   return payload
 }
 
-// The last share each account is saving, by account id:
-const attachQueue = new Map<string, Promise<unknown>>()
-
 /**
  * Saves the shares an account receives one after another,
  * so each one is compared with the wallets the others have added.
+ * The sharer has no reason to send the wallets again,
+ * so this also tries again if the network fails.
  */
 async function attachSharedWallets(
   ai: ApiInput,
   accountId: string,
-  payload: WalletSharePayload
+  payload: WalletSharePayload,
+  guard: ShareGuard
 ): Promise<string[]> {
-  const last = attachQueue.get(accountId) ?? Promise.resolve()
-  const out = last
-    .catch(() => undefined)
-    .then(async () => await attachWalletsInner(ai, accountId, payload))
-  attachQueue.set(accountId, out)
-  try {
-    return await out
-  } finally {
-    if (attachQueue.get(accountId) === out) attachQueue.delete(accountId)
+  // Legacy wallets only show up once the account's files load:
+  await waitForWalletStates(ai, accountId)
+
+  for (let i = 1; ; ++i) {
+    try {
+      return await attachQueue(
+        ai.props.io,
+        getQueueKey(ai, accountId),
+        async () => await attachWalletsInner(ai, accountId, payload, guard)
+      )
+    } catch (error: unknown) {
+      if (i >= SAVE_TRIES || asMaybeNetworkError(error) == null) throw error
+      ai.props.log.warn('Could not save a wallet share yet:', error)
+    }
+    await snooze(SAVE_GAP_MS)
   }
 }
 
@@ -368,7 +530,8 @@ async function attachSharedWallets(
 async function attachWalletsInner(
   ai: ApiInput,
   accountId: string,
-  payload: WalletSharePayload
+  payload: WalletSharePayload,
+  guard: ShareGuard
 ): Promise<string[]> {
   if (payload.wallets.length === 0) {
     throw new Error('Wallet share payload contained no wallets')
@@ -376,10 +539,13 @@ async function attachWalletsInner(
 
   // The round-trip through the wallet-info cleaner drops `mode`, which is
   // transport metadata and must never reach the key store.
-  const shared = payload.wallets.map(entry => ({
-    info: fixWalletInfo(asEdgeWalletInfo(wasEdgeWalletInfo(entry))),
-    mode: entry.mode
-  }))
+  const shared = payload.wallets.map(entry => {
+    const info = fixWalletInfo(asEdgeWalletInfo(wasEdgeWalletInfo(entry)))
+    return {
+      info: entry.mode === 'spend' ? removePublicKeys(info) : info,
+      mode: entry.mode
+    }
+  })
 
   for (const { info, mode } of shared) {
     if (isAccountKeyType(info.type)) {
@@ -389,10 +555,16 @@ async function attachWalletsInner(
       throw new Error(`Cannot receive ${info.id}: it has no storage keys`)
     }
     if (mode === 'viewOnly') {
-      if (!isViewOnlyWalletKeys(info.keys)) {
+      if (walletCanSign(info.keys)) {
         throw new Error(
           `Wallet share mode is viewOnly but wallet ${info.id} includes spend keys`
         )
+      }
+      if (
+        !isViewOnlyWalletKeys(info.keys) ||
+        asMaybe(asViewOnlyDetails)(info.keys) == null
+      ) {
+        throw new Error(`Cannot receive ${info.id}: it has no usable keys`)
       }
     } else if (!walletCanSign(info.keys)) {
       throw new Error(
@@ -402,30 +574,36 @@ async function attachWalletsInner(
   }
 
   // Another device may have added wallets that we have not seen yet:
-  await syncLogin(ai, ai.props.state.accounts[accountId].sessionKey)
+  guard.check()
+  await syncLogin(ai, getAccountState(ai, accountId).sessionKey)
 
   // A repeat share must never cost us capability. Wallets we already hold are
   // only re-applied when the incoming keys can spend and ours cannot.
-  const existing = ai.props.state.accounts[accountId].allWalletInfosFull
-  const walletInfos = shared
-    .filter(({ info, mode }) => {
-      const old = existing.find(key => key.id === info.id)
-      if (old == null) return true
-      return mode === 'spend' && !walletCanSign(old.keys)
-    })
-    .map(entry => entry.info)
+  const accountState = getAccountState(ai, accountId)
+  const existing = accountState.allWalletInfosFull
+  const walletInfos = findMissingWallets(existing, shared)
 
+  // Validate the ids and keys together with the ones we have:
+  for (const { info } of shared) checkHeldWallet(existing, info)
+  mergeKeyInfos([...existing, ...walletInfos])
+
+  // This is the last chance to stop:
+  guard.commit()
   if (walletInfos.length > 0) {
-    // Validate the ids and keys together with the ones we have:
-    mergeKeyInfos([...existing, ...walletInfos])
-
-    const { login, sessionKey, stashTree } = ai.props.state.accounts[accountId]
+    const { login, sessionKey, stashTree } = accountState
     const childKey = decryptChildKey(stashTree, sessionKey, login.loginId)
-    await applyKit(
-      ai,
-      sessionKey,
-      makeWalletShareKeysKit(ai, childKey, walletInfos)
-    )
+    try {
+      await applyKit(
+        ai,
+        sessionKey,
+        makeWalletShareKeysKit(ai, childKey, walletInfos)
+      )
+    } catch (error: unknown) {
+      // The keys may have arrived, if only the server's answer got lost:
+      await syncLogin(ai, sessionKey).catch(() => {})
+      const { allWalletInfosFull } = getAccountState(ai, accountId)
+      if (findMissingWallets(allWalletInfosFull, shared).length > 0) throw error
+    }
   }
 
   // Bring back wallets we had archived or deleted, as splitting does, since
@@ -437,11 +615,61 @@ async function attachWalletsInner(
       restored[info.id] = { archived: false, deleted: false }
     }
   }
-  await changeWalletStates(ai, accountId, restored)
+  await changeWalletStates(ai, accountId, restored).catch((error: unknown) => {
+    // We have the keys already, so this is no reason to fail the share:
+    ai.props.log.warn(
+      'Could not restore a shared wallet:',
+      fixShareError(ai, accountId, error)
+    )
+  })
 
   // Report every wallet the sharer sent, including ones we already had, so
   // the caller can show what the exchange covered.
   return shared.map(entry => entry.info.id)
+}
+
+/**
+ * Finds the wallets in a share that would add something to the account.
+ */
+function findMissingWallets(
+  existing: EdgeWalletInfo[],
+  shared: Array<{ info: EdgeWalletInfo; mode: EdgeWalletShareMode }>
+): EdgeWalletInfo[] {
+  return shared
+    .filter(({ info, mode }) => {
+      const old = existing.find(key => key.id === info.id)
+      if (old == null) return true
+      return mode === 'spend' && !walletCanSign(old.keys)
+    })
+    .map(entry => entry.info)
+}
+
+/**
+ * Throws if the account holds a different wallet under the same id.
+ */
+function checkHeldWallet(
+  existing: EdgeWalletInfo[],
+  info: EdgeWalletInfo
+): void {
+  const old = existing.find(key => key.id === info.id)
+  if (old == null) return
+
+  // A wallet that can sign derives its own public keys, so skip those:
+  const { dataKey, publicKeys, syncKey } = info.keys
+  const keys: JsonObject = { dataKey, syncKey }
+  if (!walletCanSign(old.keys) && publicKeys != null) {
+    keys.publicKeys = publicKeys
+  }
+  mergeKeyInfos([old, { id: info.id, type: info.type, keys }])
+}
+
+/**
+ * A wallet that can sign derives its public keys, so it never needs any.
+ */
+function removePublicKeys(info: EdgeWalletInfo): EdgeWalletInfo {
+  const keys = { ...info.keys }
+  delete keys.publicKeys
+  return { id: info.id, type: info.type, keys }
 }
 
 /**
@@ -464,27 +692,34 @@ export async function requestWalletShare(
   opts: EdgeWalletShareOptions = {}
 ): Promise<EdgePendingWalletShare> {
   ai.props.log.breadcrumb('requestWalletShare', {})
-  let cancelled = false
+  const guard = makeShareGuard(ai, accountId)
 
   async function cancelRequest(): Promise<void> {
-    cancelled = true
+    guard.cancel()
     for (const cleanup of cleanups) cleanup()
     out.state = 'closed'
     update(out)
     close(out)
-    await lobby.shut()
+    await lobby.shut().catch((error: unknown) => {
+      throw fixShareError(ai, accountId, error)
+    })
   }
 
   function handleSoftError(error: unknown): void {
+    // Nobody is left to receive anything, so stop polling:
+    if (ai.props.state.accounts[accountId] == null) {
+      handleError(error)
+      return
+    }
     out.error = error
     update(out)
   }
 
   function handleError(error: unknown): void {
-    if (cancelled) return
+    if (guard.cancelled) return
     for (const cleanup of cleanups) cleanup()
     out.state = 'error'
-    out.error = error
+    out.error = fixShareError(ai, accountId, error)
     update(out)
     close(out)
   }
@@ -503,12 +738,16 @@ export async function requestWalletShare(
       mode: entry.mode
     }))
     out.sharedWallets = specs
-    out.counterpartyName = payload.senderName
+    out.counterpartyName = trimName(payload.senderName)
     out.error = undefined
     update(out)
 
-    if (cancelled) return
-    const receivedWalletIds = await attachSharedWallets(ai, accountId, payload)
+    const receivedWalletIds = await attachSharedWallets(
+      ai,
+      accountId,
+      payload,
+      guard
+    )
     await recordShares(
       ai,
       accountId,
@@ -516,7 +755,6 @@ export async function requestWalletShare(
       specs,
       payload.senderName ?? ''
     )
-    if (cancelled) return
     out.state = 'done'
     out.receivedWalletIds = receivedWalletIds
     out.error = undefined
@@ -524,7 +762,7 @@ export async function requestWalletShare(
     close(out)
   }
 
-  const lobby = await makeLobby(ai, { timeout: opts.timeout })
+  const lobby = await makeShareLobby(ai, accountId, opts)
   const cleanups = [
     lobby.close,
     lobby.on('badReply', handleBadReply),
@@ -553,7 +791,7 @@ export async function offerWalletShare(
   opts: EdgeWalletShareOptions = {}
 ): Promise<EdgePendingWalletShare> {
   ai.props.log.breadcrumb('offerWalletShare', {})
-  let cancelled = false
+  const guard = makeShareGuard(ai, accountId)
 
   // Build payload early so viewOnly guards fail before showing a QR.
   const payload = await buildSharePayload(
@@ -561,11 +799,13 @@ export async function offerWalletShare(
     accountId,
     specs,
     opts.displayName
-  )
+  ).catch((error: unknown) => {
+    throw fixShareError(ai, accountId, error)
+  })
   const replyData = wasWalletSharePayload(payload)
 
   async function cancelRequest(): Promise<void> {
-    cancelled = true
+    guard.cancel()
     for (const cleanup of cleanups) cleanup()
     out.state = 'closed'
     update(out)
@@ -573,15 +813,20 @@ export async function offerWalletShare(
   }
 
   function handleSoftError(error: unknown): void {
+    // Nobody is left to receive anything, so stop polling:
+    if (ai.props.state.accounts[accountId] == null) {
+      handleError(error)
+      return
+    }
     out.error = error
     update(out)
   }
 
   function handleError(error: unknown): void {
-    if (cancelled) return
+    if (guard.cancelled) return
     for (const cleanup of cleanups) cleanup()
     out.state = 'error'
-    out.error = error
+    out.error = fixShareError(ai, accountId, error)
     update(out)
     close(out)
   }
@@ -595,11 +840,11 @@ export async function offerWalletShare(
 
     for (const cleanup of cleanups) cleanup()
     const handshake = asWalletShareHandshake(reply)
-    out.counterpartyName = handshake.displayName
+    out.counterpartyName = trimName(handshake.displayName)
     out.error = undefined
     update(out)
 
-    await sendFirstLobbyReply(ai, handshake.lobbyId, replyData)
+    await sendFirstLobbyReply(ai, handshake.lobbyId, replyData, guard.commit)
     await recordShares(
       ai,
       accountId,
@@ -608,7 +853,6 @@ export async function offerWalletShare(
       handshake.displayName ?? ''
     )
 
-    if (cancelled) return
     out.state = 'done'
     out.sharedWallets = specs
     out.receivedWalletIds = specs.map(spec => spec.walletId)
@@ -617,7 +861,7 @@ export async function offerWalletShare(
     close(out)
   }
 
-  const lobby = await makeLobby(ai, { timeout: opts.timeout })
+  const lobby = await makeShareLobby(ai, accountId, opts)
   const cleanups = [
     lobby.close,
     lobby.on('badReply', handleBadReply),
@@ -647,13 +891,22 @@ export async function approveWalletShare(
 ): Promise<void> {
   ai.props.log.breadcrumb('approveWalletShare', {})
 
-  const payload = await buildSharePayload(
-    ai,
-    accountId,
-    specs,
-    opts.displayName
-  )
-  await sendFirstLobbyReply(ai, lobbyId, wasWalletSharePayload(payload))
+  try {
+    const payload = await buildSharePayload(
+      ai,
+      accountId,
+      specs,
+      opts.displayName
+    )
+    await sendFirstLobbyReply(
+      ai,
+      lobbyId,
+      wasWalletSharePayload(payload),
+      makeShareGuard(ai, accountId).commit
+    )
+  } catch (error: unknown) {
+    throw fixShareError(ai, accountId, error)
+  }
   await recordShares(
     ai,
     accountId,
@@ -674,32 +927,52 @@ export async function acceptWalletShare(
   opts: EdgeWalletShareOptions = {}
 ): Promise<EdgePendingWalletShare> {
   ai.props.log.breadcrumb('acceptWalletShare', {})
-  let cancelled = false
+  const guard = makeShareGuard(ai, accountId)
+
+  // The bridge cannot send a closed object, so the share stays open
+  // until the caller has it, however soon it ends:
+  let markReturned: () => void = () => {}
+  const returned = new Promise<void>(resolve => {
+    markReturned = resolve
+  })
 
   // Create our own lobby first so the sharer can reply to it.
-  const receiverLobby = await makeLobby(ai, { timeout: opts.timeout })
+  const receiverLobby = await makeShareLobby(ai, accountId, opts)
 
   async function cancelRequest(): Promise<void> {
-    cancelled = true
+    guard.cancel()
     for (const cleanup of cleanups) cleanup()
     out.state = 'closed'
     update(out)
     close(out)
-    await receiverLobby.shut()
+    await receiverLobby.shut().catch((error: unknown) => {
+      throw fixShareError(ai, accountId, error)
+    })
   }
 
   function handleSoftError(error: unknown): void {
+    // Nobody is left to receive anything, so stop polling:
+    if (ai.props.state.accounts[accountId] == null) {
+      handleError(error)
+      return
+    }
     out.error = error
     update(out)
   }
 
   function handleError(error: unknown): void {
-    if (cancelled) return
+    if (guard.cancelled) return
     for (const cleanup of cleanups) cleanup()
-    out.state = 'error'
-    out.error = error
-    update(out)
-    close(out)
+    const shareError = fixShareError(ai, accountId, error)
+    returned
+      .then(() => {
+        if (guard.cancelled) return
+        out.state = 'error'
+        out.error = shareError
+        update(out)
+        close(out)
+      })
+      .catch(() => {})
   }
 
   function handleBadReply(error: unknown): void {
@@ -716,20 +989,26 @@ export async function acceptWalletShare(
       mode: entry.mode
     }))
     out.sharedWallets = specs
-    if (payload.senderName != null) out.counterpartyName = payload.senderName
+    if (payload.senderName != null) {
+      out.counterpartyName = trimName(payload.senderName)
+    }
     out.error = undefined
     update(out)
 
-    if (cancelled) return
-    const receivedWalletIds = await attachSharedWallets(ai, accountId, payload)
+    const receivedWalletIds = await attachSharedWallets(
+      ai,
+      accountId,
+      payload,
+      guard
+    )
     await recordShares(
       ai,
       accountId,
       'sharedFrom',
       specs,
-      payload.senderName ?? ''
+      out.counterpartyName ?? ''
     )
-    if (cancelled) return
+    await returned
     out.state = 'done'
     out.receivedWalletIds = receivedWalletIds
     out.error = undefined
@@ -757,23 +1036,30 @@ export async function acceptWalletShare(
   bridgifyObject(out)
 
   // Handshake: tell the offer lobby where to send the encrypted payload.
+  // An offer takes one answer, so this fails if somebody else was first.
   try {
-    const offerRequest = await fetchLobbyRequest(ai, offerLobbyId)
-    await sendLobbyReply(
+    await sendFirstLobbyReply(
       ai,
       offerLobbyId,
-      offerRequest,
       wasWalletShareHandshake({
         version: 1,
         lobbyId: receiverLobby.lobbyId,
         displayName: opts.displayName
-      })
+      }),
+      guard.check
     )
   } catch (error: unknown) {
-    for (const cleanup of cleanups) cleanup()
-    throw error
+    // If we have an answer, the handshake did arrive, so carry on:
+    if (out.state === 'pending') {
+      guard.cancel()
+      for (const cleanup of cleanups) cleanup()
+      receiverLobby.shut().catch(() => {})
+      throw fixShareError(ai, accountId, error)
+    }
   }
 
+  // Let the return value cross the bridge first:
+  setTimeout(markReturned, 0)
   return out
 }
 
@@ -781,8 +1067,5 @@ export async function acceptWalletShare(
  * True when keys look like a view-only share (no private spend material).
  */
 export function isViewOnlyWalletKeys(keys: JsonObject): boolean {
-  for (const key of Object.keys(keys)) {
-    if (!VIEW_ONLY_KEY_FIELDS.has(key)) return false
-  }
-  return keys.publicKeys != null
+  return getSharedPublicKeys(keys) != null
 }
