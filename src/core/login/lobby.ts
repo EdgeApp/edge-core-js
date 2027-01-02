@@ -33,13 +33,18 @@ type KeyPair = elliptic.ec.KeyPair
 
 // How many times to read a lobby back after replying to it, and how far apart:
 const READ_BACK_TRIES = 3
-const READ_BACK_GAP_MS = 1000
 
 // A lobby that keeps failing gets polled less often, down to this fraction:
 const MAX_POLL_SLOWDOWN = 10
 
 /** Mutable, so tests do not have to wait as long as a person would. */
 export const lobbyConfig = {
+  // How long to wait between looking for replies:
+  pollPeriodMs: 1000,
+
+  // How long to wait before trying to read a lobby back again:
+  readBackGapMs: 1000,
+
   // How long to keep trying to read a lobby back, all tries together:
   readBackLimitMs: 10000
 }
@@ -121,7 +126,7 @@ export function encryptLobbyReply(
 export async function makeLobby(
   ai: ApiInput,
   lobbyRequest: Partial<EdgeLobbyRequest>,
-  period: number = 1000
+  period: number = lobbyConfig.pollPeriodMs
 ): Promise<LobbyInstance> {
   const { io } = ai.props
   const { timeout = 10 * 60 } = lobbyRequest
@@ -301,7 +306,7 @@ async function readFirstReply(
 ): Promise<EdgeLobbyReply | undefined> {
   const deadline = Date.now() + lobbyConfig.readBackLimitMs
   for (let i = 0; i < READ_BACK_TRIES && Date.now() < deadline; ++i) {
-    if (i > 0) await snooze(READ_BACK_GAP_MS)
+    if (i > 0) await snooze(lobbyConfig.readBackGapMs)
     try {
       const { replies } = await timeout(
         fetchLobby(ai, lobbyId),

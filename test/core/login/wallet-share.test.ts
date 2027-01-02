@@ -1,6 +1,6 @@
 import { expect } from 'chai'
 import elliptic from 'elliptic'
-import { afterEach, beforeEach, describe, it } from 'mocha'
+import { after, afterEach, before, beforeEach, describe, it } from 'mocha'
 
 import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-file'
 import {
@@ -16,7 +16,8 @@ import {
   makeWalletShareUri,
   parseWalletShareUri,
   REQUEST_WALLETS_URI_PREFIX,
-  SHARE_WALLETS_URI_PREFIX
+  SHARE_WALLETS_URI_PREFIX,
+  walletShareConfig
 } from '../../../src/core/login/wallet-share'
 import {
   EdgeAccount,
@@ -44,6 +45,20 @@ const contextOptions = {
   appId: '',
   plugins: { fakecoin: true, signcoin: true, unsafecoin: true }
 }
+
+// Every share waits for its lobby, so look more often than the app does:
+const normalLobbyConfig = { ...lobbyConfig }
+const normalShareConfig = { ...walletShareConfig }
+before(function () {
+  Object.assign(lobbyConfig, { pollPeriodMs: 50, readBackGapMs: 50 })
+})
+beforeEach(function () {
+  walletShareConfig.saveGapMs = 50
+})
+after(function () {
+  Object.assign(lobbyConfig, normalLobbyConfig)
+  Object.assign(walletShareConfig, normalShareConfig)
+})
 
 async function waitForShare(
   pending: EdgePendingWalletShare
@@ -87,8 +102,11 @@ interface ShareWorld {
   internals: EdgeInternalStuff
 }
 
-/** Logs in the sharer (A) and a new receiver (B), each on its own device. */
-async function makeShareWorld(): Promise<ShareWorld> {
+/**
+ * Logs in the sharer (A) and a new receiver (B), each on its own device.
+ * The receiver only gets a password if asked, since hashing one is slow.
+ */
+async function makeShareWorld(password?: string): Promise<ShareWorld> {
   const world = await makeFakeEdgeWorld([fakeUser], quiet)
   const contextA = await world.makeEdgeContext(contextOptions)
   const contextB = await world.makeEdgeContext({
@@ -98,7 +116,7 @@ async function makeShareWorld(): Promise<ShareWorld> {
   const accountA = await contextA.loginWithPIN(fakeUser.username, fakeUser.pin)
   const accountB = await contextB.createAccount({
     username: 'share-receiver',
-    password: 'Password123!',
+    password,
     pin: '4321'
   })
   return {
@@ -1220,7 +1238,8 @@ describe('wallet share rules', function () {
   })
 
   it('validates the storage keys of a share', async function () {
-    const { accountA, accountB, internals } = await makeShareWorld()
+    const { accountA, accountB, internals } =
+      await makeShareWorld('Password123!')
     const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
     const keys = await accountA.getRawPrivateKey(wallet.id)
     const before = accountB.allKeys.map(info => info.id)
@@ -1260,7 +1279,7 @@ describe('wallet share rules', function () {
   for (const place of ['one device', 'two logins', 'two devices']) {
     it(`saves shares one after another on ${place}`, async function () {
       const { world, accountA, accountB, contextB, internals } =
-        await makeShareWorld()
+        await makeShareWorld('Password123!')
       const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
       const other = await accountA.createCurrencyWallet('wallet:fakecoin')
       const accountB2 =
@@ -1623,6 +1642,9 @@ describe('wallet share saving', function () {
     const pending = await accountB.requestWalletShare()
     const done = waitForShare(pending)
 
+    // The network comes back before the next try:
+    walletShareConfig.saveGapMs = normalShareConfig.saveGapMs
+
     // One failed try asks every server once:
     let failing = true
     let failures = 0
@@ -1760,7 +1782,8 @@ describe('wallet share saving', function () {
   })
 
   it('keeps a wallet created while a share is saved', async function () {
-    const { accountA, accountB, contextB } = await makeShareWorld()
+    const { accountA, accountB, contextB } =
+      await makeShareWorld('Password123!')
     const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
     const pending = await accountB.requestWalletShare()
     const done = waitForShare(pending)
@@ -2195,7 +2218,8 @@ describe('wallet share saving', function () {
   })
 
   it('logs in with two stored keys that disagree', async function () {
-    const { world, accountA, accountB, internals } = await makeShareWorld()
+    const { world, accountA, accountB, internals } =
+      await makeShareWorld('Password123!')
     const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
     const other = await accountA.createCurrencyWallet('wallet:fakecoin')
     const makeDevice = async (): Promise<EdgeAccount> => {

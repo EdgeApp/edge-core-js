@@ -175,9 +175,14 @@ const IV_SIZE = 16
 // The longest name to keep, in characters:
 const MAX_NAME_LENGTH = 64
 
-// How many times to try saving a share we have received, and how far apart:
+// How many times to try saving a share we have received:
 const SAVE_TRIES = 3
-const SAVE_GAP_MS = 1000
+
+/** Mutable, so tests do not have to wait as long as a person would. */
+export const walletShareConfig = {
+  // How long to wait before trying to save a share again:
+  saveGapMs: 1000
+}
 
 /** The types of the optional fields in a view-only wallet. */
 const asViewOnlyDetails = asObject({
@@ -519,7 +524,7 @@ async function attachSharedWallets(
       if (i >= SAVE_TRIES || asMaybeNetworkError(error) == null) throw error
       ai.props.log.warn('Could not save a wallet share yet:', error)
     }
-    await snooze(SAVE_GAP_MS)
+    await snooze(walletShareConfig.saveGapMs)
   }
 }
 
