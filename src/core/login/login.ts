@@ -667,6 +667,15 @@ async function saveOtpError(
 ): Promise<void> {
   const { givenTree, lastLogin, otpError, requestStart } = opts
   const { voucherAuth, voucherId } = otpError
+  const voucher =
+    voucherId != null && voucherAuth != null
+      ? { voucherId, voucherAuth: base64.parse(voucherAuth) }
+      : undefined
+
+  // This login is already stored, so there is nothing new to save. The error
+  // can name a different login, but that one has not let us in yet:
+  if (voucher == null && givenTree.loginId.length > 0) return
+
   const loginId =
     otpError.loginId != null ? base64.parse(otpError.loginId) : opts.loginId
 
@@ -675,11 +684,6 @@ async function saveOtpError(
 
   // Have we used this login before?
   const isKnown = findLogin(givenTree, loginId) != null
-  const voucher =
-    voucherId != null && voucherAuth != null
-      ? { voucherId, voucherAuth: base64.parse(voucherAuth) }
-      : undefined
-  if (isKnown && voucher == null) return
 
   const rootLoginId =
     findRootId(ai, requestStart, loginId) ??

@@ -724,7 +724,10 @@ function isNameOnly(stash: LoginStash): boolean {
   return stash.loginAuthBox == null && stash.passwordAuthBox == null
 }
 
-function hasContents(stash: LoginStash): boolean {
+/**
+ * Returns true if this device can open the login, or one below it.
+ */
+export function hasContents(stash: LoginStash): boolean {
   const { children = [] } = stash
   return !isNameOnly(stash) || children.some(hasContents)
 }

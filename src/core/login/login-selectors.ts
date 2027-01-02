@@ -6,6 +6,7 @@ import { scrypt, userIdSnrp } from '../scrypt/scrypt-selectors'
 import { searchTree } from './login'
 import { LoginStash } from './login-stash'
 import { StashLeaf } from './login-types'
+import { hasContents } from './stored-keys'
 
 export function getEmptyStash(username?: string): LoginStash {
   return {
@@ -18,15 +19,36 @@ export function getEmptyStash(username?: string): LoginStash {
 
 /**
  * Finds the login stash for the given username.
+ * Two accounts can share a name if it has moved from one to the other.
+ * An account this device has opened wins over one that is still just a name.
  */
 export function getStashByUsername(
   ai: ApiInput,
   username: string
 ): LoginStash | undefined {
+  const stashes = findStashesByUsername(ai, username)
+  return stashes.find(hasContents) ?? stashes[0]
+}
+
+/**
+ * Finds the login stash to use when asking the server about a username.
+ * If the server has given us vouchers for that name, the newest one counts,
+ * since the name can move from one account to another.
+ */
+export function getVoucherStashByUsername(
+  ai: ApiInput,
+  username: string
+): LoginStash | undefined {
+  const getTime = (stash: LoginStash): number => stash.lastLogin?.valueOf() ?? 0
+  const [newest] = findStashesByUsername(ai, username)
+    .filter(stash => stash.voucherId != null)
+    .sort((a, b) => getTime(b) - getTime(a))
+  return newest ?? getStashByUsername(ai, username)
+}
+
+function findStashesByUsername(ai: ApiInput, username: string): LoginStash[] {
   const { stashes } = ai.props.getLogin()
-  for (const rootStash of stashes) {
-    if (rootStash.username === username) return rootStash
-  }
+  return stashes.filter(stash => stash.username === username)
 }
 
 /**

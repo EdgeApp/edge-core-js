@@ -34,7 +34,8 @@ import {
   getChildStash,
   getEmptyStash,
   getStashById,
-  getStashByUsername
+  getStashByUsername,
+  getVoucherStashByUsername
 } from '../login/login-selectors'
 import { LoginStash, removeStash, setLastLogin } from '../login/login-stash'
 import { SessionKey } from '../login/login-types'
@@ -233,7 +234,14 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
       // If we don't have a stash for this username,
       // then this must be a first-time login on this device:
       const stash = getStashByUsername(ai, username) ?? getEmptyStash(username)
-      const sessionKey = await loginPassword(ai, stash, password, opts)
+      const serverStash = getVoucherStashByUsername(ai, username) ?? stash
+      const sessionKey = await loginPassword(
+        ai,
+        stash,
+        serverStash,
+        password,
+        opts
+      )
 
       // Attempt to log into duress account if duress mode is enabled:
       if (ai.props.state.clientInfo.duressEnabled) {
@@ -309,7 +317,10 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
                 mainStash,
                 pin,
                 opts
-              ).catch(async () => {
+              ).catch(async (error: unknown) => {
+                // The server found the login, so the PIN itself is wrong:
+                if (asMaybePasswordError(error) != null) throw error
+
                 // The first try may have stored a voucher, so use that:
                 const { loginId } = mainStash
                 const stored = findStashTree(
@@ -452,7 +463,7 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
       ai.props.log.breadcrumb('EdgeContext.loginWithRecovery2', {})
 
       username = fixUsername(username)
-      const stashTree = getStashByUsername(ai, username)
+      const stashTree = getVoucherStashByUsername(ai, username)
       const sessionKey = await loginRecovery2(
         ai,
         stashTree ?? getEmptyStash(username),

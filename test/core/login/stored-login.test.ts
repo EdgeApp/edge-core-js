@@ -1,4 +1,5 @@
 import { expect } from 'chai'
+import { makeMemoryDisklet } from 'disklet'
 import { afterEach, describe, it } from 'mocha'
 import { base32 } from 'rfc4648'
 
@@ -10,19 +11,28 @@ import {
   canSettleWipChange,
   coversWipChange
 } from '../../../src/core/login/login-changes'
-import { getStashById } from '../../../src/core/login/login-selectors'
+import {
+  getEmptyStash,
+  getStashById,
+  getStashByUsername
+} from '../../../src/core/login/login-selectors'
 import {
   closeConfig,
   LoginStash,
   removeStash,
-  updateStash
+  updateStash,
+  wasLoginStash
 } from '../../../src/core/login/login-stash'
 import { LoginKit } from '../../../src/core/login/login-types'
 import { changeUsername } from '../../../src/core/login/login-username'
 import { disableTempOtp, enableTempOtp } from '../../../src/core/login/otp'
 import { getBoxId } from '../../../src/core/login/stored-keys'
 import { changeVoucherStatus } from '../../../src/core/login/vouchers'
-import { asMaybeOtpError, EdgeAccount } from '../../../src/index'
+import {
+  asMaybeOtpError,
+  EdgeAccount,
+  EdgeFetchFunction
+} from '../../../src/index'
 import { base58 } from '../../../src/util/encoding'
 import { snooze } from '../../../src/util/snooze'
 import { expectRejection } from '../../expect-rejection'
@@ -87,6 +97,20 @@ async function loginWithRecovery(device: TestDevice): Promise<EdgeAccount> {
     newUsername,
     recovery2Answers
   )
+}
+
+/** Makes the server's 2FA errors arrive without a voucher. */
+function hideVouchers({ ai }: TestDevice): void {
+  const io: { fetch: EdgeFetchFunction } = ai.props.io
+  const { fetch } = io
+  io.fetch = async (uri, opts) => {
+    const response = await fetch(uri, opts)
+    if (!uri.endsWith('/api/v2/login')) return response
+    const json = await response.json()
+    json.results.voucher_id = undefined
+    json.results.voucher_auth = undefined
+    return { ...response, json: async () => json }
+  }
 }
 
 describe('stored login', function () {
@@ -487,6 +511,116 @@ describe('stored login', function () {
     expect(stash.voucherId).equals(voucher.voucherId)
     voucher.status = 'approved'
     await device.context.loginWithPassword(username, password)
+  })
+
+  it('a one-time-code error leaves another account alone', async function () {
+    for (const hasVoucher of [false, true]) {
+      // The device has an account whose name belongs to another one now:
+      const world = makeTestWorld()
+      const source = await makeUsedDevice(world)
+      const loginId = new Uint8Array(32).fill(7)
+      const oldTree: LoginStash = {
+        ...getStash(source),
+        loginId,
+        passwordBox: undefined
+      }
+      const path = `logins/${base58.stringify(loginId)}.json`
+      const text = JSON.stringify(wasLoginStash(oldTree))
+      const disklet = makeMemoryDisklet()
+      await disklet.setText(path, text)
+      const device = await world.makeDevice({ cleanDevice: true, disklet })
+      getDbLogin(world.db).otpKey = new Uint8Array(10).fill(7)
+      if (!hasVoucher) hideVouchers(device)
+
+      await expectRejection(
+        device.context.loginWithPassword(username, password),
+        'OtpError: Invalid OTP token'
+      )
+      expect(await disklet.getText(path)).equals(text)
+      const found = getStashByUsername(device.ai, 'js test 0')
+      expect(found?.loginId).deep.equals(loginId)
+      const files = await listLoginFiles(disklet)
+      expect(files.length).equals(hasVoucher ? 2 : 1)
+      await device.context.close()
+      if (!hasVoucher) continue
+
+      // The next try sends the voucher, even after a restart:
+      const device2 = await world.makeDevice({ disklet })
+      const { vouchers } = getDbLogin(world.db)
+      for (const login of [
+        async () => await device2.context.loginWithPassword(username, password),
+        async () =>
+          await device2.context.loginWithRecovery2(
+            recovery2Key,
+            username,
+            recovery2Answers
+          )
+      ]) {
+        await expectRejection(login(), 'OtpError: Invalid OTP token')
+        expect(vouchers.length).equals(1)
+      }
+      expect(getStashByUsername(device2.ai, 'js test 0')?.loginId).deep.equals(
+        loginId
+      )
+      vouchers[0].status = 'approved'
+      const account = await device2.context.loginWithPassword(
+        username,
+        password
+      )
+      expect(account.rootLoginId).equals(base58.stringify(rootKey.loginId))
+      expect(await disklet.getText(path)).equals(text)
+    }
+  })
+
+  it('an old voucher for another account does not get in the way', async function () {
+    // The name has moved to an account the device has opened before:
+    const world = makeTestWorld()
+    const source = await makeUsedDevice(world)
+    const dbLogin = getDbLogin(world.db)
+    dbLogin.otpKey = new Uint8Array(10).fill(7)
+    const disklet = makeMemoryDisklet()
+    const loginId = new Uint8Array(32).fill(7)
+    for (const stash of [
+      {
+        ...getStash(source),
+        otpKey: dbLogin.otpKey,
+        passwordBox: undefined
+      },
+      {
+        ...getEmptyStash('js test 0'),
+        lastLogin: new Date('2020-01-01'),
+        loginId,
+        voucherAuth: new Uint8Array(32),
+        voucherId: 'old-voucher'
+      }
+    ]) {
+      await disklet.setText(
+        `logins/${base58.stringify(stash.loginId)}.json`,
+        JSON.stringify(wasLoginStash(stash))
+      )
+    }
+    const { context } = await world.makeDevice({ cleanDevice: true, disklet })
+
+    await expectRejection(
+      context.loginWithPassword(username, password),
+      'OtpError: Invalid OTP token'
+    )
+    const account = await context.loginWithPassword(username, password)
+    expect(account.rootLoginId).equals(base58.stringify(rootKey.loginId))
+    expect(dbLogin.vouchers.length).equals(1)
+  })
+
+  it('stores the username of a first login without a voucher', async function () {
+    const { makeDevice } = makeTestWorld()
+    const device = await makeDevice({ cleanDevice: true })
+    hideVouchers(device)
+    await expectRejection(
+      device.context.loginWithPassword(username, password),
+      'OtpError: Invalid OTP token'
+    )
+    const stash = await readStash(device.disklet)
+    expect(stash.username).equals('js test 0')
+    expect(stash.voucherId).equals(undefined)
   })
 
   it('offline logins keep a wallet created meanwhile', async function () {
@@ -1174,6 +1308,81 @@ describe('stored login', function () {
     const { vouchers } = getDbLogin(db)
     expect(vouchers.length).equals(1)
     expect(getStash(device).voucherId).equals(vouchers[0].voucherId)
+  })
+
+  it('a wrong PIN is sent once with an unfinished change', async function () {
+    const world = await setup()
+    const { account, device } = world
+    await world.world.goOffline(true)
+    await expectRejection(addWallet(account, 1))
+    await expectRejection(syncLogin(device.ai, rootKey))
+    await account.logout()
+    await world.world.goOffline(false)
+    expect(getStash(device).wipChange).not.equals(undefined)
+
+    const requests = watchRequests()
+    await expectRejection(
+      device.context.loginWithPIN(username, 'wrong'),
+      'PasswordError: Invalid password'
+    )
+    expect(requests).deep.equals(['/v2/login'])
+    await device.context.loginWithPIN(username, pin)
+  })
+
+  it('a PIN login works with an unfinished username change', async function () {
+    for (const isSent of [true, false]) {
+      const world = await setup()
+      const { account, device } = world
+      const accountId = device.ai.props.state.lastAccountId
+      await account.deletePassword() // Makes this much faster
+      await account.changePin({ pin: '0000', forDuressAccount: true })
+
+      // The server may or may not hear about the change:
+      const stops = isSent
+        ? ['/v2/login/username', '/v2/login', '/v2/sync'].map(loseAnswers)
+        : []
+      if (!isSent) await world.world.goOffline(true)
+      await expectRejection(
+        changeUsername(device.ai, accountId, { username: newUsername })
+      )
+      await expectRejection(syncLogin(device.ai, rootKey))
+      for (const stop of stops) stop()
+      await world.world.goOffline(false)
+      await account.logout()
+      expect(getStash(device).wipChange?.username).equals(newUsername)
+
+      // One try for each PIN and username the server could have:
+      const requests = watchRequests()
+      await expectRejection(
+        device.context.loginWithPIN(username, 'wrong'),
+        'PasswordError: Invalid password'
+      )
+      const logins = requests.filter(route => route === '/v2/login')
+      expect(logins.length).equals(isSent ? 2 : 3)
+
+      const duress = await device.context.loginWithPIN(username, '0000')
+      expect(duress.appId).equals('.duress')
+      await duress.logout()
+      const main = await device.context.loginWithPIN(username, pin)
+      expect(main.appId).equals('')
+      await device.context.close()
+    }
+  })
+
+  it('a PIN login works with an unfinished new child', async function () {
+    const world = await setup()
+    const { account, device } = world
+    const { stashTree } = getStashById(device.ai, rootKey.loginId)
+    await world.world.goOffline(true)
+    await expectRejection(
+      ensureAccountExists(device.ai, stashTree, rootKey, 'new-app')
+    )
+    await expectRejection(syncLogin(device.ai, rootKey))
+    await account.logout()
+    await world.world.goOffline(false)
+    const children = getStash(device).wipChange?.children ?? []
+    expect(children.map(child => child.appId)).includes('new-app')
+    await device.context.loginWithPIN(username, pin)
   })
 
   it('does not sync if a change could not be stored', async function () {

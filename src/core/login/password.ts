@@ -94,18 +94,20 @@ async function loginPasswordOnline(
 
 /**
  * Logs a user in using a password.
- * @param username string
+ * @param stashTree The login to open if the password fits.
+ * @param serverTree The login to use when asking the server.
  * @param password string
  * @return A `Promise` for the new root login.
  */
 export async function loginPassword(
   ai: ApiInput,
   stashTree: LoginStash,
+  serverTree: LoginStash,
   password: string,
   opts: EdgeAccountOptions
 ): Promise<SessionKey> {
   return await loginPasswordOffline(ai, stashTree, password, opts).catch(() =>
-    loginPasswordOnline(ai, stashTree, password, opts)
+    loginPasswordOnline(ai, serverTree, password, opts)
   )
 }
 
