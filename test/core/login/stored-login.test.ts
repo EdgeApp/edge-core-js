@@ -114,6 +114,22 @@ function hideVouchers({ ai }: TestDevice): void {
   }
 }
 
+const namedLoginId = new Uint8Array(32).fill(7)
+
+/** Stores a login that is just a name with a voucher, as the newest one. */
+async function storeNamedLogin(
+  { ai }: TestDevice,
+  voucherId: string = 'voucher'
+): Promise<void> {
+  await updateStash(ai, namedLoginId, () => ({
+    ...getEmptyStash('js test 0'),
+    lastLogin: new Date(Date.now() + 1000),
+    loginId: namedLoginId,
+    voucherAuth: new Uint8Array(32),
+    voucherId
+  }))
+}
+
 describe('stored login', function () {
   this.timeout(15000)
   afterEach(resetTestWorld)
@@ -601,6 +617,7 @@ describe('stored login', function () {
         },
         {
           ...getStash(source),
+          lastLogin: new Date('2019-01-01'),
           otpKey: dbLogin.otpKey,
           passwordBox: undefined
         }
@@ -643,6 +660,44 @@ describe('stored login', function () {
     }
   })
 
+  it('waits for the same approval after a restart', async function () {
+    // The files come in a different order each time:
+    for (const fill of [0, 255]) {
+      const world = makeTestWorld()
+      const source = await makeUsedDevice(world)
+      const dbLogin = getDbLogin(world.db)
+      dbLogin.otpKey = new Uint8Array(10).fill(7)
+      const disklet = makeMemoryDisklet()
+      const base = { ...getStash(source), passwordBox: undefined }
+      const stashes = [
+        {
+          // The name has moved away from this one:
+          ...base,
+          lastLogin: new Date('2020-01-01'),
+          loginId: new Uint8Array(32).fill(fill)
+        },
+        { ...base, lastLogin: new Date('2019-01-01') }
+      ]
+      for (const stash of fill === 0 ? stashes : stashes.reverse()) {
+        await disklet.setText(
+          `logins/${base58.stringify(stash.loginId)}.json`,
+          JSON.stringify(wasLoginStash(stash))
+        )
+      }
+
+      for (let i = 0; i < 3; ++i) {
+        const device = await world.makeDevice({ cleanDevice: true, disklet })
+        await expectRejection(
+          device.context.loginWithPassword(username, password),
+          'OtpError: Invalid OTP token'
+        )
+        expect(dbLogin.vouchers.length).equals(1)
+        expect(getStash(device).voucherId).equals(dbLogin.vouchers[0].voucherId)
+        await device.context.close()
+      }
+    }
+  })
+
   it('a one-time-code error without a voucher changes nothing', async function () {
     for (const isOpened of [false, true]) {
       const world = makeTestWorld()
@@ -676,13 +731,7 @@ describe('stored login', function () {
 
     // The root login is just a name here, and so is this newer one:
     expect(getStash(device).loginAuthBox).equals(undefined)
-    const loginId = new Uint8Array(32).fill(7)
-    await updateStash(ai, loginId, () => ({
-      ...getEmptyStash('js test 0'),
-      loginId,
-      voucherAuth: new Uint8Array(32),
-      voucherId: 'voucher'
-    }))
+    await storeNamedLogin(device)
     expect(getStashByUsername(ai, 'js test 0')?.loginId).deep.equals(
       rootKey.loginId
     )
@@ -692,14 +741,8 @@ describe('stored login', function () {
 
   it('an offline login opens the account this device knows', async function () {
     const device = await makeUsedDevice(makeTestWorld())
-    const { ai, context, disklet } = device
-    await updateStash(ai, new Uint8Array(32).fill(7), () => ({
-      ...getEmptyStash('js test 0'),
-      lastLogin: new Date(),
-      loginId: new Uint8Array(32).fill(7),
-      voucherAuth: new Uint8Array(32),
-      voucherId: 'voucher'
-    }))
+    const { context, disklet } = device
+    await storeNamedLogin(device)
     expect((await listLoginFiles(disklet)).length).equals(2)
     expect(getStash(device).passwordBox).not.equals(undefined)
 
@@ -711,15 +754,7 @@ describe('stored login', function () {
     const world = makeTestWorld()
     const device = await world.makeDevice({ cleanDevice: true })
     getDbLogin(world.db).otpKey = new Uint8Array(10).fill(7)
-    const loginId = new Uint8Array(32).fill(7)
-    const setVoucher = async (voucherId: string): Promise<unknown> =>
-      await updateStash(device.ai, loginId, () => ({
-        ...getEmptyStash('js test 0'),
-        loginId,
-        voucherAuth: new Uint8Array(32),
-        voucherId
-      }))
-    await setVoucher('old')
+    await storeNamedLogin(device, 'old')
 
     const answer = holdAnswer('/v2/login')
     const failing = expectRejection(
@@ -727,10 +762,10 @@ describe('stored login', function () {
       'OtpError: Invalid OTP token'
     )
     await answer.arrived
-    await setVoucher('new')
+    await storeNamedLogin(device, 'new')
     answer.release()
     await failing
-    expect(getStashById(device.ai, loginId).stash.voucherId).equals('new')
+    expect(getStashById(device.ai, namedLoginId).stash.voucherId).equals('new')
   })
 
   it('stores the username of a first login without a voucher', async function () {
@@ -1450,6 +1485,27 @@ describe('stored login', function () {
     )
     expect(requests).deep.equals(['/v2/login'])
     await device.context.loginWithPIN(username, pin)
+  })
+
+  it('a PIN login works if the first try gets no answer', async function () {
+    const world = await setup()
+    const { account, device } = world
+    await world.world.goOffline(true)
+    await expectRejection(addWallet(account, 1))
+    await expectRejection(syncLogin(device.ai, rootKey))
+    await account.logout()
+    await world.world.goOffline(false)
+    expect(getStash(device).wipChange).not.equals(undefined)
+
+    // Lose one answer from each login server:
+    let count = 0
+    fakeWorldTestConfig.onFetched = async (method, uri) => {
+      if (uri.endsWith('/v2/login') && ++count <= 2) {
+        throw new Error('The answer was lost')
+      }
+    }
+    await device.context.loginWithPIN(username, pin)
+    expect(count).greaterThan(2)
   })
 
   it('a PIN login works with an unfinished username change', async function () {

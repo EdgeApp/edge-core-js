@@ -48,9 +48,16 @@ export function getVoucherStashByUsername(
   )
 }
 
+/**
+ * Finds all the logins with the given username, newest first.
+ * The stored order does not tell, since it is random after an app start.
+ */
 function findStashesByUsername(ai: ApiInput, username: string): LoginStash[] {
+  const getTime = (stash: LoginStash): number => stash.lastLogin?.valueOf() ?? 0
   const { stashes } = ai.props.getLogin()
-  return stashes.filter(stash => stash.username === username)
+  return stashes
+    .filter(stash => stash.username === username)
+    .sort((a, b) => getTime(b) - getTime(a))
 }
 
 /**

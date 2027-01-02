@@ -633,6 +633,30 @@ describe('stored keys', function () {
     }
   })
 
+  it('takes the first date from another device', function () {
+    const loginAuthBox = makePlainBox(0)
+    const box = { ...makePlainBox(1), created: new Date(9) }
+    const out = mergeReceivedStash(
+      makeStash(1, {
+        keyBoxes: [{ ...box, firstCreated: new Date(3) }],
+        loginAuthBox
+      }),
+      makeStash(1, {
+        loginAuthBox,
+        unlistedKeyBoxes: [
+          {
+            ...box,
+            accepted: 0,
+            attempts: 0,
+            created: new Date(5),
+            since: new Date(0)
+          }
+        ]
+      })
+    )
+    expect(out.keyBoxes?.map(getKeyDate)).deep.equals([new Date(3)])
+  })
+
   it('an edge login for one app leaves the others alone', async function () {
     const world = await setupUnlisted()
     const { account, device, id } = world

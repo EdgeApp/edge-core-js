@@ -704,7 +704,8 @@ async function saveOtpError(
 
   // If the username belongs to a different login than the one we have asked
   // with, then a login that is just a name has no more use for its voucher.
-  // A login with contents can still need it, since its PIN does not go by name:
+  // A login with contents can still need it, since PIN logins and syncs find
+  // that login whoever has the username now:
   if (!isKnown && givenTree.voucherId != null) {
     await updateStash(ai, givenTree.loginId, stash =>
       stash == null ||
