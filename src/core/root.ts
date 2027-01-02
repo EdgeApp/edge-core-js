@@ -198,6 +198,7 @@ export async function makeContext(
           await finishStashWrites(io)
         },
         getLogin: () => redux.getState().login,
+        inDuressMode: () => redux.getState().clientInfo.duressEnabled,
         io,
         isClosed: () => closed,
         log,

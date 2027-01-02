@@ -117,6 +117,9 @@ interface LoginVersions {
 
   /** The stored login now. */
   stored?: LoginStash
+
+  /** True if the device is in duress mode. */
+  inDuressMode: boolean
 }
 
 function applyLoginPayloadInner(
@@ -124,7 +127,7 @@ function applyLoginPayloadInner(
   loginKey: Uint8Array,
   loginReply: LoginPayload
 ): { stash: LoginStash; keptNew: boolean } {
-  const { given, start, stored } = versions
+  const { given, inDuressMode, start, stored } = versions
 
   // Things the server marks as unchanged come from here:
   const known = given ?? stored
@@ -200,6 +203,9 @@ function applyLoginPayloadInner(
   const username = given?.username ?? stored?.username
   if (username != null) out.username = username
   if (known?.userId != null && out.userId == null) out.userId = known.userId
+  if (inDuressMode && stored?.fakePinDisabled != null) {
+    out.fakePinDisabled = stored.fakePinDisabled
+  }
 
   // Store the pin key unencrypted:
   if (loginReply.pin2KeyBox != null) {
@@ -242,6 +248,7 @@ function applyLoginPayloadInner(
     const inner = applyLoginPayloadInner(
       {
         given: findChild(given, child.loginId),
+        inDuressMode,
         start: findStoredChild(start, child.loginId),
         stored: findStoredChild(stored, child.loginId)
       },
@@ -298,13 +305,16 @@ function findChild<T extends { loginId: Uint8Array }>(
  * or a different account with the same username.
  * @param startTree The stored login when the request started.
  * @param storedTree The stored login now, which receives the changes.
+ * @param inDuressMode True to keep the PIN setting of duress mode.
+ * The setting ends with duress mode, so other answers drop it.
  */
 export function applyLoginPayload(
   givenTree: LoginStash,
   loginKey: Uint8Array,
   loginReply: LoginPayload,
   startTree?: LoginStash,
-  storedTree?: LoginStash
+  storedTree?: LoginStash,
+  inDuressMode: boolean = false
 ): LoginStash {
   const { appId, loginId } = loginReply
   const given = findLogin(givenTree, loginId)
@@ -323,6 +333,7 @@ export function applyLoginPayload(
         children: [],
         username: givenTree.username
       },
+      inDuressMode,
       start: findLogin(startTree, loginId),
       stored: findLogin(storedTree, loginId)
     },
@@ -365,7 +376,8 @@ export async function saveLoginPayload(
       loginKey,
       loginReply,
       startTree,
-      storedTree
+      storedTree,
+      ai.props.inDuressMode()
     )
     if (lastLogin != null) out.lastLogin = lastLogin
 
@@ -959,8 +971,12 @@ async function fetchLoginChanges(
   sessionKey: SessionKey
 ): Promise<void> {
   // First, hit the fast endpoint to see if we even need to sync:
-  const { syncToken } = getStashById(ai, sessionKey.loginId).stash
-  if (syncToken != null) {
+  // Only a full answer ends the PIN setting of duress mode, so get that
+  // if the setting is still here:
+  const { stash: syncStash } = getStashById(ai, sessionKey.loginId)
+  const { syncToken } = syncStash
+  const isOutdated = !ai.props.inDuressMode() && hasFakePin(syncStash)
+  if (syncToken != null && !isOutdated) {
     try {
       const reply = await loginFetch(ai, 'POST', '/v2/sync', {
         loginId: sessionKey.loginId,
@@ -991,6 +1007,14 @@ async function fetchLoginChanges(
     async () => sessionKey.loginKey,
     true
   )
+}
+
+/**
+ * Returns true if a login, or one below it, has a PIN setting from duress mode.
+ */
+function hasFakePin(stash: LoginStash): boolean {
+  const { children = [], fakePinDisabled } = stash
+  return fakePinDisabled != null || children.some(hasFakePin)
 }
 
 /**

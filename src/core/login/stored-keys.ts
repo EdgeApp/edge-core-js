@@ -19,9 +19,17 @@ import { LoginStash } from './login-stash'
 import { asEdgeWalletInfo } from './login-types'
 
 /**
+ * A key box as we store it.
+ */
+export interface StoredKeyBox extends EdgeKeyBox {
+  /** When the key was first created, if the server has a later date. */
+  firstCreated?: Date
+}
+
+/**
  * A stored key box that is not in the server's list.
  */
-export interface UnlistedKeyBox extends EdgeKeyBox {
+export interface UnlistedKeyBox extends StoredKeyBox {
   /** When the server's answer first left this out. */
   since: Date
 
@@ -90,10 +98,19 @@ export const sendKeysConfig = {
   maxBoxes: 50
 }
 
+export const asStoredKeyBox: Cleaner<StoredKeyBox> = asObject({
+  created: asOptional(asDate),
+  data_base64: asBase64,
+  encryptionType: asNumber,
+  firstCreated: asOptional(asDate),
+  iv_hex: asBase16
+})
+
 export const asUnlistedKeyBox: Cleaner<UnlistedKeyBox> = asObject({
   created: asOptional(asDate),
   data_base64: asBase64,
   encryptionType: asNumber,
+  firstCreated: asOptional(asDate),
   iv_hex: asBase16,
   since: asDate,
   attempts: asNumber,
@@ -146,6 +163,54 @@ export function addKeyBoxes<T extends EdgeBox>(
   return out
 }
 
+/**
+ * Keeps the first date of each listed box that has been unlisted before.
+ * The server dates a box when it arrives, which is later for those.
+ */
+function keepDates(
+  listed: StoredKeyBox[],
+  stored: Partial<LoginStash>
+): StoredKeyBox[] {
+  const { keyBoxes = [], unlistedKeyBoxes = [] } = stored
+  const dates = new Map<string, Date>()
+  const addDate = (box: StoredKeyBox, date?: Date): void => {
+    const id = getBoxId(box)
+    const first = mergeKeyDate(date, dates.get(id))
+    if (first != null) dates.set(id, first)
+  }
+  for (const box of keyBoxes) {
+    if (box.firstCreated != null) addDate(box, box.firstCreated)
+  }
+  for (const box of unlistedKeyBoxes) addDate(box, getKeyDate(box))
+  if (dates.size === 0) return listed
+
+  return listed.map(box => {
+    const first = mergeKeyDate(dates.get(getBoxId(box)), box.firstCreated)
+    if (first == null) return box
+    if (box.created != null && box.created <= first) return box
+    return { ...box, firstCreated: first }
+  })
+}
+
+/**
+ * Returns the date to show for a key.
+ */
+export function getKeyDate(box: StoredKeyBox): Date | undefined {
+  return mergeKeyDate(box.created, box.firstCreated)
+}
+
+/**
+ * Returns the earliest date, or undefined if neither date exists.
+ */
+export function mergeKeyDate(
+  a: Date | undefined,
+  b: Date | undefined
+): Date | undefined {
+  if (a == null) return b
+  if (b == null) return a
+  return new Date(Math.min(a.valueOf(), b.valueOf()))
+}
+
 export function decryptKeyBox(
   box: EdgeBox,
   loginKey: Uint8Array,
@@ -155,7 +220,7 @@ export function decryptKeyBox(
 }
 
 export interface MergedKeyBoxes {
-  keyBoxes: EdgeKeyBox[]
+  keyBoxes: StoredKeyBox[]
 
   /** Boxes that the ones in `keyBoxes` replace, if there are any. */
   coveredBoxes?: AsideBox[]
@@ -181,15 +246,15 @@ export function mergeKeyBoxes(
   opts: { decryptBox?: DecryptBox; now?: Date } = {}
 ): MergedKeyBoxes {
   const { decryptBox, now = new Date() } = opts
-  const listed = addKeyBoxes([], replyBoxes)
+  const listed = keepDates(addKeyBoxes([], replyBoxes), storedStash ?? {})
 
   // Anything stored during the request is newer than the server's answer:
   const oldIds = new Set([
     ...(startStash?.keyBoxes ?? []).map(getBoxId),
     ...(storedStash?.unlistedKeyBoxes ?? []).map(getBoxId)
   ])
-  const oldBoxes: EdgeKeyBox[] = []
-  const newBoxes: EdgeKeyBox[] = []
+  const oldBoxes: StoredKeyBox[] = []
+  const newBoxes: StoredKeyBox[] = []
   for (const box of storedStash?.keyBoxes ?? []) {
     if (oldIds.has(getBoxId(box))) oldBoxes.push(box)
     else newBoxes.push(box)
@@ -623,7 +688,7 @@ function useOlderStash(
   const { lastLogin = older.lastLogin, username = older.username } = newer
   const { voucherAuth, voucherId } = newer.voucherId != null ? newer : older
 
-  const keyBoxes = addKeyBoxes([], older.keyBoxes)
+  const keyBoxes = keepDates(addKeyBoxes([], older.keyBoxes), newer)
   const unlistedKeyBoxes = unlistKeyBoxes(
     keyBoxes,
     merged.unlistedKeyBoxes,
@@ -681,6 +746,8 @@ function addOlderKeys(
       older.asideChildren
     ),
     children,
+    keyBoxes:
+      newer.keyBoxes == null ? undefined : keepDates(newer.keyBoxes, older),
     mnemonicBox: newer.mnemonicBox ?? older.mnemonicBox,
     rootKeyBox: newer.rootKeyBox ?? older.rootKeyBox,
     syncKeyBox: newer.syncKeyBox ?? older.syncKeyBox,
@@ -769,7 +836,7 @@ function mergeReceivedLogin(
     })
   }
 
-  const keyBoxes = addKeyBoxes([], received.keyBoxes)
+  const keyBoxes = keepDates(addKeyBoxes([], received.keyBoxes), stored)
   const unlistedKeyBoxes = unlistKeyBoxes(
     keyBoxes,
     addKeyBoxes(stored.unlistedKeyBoxes, received.unlistedKeyBoxes),
@@ -785,6 +852,9 @@ function mergeReceivedLogin(
       received.asideChildren
     ),
     children,
+    // This is only about the device it is on. The next answer drops it,
+    // unless the device is in duress mode:
+    fakePinDisabled: stored.fakePinDisabled,
     keyBoxes,
     leftOutKeys: received.leftOutKeys ?? stored.leftOutKeys,
     mnemonicBox: received.mnemonicBox ?? stored.mnemonicBox,

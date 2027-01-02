@@ -28,12 +28,14 @@ import {
   AsideBox,
   DecryptBox,
   getBoxId,
+  getKeyDate,
   mergeCreatedStash,
   mergeKeyBoxes,
   mergeOlderStash,
   mergeReceivedStash,
   sendKeysConfig,
-  setWipKeysAside
+  setWipKeysAside,
+  StoredKeyBox
 } from '../../../src/core/login/stored-keys'
 import { EdgeAccount, EdgeWalletInfo } from '../../../src/index'
 import { wasChangeOtpPayload } from '../../../src/types/server-cleaners'
@@ -47,6 +49,7 @@ import {
   addWallet,
   applyWallet,
   changeStash,
+  edgeLogin,
   getAppKey,
   getDbLogin,
   getStash,
@@ -121,23 +124,6 @@ function unlistedIds(
 async function readRawStash({ disklet }: TestDevice): Promise<any> {
   const [path] = await listLoginFiles(disklet)
   return JSON.parse(await disklet.getText(path))
-}
-
-async function edgeLogin(
-  account: EdgeAccount,
-  device: TestDevice
-): Promise<EdgeAccount> {
-  const pending = await device.context.requestEdgeLogin()
-  const done = new Promise<EdgeAccount>((resolve, reject) => {
-    pending.watch('state', state => {
-      if (state === 'done' && pending.account != null) resolve(pending.account)
-      if (state === 'error') reject(pending.error)
-    })
-  })
-  const lobby = await account.fetchLobby(pending.id)
-  if (lobby.loginRequest == null) throw new Error('No login request')
-  await lobby.loginRequest.approve()
-  return await done
 }
 
 describe('stored keys', function () {
@@ -365,6 +351,189 @@ describe('stored keys', function () {
     await syncLogin(device2.ai, rootKey)
     expect(getStash(device2).asideChildren).equals(undefined)
     expect(listKeys(device2)).includes.members([id, childId])
+  })
+
+  it('keeps the duress PIN setting', async function () {
+    const world = await setup()
+    const { account, db, device } = world
+    const { context } = device
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    const duress = await context.loginWithPIN(username, '0000')
+    await duress.changePin({ enableLogin: false })
+    const duressKey = getAppKey(device, '.duress')
+    const check = (expected: boolean): void => {
+      expect(getStash(device, duressKey.loginId).fakePinDisabled).equals(
+        expected
+      )
+      expect(context.localUsers[0].pinLoginEnabled).equals(!expected)
+    }
+    check(true)
+
+    touchServer(db)
+    await syncLogin(device.ai, rootKey)
+    check(true)
+    touchServer(db, duressKey.loginId)
+    await syncLogin(device.ai, duressKey)
+    check(true)
+
+    const other = await world.makeDevice({ cleanDevice: true })
+    const otherAccount = await other.context.loginWithPassword(
+      username,
+      password,
+      { otpKey: 'HELLO' }
+    )
+    await edgeLogin(otherAccount, device)
+    check(true)
+
+    // The user can still turn this on again:
+    await duress.changePin({ enableLogin: true })
+    touchServer(db)
+    await syncLogin(device.ai, rootKey)
+    check(false)
+  })
+
+  it('the duress PIN setting ends with duress mode', async function () {
+    const world = await setup()
+    const { account, device } = world
+    const { context } = device
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    const duress = await context.loginWithPIN(username, '0000')
+    await duress.changePin({ enableLogin: false })
+    await duress.logout()
+
+    // Logging in to any other account does this:
+    device.ai.props.dispatch({ type: 'LOGIN_DURESS_MODE_DISABLED' })
+    await expectRejection(
+      context.loginWithPIN(username, '0000'),
+      'PasswordError: Invalid password'
+    )
+    await (await context.loginWithPIN(username, pin)).logout()
+    const again = await context.loginWithPIN(username, '0000')
+    expect(again.appId).equals('.duress')
+  })
+
+  it('a sync ends the duress PIN setting after duress mode', async function () {
+    const { account, device } = await setup()
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    const duress = await device.context.loginWithPIN(username, '0000')
+    await duress.changePin({ enableLogin: false })
+    const hasSetting = (): boolean =>
+      getStash(device).children?.some(child => child.fakePinDisabled != null) ??
+      false
+
+    // The server has nothing new for us after this:
+    await syncLogin(device.ai, rootKey)
+    await syncLogin(device.ai, rootKey)
+    expect(hasSetting()).equals(true)
+
+    device.ai.props.dispatch({ type: 'LOGIN_DURESS_MODE_DISABLED' })
+    await syncLogin(device.ai, rootKey)
+    expect(hasSetting()).equals(false)
+  })
+
+  it('keeps a PIN setting that changes during a sync', async function () {
+    const { db, device } = await setup()
+    for (const fakePinDisabled of [true, false]) {
+      touchServer(db)
+      const answer = holdAnswer('/v2/login')
+      const syncing = syncLogin(device.ai, rootKey)
+      await answer.arrived
+      await changeStash(device, { fakePinDisabled })
+      answer.release()
+      await syncing
+      expect(getStash(device).fakePinDisabled).equals(fakePinDisabled)
+    }
+  })
+
+  it('keeps the date of a key', async function () {
+    const world = await setupUnlisted()
+    const { db, id } = world
+    let { device } = world
+    const created = new Date('2020-01-01')
+    await changeStash(device, {
+      unlistedKeyBoxes: getStash(device).unlistedKeyBoxes?.map(box => ({
+        ...box,
+        created
+      }))
+    })
+    const getDate = (): Date | undefined => {
+      const { stashTree } = getStashById(device.ai, rootKey.loginId)
+      const infos = decryptAllWalletInfos(stashTree, rootKey, [], {})
+      return infos.find(info => info.id === id)?.created
+    }
+
+    // The server dates the key when it arrives:
+    sendKeysConfig.firstWaitMs = 0
+    await syncLogin(device.ai, rootKey)
+    resetSendKeys()
+    await syncLogin(device.ai, rootKey)
+    expect(unlistedIds(device)).deep.equals([])
+    const serverDate = getDbLogin(db).keyBoxes.slice(-1)[0].created
+    expect(serverDate?.valueOf()).greaterThan(created.valueOf())
+    expect(getDate()).deep.equals(created)
+
+    // Each full answer has the later date:
+    touchServer(db)
+    await syncLogin(device.ai, rootKey)
+    expect(getDate()).deep.equals(created)
+    device = await restartDevice(world, device)
+    await device.context.loginWithPIN(username, pin)
+    expect(getDate()).deep.equals(created)
+  })
+
+  it('merges the dates of equal keys', function () {
+    const date = (n: number, time?: number, first?: number): StoredKeyBox => ({
+      ...makePlainBox(n),
+      created: time == null ? undefined : new Date(time),
+      ...(first == null ? {} : { firstCreated: new Date(first) })
+    })
+    const extra = { accepted: 0, attempts: 0, since: new Date(0) }
+    const reply = [1, 2, 3, 4, 5].map(n => date(n, 9))
+    const stored = makeStash(1, {
+      // The server's date wins over the one we picked for a new key,
+      // but not over the first date of a key it has listed again:
+      keyBoxes: [date(1, 2), date(2, 9, 3)],
+      unlistedKeyBoxes: [date(3, 4), date(4), date(5, 12)].map(box => ({
+        ...box,
+        ...extra
+      }))
+    })
+    const expected = [
+      date(1, 9),
+      date(2, 9, 3),
+      date(3, 9, 4),
+      date(4, 9),
+      date(5, 9)
+    ]
+
+    const merged = mergeKeyBoxes(reply, stored, stored, rootKey.loginKey)
+    expect(merged.keyBoxes).deep.equals(expected)
+    expect(merged.unlistedKeyBoxes).equals(undefined)
+
+    const loginAuthBox = date(0)
+    const received = makeStash(1, {
+      fakePinDisabled: true,
+      keyBoxes: reply,
+      loginAuthBox
+    })
+    const out = mergeReceivedStash(received, stored)
+    expect(out.keyBoxes).deep.equals(expected)
+    expect(out.unlistedKeyBoxes).equals(undefined)
+    expect(out.fakePinDisabled).equals(undefined)
+
+    // Two files for one login, where the newer one can be just a name:
+    expect(mergeOlderStash(received, stored).keyBoxes).deep.equals(expected)
+    const name = makeStash(1, {
+      keyBoxes: stored.keyBoxes,
+      unlistedKeyBoxes: stored.unlistedKeyBoxes
+    })
+    expect(mergeOlderStash(name, received).keyBoxes).deep.equals(expected)
+
+    // The dates stay on disk:
+    const text = JSON.stringify(wasLoginStash(out))
+    expect(
+      asLoginStash(JSON.parse(text)).keyBoxes?.map(getKeyDate)
+    ).deep.equals([9, 3, 4, 9, 9].map(time => new Date(time)))
   })
 
   it('an edge login for one app leaves the others alone', async function () {
@@ -669,7 +838,9 @@ describe('stored keys', function () {
     expect(await getText(newer)).equals(newerText)
     Object.assign(disklet, { getData, getText })
     const device5 = await restartDevice(world, device4)
-    expect(getStash(device5).keyBoxes).deep.equals(keyBoxes)
+    expect(getStash(device5).keyBoxes).deep.equals(
+      keyBoxes?.map(box => ({ firstCreated: undefined, ...box }))
+    )
 
     // Forgetting the account removes all its files:
     block(path)
@@ -1387,6 +1558,7 @@ describe('stored keys', function () {
   })
 
   it('an unfinished change settles after a 2FA error with a new username', async function () {
+    this.timeout(30000) // This hashes several passwords
     const world = await setup()
     const app = await world.makeDevice({ appId: childAppId, cleanDevice: true })
     await (await edgeLogin(world.account, app)).logout()

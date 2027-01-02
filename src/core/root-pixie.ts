@@ -32,6 +32,9 @@ export interface RootProps extends ReduxProps<RootState, Dispatch> {
    */
   readonly getLogin: () => LoginState
 
+  /** True if the device is in duress mode now, even if we are closing. */
+  readonly inDuressMode: () => boolean
+
   /** True once we can no longer save logins. */
   readonly isClosed: () => boolean
   readonly io: EdgeIo

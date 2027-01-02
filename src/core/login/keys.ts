@@ -31,6 +31,8 @@ import {
   DecryptBox,
   decryptKeyBox,
   getBoxId,
+  getKeyDate,
+  mergeKeyDate,
   UnlistedKeyBox
 } from './stored-keys'
 
@@ -227,7 +229,7 @@ function decryptListedKeys(
   for (const info of legacyKeys) addKeyInfo(out, info)
   for (const box of keyBoxes) {
     const info = decryptKeyBox(box, loginKey, decryptBox)
-    onDate(info.id, box.created)
+    onDate(info.id, getKeyDate(box))
     addKeyInfo(out, info)
   }
   return out
@@ -355,7 +357,7 @@ export function decryptAllWalletInfos(
     decryptBox,
     (id, box, stash) => {
       onUnlisted?.(box)
-      addDate(id, box.created)
+      addDate(id, getKeyDate(box))
       if (appIdMap.get(id)?.includes(stash.appId) !== true) {
         addAppId(id, stash.appId)
       }
@@ -555,16 +557,4 @@ export async function finishWalletCreation(
 
 function getLast<T>(array: T[]): T {
   return array[array.length - 1]
-}
-
-/**
- * Returns the earliest date, or undefined if neither date exists.
- */
-function mergeKeyDate(
-  a: Date | undefined,
-  b: Date | undefined
-): Date | undefined {
-  if (a == null) return b
-  if (b == null) return a
-  return new Date(Math.min(a.valueOf(), b.valueOf()))
 }

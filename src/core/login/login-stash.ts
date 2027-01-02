@@ -17,11 +17,10 @@ import {
   asBase32,
   asBase64,
   asEdgeBox,
-  asEdgeKeyBox,
   asEdgePendingVoucher,
   asEdgeSnrp
 } from '../../types/server-cleaners'
-import { EdgeBox, EdgeKeyBox, EdgeSnrp } from '../../types/server-types'
+import { EdgeBox, EdgeSnrp } from '../../types/server-types'
 import { EdgeIo, EdgeLog, EdgePendingVoucher } from '../../types/types'
 import { verifyData } from '../../util/crypto/verify'
 import { base58 } from '../../util/encoding'
@@ -33,9 +32,11 @@ import {
   asAsideOtpKey,
   AsideBox,
   AsideOtpKey,
+  asStoredKeyBox,
   asUnlistedKeyBox,
   mergeCreatedStash,
   mergeOlderStash,
+  StoredKeyBox,
   UnlistedKeyBox
 } from './stored-keys'
 
@@ -80,7 +81,7 @@ export interface LoginStash {
 
   // Keys and assorted goodies:
   children?: LoginStash[]
-  keyBoxes?: EdgeKeyBox[]
+  keyBoxes?: StoredKeyBox[]
   mnemonicBox?: EdgeBox
   rootKeyBox?: EdgeBox
   syncKeyBox?: EdgeBox
@@ -507,7 +508,7 @@ export const asLoginStash: Cleaner<LoginStash> = asObject({
 
   // Keys and assorted goodies:
   children: asOptional(asArray(raw => asLoginStash(raw))),
-  keyBoxes: asOptional(asArray(asEdgeKeyBox)),
+  keyBoxes: asOptional(asArray(asStoredKeyBox)),
   mnemonicBox: asOptional(asEdgeBox),
   rootKeyBox: asOptional(asEdgeBox),
   syncKeyBox: asOptional(asEdgeBox),

@@ -355,3 +355,21 @@ export function makeBox(
     ...encrypt(device.ai.props.io, utf8.parse(text), loginKey)
   }
 }
+
+/** Signs in on a device by approving its edge login from an account. */
+export async function edgeLogin(
+  account: EdgeAccount,
+  device: TestDevice
+): Promise<EdgeAccount> {
+  const pending = await device.context.requestEdgeLogin()
+  const done = new Promise<EdgeAccount>((resolve, reject) => {
+    pending.watch('state', state => {
+      if (state === 'done' && pending.account != null) resolve(pending.account)
+      if (state === 'error') reject(pending.error)
+    })
+  })
+  const lobby = await account.fetchLobby(pending.id)
+  if (lobby.loginRequest == null) throw new Error('No login request')
+  await lobby.loginRequest.approve()
+  return await done
+}
