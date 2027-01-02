@@ -578,7 +578,7 @@ describe('send keys', function () {
       )
       expect(countRepos()).equals(1)
 
-      // The server stops listing it, and it is not time to send it yet:
+      // The server does not list it, and it is not time to send it yet:
       const login = getDbLogin(world.db, loginId)
       login.keyBoxes = login.keyBoxes.filter(box => !isRepo(box))
       touchServer(world.db)

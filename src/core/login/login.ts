@@ -1124,7 +1124,8 @@ async function sendLoginKeys(
   const { log } = ai.props
   const { deviceDescription } = ai.props.getLogin().deviceInfo
 
-  // Mark the boxes first, so nothing else sends them at the same time:
+  // Mark the boxes first, so another sync does not send them at the same time.
+  // An approval does not wait for that, since a repeat does no harm:
   let boxes: UnlistedKeyBox[] = []
   const stashTree = await updateStash(ai, rootLoginId, storedTree => {
     const stash = findLogin(storedTree, loginId)

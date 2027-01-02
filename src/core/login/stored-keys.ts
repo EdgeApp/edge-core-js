@@ -457,7 +457,7 @@ export function findUnlistedType(
   loginKey: Uint8Array,
   keyType: string
 ): UnlistedKeyBox[] {
-  // The same limits as in `findDueBoxes`, but without the waits:
+  // Like `findDueBoxes`, but without the waits:
   if (stash.leftOutKeys != null) return []
   return (stash.unlistedKeyBoxes ?? []).filter(
     box =>
