@@ -36,6 +36,7 @@ export function getStashByUsername(
  * that one is just a name with a voucher, so it comes first.
  * The voucher can be an old one, if the name has moved again.
  * That costs one failed try, and then `saveOtpError` removes the voucher.
+ * It can also restart an approval that the right login is waiting for.
  */
 export function getVoucherStashByUsername(
   ai: ApiInput,
@@ -51,9 +52,14 @@ export function getVoucherStashByUsername(
 /**
  * Finds all the logins with the given username, newest first.
  * The stored order does not tell, since it is random after an app start.
+ * A date in the future comes from a wrong clock, so it does not count.
  */
 function findStashesByUsername(ai: ApiInput, username: string): LoginStash[] {
-  const getTime = (stash: LoginStash): number => stash.lastLogin?.valueOf() ?? 0
+  const now = Date.now()
+  const getTime = (stash: LoginStash): number => {
+    const time = stash.lastLogin?.valueOf() ?? 0
+    return time > now ? 0 : time
+  }
   const { stashes } = ai.props.getLogin()
   return stashes
     .filter(stash => stash.username === username)

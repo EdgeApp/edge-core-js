@@ -246,13 +246,10 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
       // Attempt to log into duress account if duress mode is enabled:
       if (ai.props.state.clientInfo.duressEnabled) {
         const duressAppId = appId + '.duress'
-        const stash = getStashByUsername(ai, username)
-        if (stash == null) {
-          // This should never happen.
-          throw new Error('Missing stash after login with password')
-        }
+        // Another account can have the same username, so look by login id:
+        const { stashTree } = getStashById(ai, sessionKey.loginId)
         const duressStash = searchTree(
-          stash,
+          stashTree,
           stash => stash.appId === duressAppId
         )
         // We may still be in duress mode but do not log-in to a duress account
@@ -262,7 +259,7 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
         // Duress account is active if it exists and has a PIN key:
         if (duressStash?.pin2Key != null) {
           const duressSessionKey = decryptChildKey(
-            stash,
+            stashTree,
             sessionKey,
             duressStash.loginId
           )

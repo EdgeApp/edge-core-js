@@ -123,7 +123,7 @@ async function storeNamedLogin(
 ): Promise<void> {
   await updateStash(ai, namedLoginId, () => ({
     ...getEmptyStash('js test 0'),
-    lastLogin: new Date(Date.now() + 1000),
+    lastLogin: new Date(),
     loginId: namedLoginId,
     voucherAuth: new Uint8Array(32),
     voucherId
@@ -661,8 +661,14 @@ describe('stored login', function () {
   })
 
   it('waits for the same approval after a restart', async function () {
-    // The files come in a different order each time:
-    for (const fill of [0, 255]) {
+    // The files come in a different order each time,
+    // and the old login can have a date from a wrong clock, or none:
+    for (const [fill, lastLogin] of [
+      [0, '2020-01-01'],
+      [255, '2020-01-01'],
+      [0, '2100-01-01'],
+      [0, undefined]
+    ] as const) {
       const world = makeTestWorld()
       const source = await makeUsedDevice(world)
       const dbLogin = getDbLogin(world.db)
@@ -673,7 +679,7 @@ describe('stored login', function () {
         {
           // The name has moved away from this one:
           ...base,
-          lastLogin: new Date('2020-01-01'),
+          lastLogin: lastLogin == null ? undefined : new Date(lastLogin),
           loginId: new Uint8Array(32).fill(fill)
         },
         { ...base, lastLogin: new Date('2019-01-01') }
@@ -696,6 +702,29 @@ describe('stored login', function () {
         await device.context.close()
       }
     }
+  })
+
+  it('a password login in duress mode opens the duress account', async function () {
+    const { account, device } = await setup()
+    const { ai, context } = device
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    await account.logout()
+    await (await context.loginWithPIN(username, '0000')).logout()
+
+    // Another account with the same name becomes the newest one meanwhile:
+    await changeStash(device, { passwordBox: undefined })
+    const answer = holdAnswer('/v2/login')
+    const login = context.loginWithPassword(username, password)
+    await answer.arrived
+    await snooze(5)
+    await updateStash(ai, namedLoginId, () => ({
+      ...getStash(device),
+      children: [],
+      lastLogin: new Date(),
+      loginId: namedLoginId
+    }))
+    answer.release()
+    expect((await login).appId).equals('.duress')
   })
 
   it('a one-time-code error without a voucher changes nothing', async function () {
