@@ -94,7 +94,7 @@ export const asEdgeBox: Cleaner<EdgeBox> = asObject({
   iv_hex: asBase16
 })
 
-export const asEdgeKeyBox: Cleaner<EdgeKeyBox> = asObject({
+export const asEdgeKeyBox = asObject<EdgeKeyBox>({
   created: asOptional(asDate),
   data_base64: asBase64,
   encryptionType: asNumber,

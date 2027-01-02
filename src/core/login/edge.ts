@@ -10,9 +10,10 @@ import {
 import { makeAccount } from '../account/account-init'
 import { ApiInput } from '../root-pixie'
 import { makeLobby } from './lobby'
-import { searchTree, syncLogin } from './login'
-import { getStashById } from './login-selectors'
-import { asLoginStash, LoginStash, saveStash } from './login-stash'
+import { fetchLoginChanges, searchTree } from './login'
+import { findLogin } from './login-selectors'
+import { asLoginStash, LoginStash, updateStash } from './login-stash'
+import { mergeReceivedStash } from './stored-keys'
 
 export interface LobbyLoginPayload {
   appId: string
@@ -40,33 +41,37 @@ async function unpackAccount(
   opts: EdgeAccountOptions
 ): Promise<EdgeAccount> {
   const { now = new Date() } = opts
-  const { loginKey, loginStash: stashTree } = payload
+  const { loginKey, loginStash: receivedTree } = payload
 
   // For crash errors:
   ai.props.log.breadcrumb('unpackAccount', {})
 
   // Find the appropriate child:
-  const child = searchTree(stashTree, stash => stash.appId === appId)
+  const child = searchTree(receivedTree, stash => stash.appId === appId)
   if (child == null) {
     throw new Error(`Cannot find requested appId: "${appId}"`)
   }
 
-  // Rescue any existing vouchers:
-  try {
-    const old = getStashById(ai, child.loginId)
-    child.voucherId = old.stash.voucherId
-    child.voucherAuth = old.stash.voucherAuth
-  } catch (error: unknown) {}
+  await updateStash(ai, receivedTree.loginId, storedTree => {
+    // Rescue any existing vouchers:
+    const old = findLogin(storedTree, child.loginId)
+    if (old != null) {
+      child.voucherId = old.voucherId
+      child.voucherAuth = old.voucherAuth
+    }
 
-  stashTree.lastLogin = now
-  await saveStash(ai, stashTree)
+    return {
+      ...mergeReceivedStash(receivedTree, storedTree, now),
+      lastLogin: now
+    }
+  })
 
   // This is almost guaranteed to blow up spectacularly:
   const sessionKey = {
     loginId: child.loginId,
     loginKey
   }
-  await syncLogin(ai, sessionKey)
+  await fetchLoginChanges(ai, sessionKey)
   return await makeAccount(ai, sessionKey, 'edgeLogin', opts)
 }
 

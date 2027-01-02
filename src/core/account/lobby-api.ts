@@ -5,11 +5,14 @@ import { EdgeLobbyRequest } from '../../types/server-types'
 import { EdgeLobby, EdgeLoginRequest } from '../../types/types'
 import { shuffle } from '../../util/shuffle'
 import { asLobbyLoginPayload } from '../login/edge'
+import { makeAccountType } from '../login/keys'
 import { fetchLobbyRequest, sendLobbyReply } from '../login/lobby'
 import {
   decryptChildKey,
+  fetchLoginChanges,
   sanitizeLoginStash,
   searchTree,
+  sendUnlistedType,
   syncLogin
 } from '../login/login'
 import { getStashById } from '../login/login-selectors'
@@ -81,7 +84,7 @@ async function approveLoginRequest(
   ai.props.log.breadcrumb('approveLoginRequest', {})
 
   // Ensure that the login object & account repo exist:
-  await syncLogin(ai, sessionKey)
+  await fetchLoginChanges(ai, sessionKey)
   const { stashTree } = getStashById(ai, sessionKey.loginId)
 
   const newStashTree = await ensureAccountExists(
@@ -96,6 +99,15 @@ async function approveLoginRequest(
   }
   const appKey = decryptChildKey(newStashTree, sessionKey, appStash.loginId)
 
+  // An older version on the other device only sees what the server lists,
+  // and needs the account repo right away. So that one goes first:
+  await sendUnlistedType(
+    ai,
+    sessionKey,
+    appStash.loginId,
+    makeAccountType(appId)
+  )
+
   // Send the reply:
   const replyData = wasLobbyLoginPayload({
     appId,
@@ -103,6 +115,12 @@ async function approveLoginRequest(
     loginStash: sanitizeLoginStash(newStashTree, appId)
   })
   await sendLobbyReply(ai, lobbyId, lobbyJson, replyData)
+
+  // Send any other keys the server does not list. The reply has them too, but
+  // older versions ignore those. The user does not wait for this, and can log out:
+  syncLogin(ai, sessionKey).catch(error => ai.props.onError(error))
+
+  // Look for changes from the other device later on:
   let timeout: ReturnType<typeof setTimeout> | undefined
   const accountApi = ai.props.output.accounts[accountId].accountApi
   if (accountApi != null) {

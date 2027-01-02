@@ -10,8 +10,9 @@ import { applyKit, serverLogin } from '../login/login'
 import { ApiInput } from '../root-pixie'
 import { loginFetch } from './login-fetch'
 import { getStashById, hashUsername } from './login-selectors'
-import { LoginStash, saveStash } from './login-stash'
+import { LoginStash, updateStash } from './login-stash'
 import { LoginKit, LoginTree } from './login-types'
+import { setOtpKeyAside } from './stored-keys'
 
 /**
  * Gets the current OTP for a logged-in account.
@@ -70,7 +71,7 @@ export async function enableTempOtp(
   const { stashTree } = ai.props.state.accounts[accountId]
   const otpKey = ai.props.io.random(10)
 
-  await saveStash(ai, { ...stashTree, otpKey })
+  await setTempOtp(ai, stashTree.loginId, otpKey)
 }
 
 export async function disableOtp(
@@ -104,7 +105,31 @@ export async function disableTempOtp(
   accountId: string
 ): Promise<void> {
   const { stashTree } = ai.props.state.accounts[accountId]
-  await saveStash(ai, { ...stashTree, otpKey: undefined })
+  await setTempOtp(ai, stashTree.loginId, undefined)
+}
+
+/**
+ * Changes the root OTP key on this device, without telling the server.
+ */
+async function setTempOtp(
+  ai: ApiInput,
+  rootLoginId: Uint8Array,
+  otpKey: Uint8Array | undefined
+): Promise<void> {
+  await updateStash(ai, rootLoginId, stashTree => {
+    if (stashTree == null) return
+    const { wipChange } = stashTree
+    const out: LoginStash = {
+      ...stashTree,
+      otpKey,
+      // A PIN login can use this copy, so it needs the same key:
+      wipChange: wipChange == null ? undefined : { ...wipChange, otpKey }
+    }
+    out.asideOtpKeys = setOtpKeyAside(out, stashTree)
+    // The unfinished change can have a key of its own:
+    out.asideOtpKeys = setOtpKeyAside(out, wipChange)
+    return out
+  })
 }
 
 export async function cancelOtpReset(
@@ -172,11 +197,14 @@ export async function repairOtp(
     passwordAuth,
     otp: totp(otpKey)
   }
-  const opts: EdgeAccountOptions = {
+  await serverLogin(
+    ai,
+    stashTree,
+    stash,
+    {},
+    request,
+    async () => login.loginKey,
     // Avoid updating the lastLogin date:
-    now: stashTree.lastLogin
-  }
-  await serverLogin(ai, stashTree, stash, opts, request, async () => {
-    return login.loginKey
-  })
+    true
+  )
 }

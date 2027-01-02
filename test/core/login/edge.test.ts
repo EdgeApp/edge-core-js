@@ -54,6 +54,37 @@ describe('edge login', function () {
     await context.loginWithPIN(fakeUser.username, fakeUser.pin)
   })
 
+  it('reports a reply it cannot use', async function () {
+    this.timeout(15000)
+    const { loginId, loginKey } = fakeUser
+    const replies = [
+      // The requested app is missing:
+      { appId: 'x', loginKey, loginStash: { appId: '', loginId } },
+      // This isn't a login at all:
+      { appId: 'x' }
+    ]
+    for (const reply of replies) {
+      const world = await makeFakeEdgeWorld([fakeUser], quiet)
+      const context = await world.makeEdgeContext({
+        ...contextOptions,
+        appId: 'test-child',
+        cleanDevice: true
+      })
+      const pending = await context.requestEdgeLogin()
+      const failure = new Promise<unknown>(resolve => {
+        pending.watch('state', state => {
+          if (state === 'error') resolve(pending.error)
+        })
+      })
+
+      const { $internalStuff } = context as any
+      const request = await $internalStuff.fetchLobbyRequest(pending.id)
+      await $internalStuff.sendLobbyReply(pending.id, request, reply)
+      expect(await failure).instanceOf(Error)
+      expect(context.localUsers).deep.equals([])
+    }
+  })
+
   it('cancel', async function () {
     const world = await makeFakeEdgeWorld([fakeUser], quiet)
     const context = await world.makeEdgeContext(contextOptions)

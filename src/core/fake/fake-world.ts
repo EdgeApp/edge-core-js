@@ -1,4 +1,4 @@
-import { Disklet, makeMemoryDisklet } from 'disklet'
+import { Disklet, justFiles, makeMemoryDisklet } from 'disklet'
 import { base16, base64 } from 'rfc4648'
 import { makeFetchFunction } from 'serverlet'
 import { bridgifyObject, close } from 'yaob'
@@ -93,19 +93,33 @@ async function saveRepo(
 }
 
 /**
- * Creates a fake Edge server for unit testing.
- */
-/**
- * Test hooks for the fake world's disk, following the same
- * mutable-config pattern as `accountCacheSaverConfig`. Each gate holds
- * the matching disklet call AFTER it has done its work and before it
- * returns, so a test can park a loader on the value it already read,
- * or a writer on the file it already wrote, and interleave something
- * else in that window.
+ * Test hooks for the fake world's disk, server, and database, following
+ * the same mutable-config pattern as `accountCacheSaverConfig`.
  */
 export const fakeWorldTestConfig: {
+  /**
+   * Each gate holds the matching disklet call AFTER it has done its work
+   * and before it returns, so a test can park a loader on the value it
+   * already read, or a writer on the file it already wrote,
+   * and interleave something else in that window.
+   */
   readGate?: Promise<void>
   writeGate?: Promise<void>
+
+  /** Used by `makeEdgeContext` instead of a new, empty memory disk. */
+  disklet?: Disklet
+
+  /** Awaited before each request reaches the fake server. */
+  onFetch?: (method: string, uri: string) => Promise<void>
+
+  /**
+   * Awaited once the fake server has answered, before the caller sees it.
+   * This can hold an answer, or lose it by throwing.
+   */
+  onFetched?: (method: string, uri: string) => Promise<void>
+
+  /** Receives the database of each new fake world. */
+  onWorld?: (db: FakeDb) => void
 } = {}
 
 function makeGatedDisklet(disklet: Disklet): Disklet {
@@ -128,6 +142,9 @@ function makeGatedDisklet(disklet: Disklet): Disklet {
   }
 }
 
+/**
+ * Creates a fake Edge server for unit testing.
+ */
 export function makeFakeWorld(
   ios: PluginIos,
   logBackend: LogBackend,
@@ -145,6 +162,8 @@ export function makeFakeWorld(
     }
   }
 
+  fakeWorldTestConfig.onWorld?.(fakeDb)
+
   const contexts: EdgeContext[] = []
 
   const out = {
@@ -160,7 +179,14 @@ export function makeFakeWorld(
         extraFiles = {}
       } = opts
 
-      const fakeFetch = makeFetchFunction(fakeServer)
+      const serverFetch = makeFetchFunction(fakeServer)
+      const fakeFetch: EdgeFetchFunction = async (uri, opts) => {
+        const method = opts?.method ?? 'GET'
+        await fakeWorldTestConfig.onFetch?.(method, uri)
+        const out = await serverFetch(uri, opts)
+        await fakeWorldTestConfig.onFetched?.(method, uri)
+        return out
+      }
       const fetch: EdgeFetchFunction = !allowNetworkAccess
         ? fakeFetch
         : (uri, opts) => {
@@ -172,12 +198,17 @@ export function makeFakeWorld(
 
       const fakeIo = {
         ...io,
-        disklet: makeGatedDisklet(makeMemoryDisklet()),
+        disklet: makeGatedDisklet(
+          fakeWorldTestConfig.disklet ?? makeMemoryDisklet()
+        ),
         fetch
       }
 
+      // A disk that already holds logins comes from an earlier context:
+      const oldLogins = await fakeIo.disklet.list('logins').then(justFiles)
+
       // Populate the fake disk:
-      if (!cleanDevice) {
+      if (!cleanDevice && oldLogins.length === 0) {
         for (const user of users) {
           await saveLogin(fakeIo, user)
           for (const syncKey of Object.keys(user.repos)) {

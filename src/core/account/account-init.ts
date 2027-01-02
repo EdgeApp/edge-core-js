@@ -10,12 +10,18 @@ import {
   makeKeyInfo,
   makeKeysKit
 } from '../login/keys'
-import { applyKit, decryptChildKey, searchTree } from '../login/login'
-import { getStashById } from '../login/login-selectors'
+import {
+  applyKit,
+  decryptChildKey,
+  fetchLoginChanges,
+  searchTree
+} from '../login/login'
+import { getChildStash, getStashById } from '../login/login-selectors'
 import { LoginStash } from '../login/login-stash'
 import { LoginKit, LoginType, SessionKey } from '../login/login-types'
 import { createStorageKeys, wasEdgeStorageKeys } from '../login/storage-keys'
 import { ApiInput, RootProps } from '../root-pixie'
+import { AccountState } from './account-reducer'
 
 /**
  * Creates a child login under the provided login, with the given appId.
@@ -62,7 +68,7 @@ export async function ensureAccountExists(
   const { log } = ai.props
 
   // If there is no app login, make that:
-  const appStash = searchTree(stashTree, stash => stash.appId === appId)
+  let appStash = searchTree(stashTree, stash => stash.appId === appId)
   if (appStash == null) {
     // For crash errors:
     ai.props.log.breadcrumb('createChildLogin', {})
@@ -72,8 +78,24 @@ export async function ensureAccountExists(
 
   // Decrypt the wallet keys:
   // TODO: Once we cache public keys, use those instead:
-  const appKey = decryptChildKey(stashTree, sessionKey, appStash.loginId)
-  const keyInfos = decryptKeyInfos(appStash, appKey.loginKey)
+  let appKey: SessionKey
+  try {
+    appKey = decryptChildKey(stashTree, sessionKey, appStash.loginId)
+  } catch (error: unknown) {
+    // An edge login may have only told us the name of the login in between,
+    // so the server needs to give us the rest:
+    log.warn(`Login: cannot open the app login yet: ${String(error)}`)
+    await fetchLoginChanges(ai, sessionKey)
+    stashTree = getStashById(ai, sessionKey.loginId).stashTree
+    appStash = getChildStash(stashTree, appStash.loginId)
+    appKey = decryptChildKey(stashTree, sessionKey, appStash.loginId)
+  }
+  const keyInfos = decryptKeyInfos(
+    appStash,
+    appKey.loginKey,
+    undefined,
+    error => log.warn(`Login: skipping a key: ${String(error)}`)
+  )
   log.warn(
     `Login: decrypted keys for user ${base64.stringify(stashTree.loginId)}`
   )
@@ -133,16 +155,25 @@ export async function makeAccount(
     }
   })
 
-  return await waitForAccount(ai, ai.props.state.lastAccountId)
+  return await waitForAccount(ai, ai.props.state.lastAccountId, sessionKey)
 }
 
 /**
  * Waits for the account API to appear and returns it.
  */
-function waitForAccount(ai: ApiInput, accountId: string): Promise<EdgeAccount> {
+function waitForAccount(
+  ai: ApiInput,
+  accountId: string,
+  sessionKey: SessionKey
+): Promise<EdgeAccount> {
   const out: Promise<EdgeAccount> = ai.waitFor(
     (props: RootProps): EdgeAccount | undefined => {
-      const accountState = props.state.accounts[accountId]
+      const accountState: AccountState | undefined =
+        props.state.accounts[accountId]
+      // A closing context adds no account, so this can be an older one:
+      if (accountState?.sessionKey !== sessionKey) {
+        throw new Error('The account closed before the login finished')
+      }
       if (accountState.loadFailure != null) throw accountState.loadFailure
 
       const accountOutput = props.output.accounts[accountId]

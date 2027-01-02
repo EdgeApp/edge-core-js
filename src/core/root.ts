@@ -10,7 +10,11 @@ import { CLIENT_FILE_NAME, clientFile } from './context/client-file'
 import { INFO_CACHE_FILE_NAME, infoCacheFile } from './context/info-cache-file'
 import { filterLogs, LogBackend, makeLog } from './log/log'
 import { loadAirbitzStashes } from './login/airbitz-stashes'
-import { loadStashes } from './login/login-stash'
+import {
+  finishLoginChanges,
+  finishStashWrites,
+  loadStashes
+} from './login/login-stash'
 import { PluginIos, watchPlugins } from './plugins/plugins-actions'
 import { RootOutput, rootPixie, RootProps } from './root-pixie'
 import { defaultLogSettings, reducer, RootState } from './root-reducer'
@@ -172,6 +176,8 @@ export async function makeContext(
 
   // Start the pixie tree:
   const mirror: { output: RootOutput } = { output: {} as any }
+  let stopped = false
+  let closed = false
   const closePixie = attachPixie(
     redux,
     filterPixie(
@@ -179,16 +185,28 @@ export async function makeContext(
       (props: ReduxProps<RootState, Dispatch>): RootProps => ({
         ...props,
         apiSigner,
-        close() {
+        async close() {
+          stopped = true
           closePixie()
           closePlugins()
           redux.dispatch({ type: 'CLOSE' })
+
+          // The server may accept a change we have already sent,
+          // so give those a chance to finish:
+          await finishLoginChanges(io)
+          closed = true
+          await finishStashWrites(io)
         },
+        getLogin: () => redux.getState().login,
+        inDuressMode: () => redux.getState().clientInfo.duressEnabled,
         io,
+        isClosed: () => closed,
         log,
         logBackend,
         onError: error => {
-          if (mirror.output.context?.api != null) {
+          if (stopped) {
+            log.warn(`Error after closing the context: ${String(error)}`)
+          } else if (mirror.output.context?.api != null) {
             emit(mirror.output.context.api, 'error', error)
           }
         },

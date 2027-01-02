@@ -142,7 +142,7 @@ export async function loginFetch(
   path: string,
   body?: LoginRequestBody
 ): Promise<unknown> {
-  const { loginServers } = ai.props.state.login
+  const { loginServers } = ai.props.getLogin()
 
   // This will be out of range, but the modulo brings it back:
   const startIndex = Math.floor(Math.random() * 255)
@@ -181,8 +181,8 @@ export async function loginFetchInner(
   path: string,
   body?: LoginRequestBody
 ): Promise<EdgeFetchResponse> {
-  const { state, io, log, apiSigner } = ai.props
-  const { apiKey, apiSecret, attestationToken } = state.login
+  const { io, log, apiSigner } = ai.props
+  const { apiKey, apiSecret, attestationToken } = ai.props.getLogin()
 
   const bodyText =
     method === 'GET' || body == null

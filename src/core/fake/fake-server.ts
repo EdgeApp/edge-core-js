@@ -108,12 +108,13 @@ const withValidOtp: (
     const voucher = login.vouchers.find(
       voucher => voucher.voucherId === voucherId
     )
-    if (
-      voucher != null &&
-      voucher.status === 'approved' &&
-      verifyData(voucherAuth, voucher.voucherAuth)
-    ) {
-      return await server(request)
+    if (voucher != null && verifyData(voucherAuth, voucher.voucherAuth)) {
+      if (voucher.status === 'approved') return await server(request)
+
+      // Keep waiting for the same one:
+      if (voucher.status === 'pending') {
+        return otpErrorResponse(login, { voucher })
+      }
     }
   }
 
@@ -589,6 +590,18 @@ const vouchersRoute = withLogin2(async request => {
   return payloadResponse(wasLoginPayload(makeLoginPayload(db, login)))
 })
 
+// login sync: -------------------------------------------------------------
+
+const syncRoute: Serverlet<ApiRequest> = request => {
+  const { body, db } = request
+  const { loginId, syncToken } = body
+  if (loginId == null || syncToken == null) return payloadResponse(false)
+
+  const login = db.getLoginById(loginId)
+  if (login == null) return payloadResponse(false)
+  return payloadResponse(makeLoginPayload(db, login).syncToken === syncToken)
+}
+
 // lobby: ------------------------------------------------------------------
 
 const handleMissingLobby: Serverlet<LobbyIdRequest> = request =>
@@ -778,6 +791,10 @@ const urls: Serverlet<DbRequest> = pickPath(
     }),
     '/api/v2/messages/?': pickMethod({
       POST: withApiKey(messagesRoute)
+    }),
+
+    '/api/v2/sync/?': pickMethod({
+      POST: withApiKey(syncRoute)
     }),
 
     // Lobby server endpoints:

@@ -30,11 +30,14 @@ import {
 import { loginFetch } from '../login/login-fetch'
 import { fetchLoginMessages } from '../login/login-messages'
 import {
+  findStashTree,
+  getChildStash,
   getEmptyStash,
   getStashById,
-  getStashByUsername
+  getStashByUsername,
+  getVoucherStashByUsername
 } from '../login/login-selectors'
-import { LoginStash, removeStash, saveStash } from '../login/login-stash'
+import { LoginStash, removeStash, setLastLogin } from '../login/login-stash'
 import { SessionKey } from '../login/login-types'
 import { resetOtp } from '../login/otp'
 import { loginPassword } from '../login/password'
@@ -100,7 +103,7 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
     clientId,
 
     async close(): Promise<void> {
-      ai.props.close()
+      await ai.props.close()
     },
 
     $internalStuff,
@@ -204,8 +207,9 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
       }
 
       // Save the date:
-      stashTree.lastLogin = now
-      saveStash(ai, stashTree).catch(() => {})
+      setLastLogin(ai, stashTree.loginId, now).catch((error: unknown) =>
+        ai.props.log.warn(`Could not save the login date: ${String(error)}`)
+      )
 
       // Since we logged in offline, update the stash in the background:
       syncLogin(ai, sessionKey).catch(error => ai.props.onError(error))
@@ -230,18 +234,22 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
       // If we don't have a stash for this username,
       // then this must be a first-time login on this device:
       const stash = getStashByUsername(ai, username) ?? getEmptyStash(username)
-      const sessionKey = await loginPassword(ai, stash, password, opts)
+      const serverStash = getVoucherStashByUsername(ai, username) ?? stash
+      const sessionKey = await loginPassword(
+        ai,
+        stash,
+        serverStash,
+        password,
+        opts
+      )
 
       // Attempt to log into duress account if duress mode is enabled:
       if (ai.props.state.clientInfo.duressEnabled) {
         const duressAppId = appId + '.duress'
-        const stash = getStashByUsername(ai, username)
-        if (stash == null) {
-          // This should never happen.
-          throw new Error('Missing stash after login with password')
-        }
+        // Another account can have the same username, so look by login id:
+        const { stashTree } = getStashById(ai, sessionKey.loginId)
         const duressStash = searchTree(
-          stash,
+          stashTree,
           stash => stash.appId === duressAppId
         )
         // We may still be in duress mode but do not log-in to a duress account
@@ -251,7 +259,7 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
         // Duress account is active if it exists and has a PIN key:
         if (duressStash?.pin2Key != null) {
           const duressSessionKey = decryptChildKey(
-            stash,
+            stashTree,
             sessionKey,
             duressStash.loginId
           )
@@ -296,8 +304,8 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
         stashTree: LoginStash,
         mainStash: LoginStash
       ): Promise<EdgeAccount> {
-        // Try login with the WIP change, in the case where it's the valid
-        // login stash. Fail gracefully with the original stash tree if it fails:
+        // Try login with the WIP change first, in case the server has it.
+        // If it does not, or the request fails, try the stored login next:
         const sessionKey: SessionKey =
           stashTree.wipChange != null
             ? await loginPin2(
@@ -306,9 +314,26 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
                 mainStash,
                 pin,
                 opts
-              ).catch(
-                async () => await loginPin2(ai, stashTree, mainStash, pin, opts)
-              )
+              ).catch(async (error: unknown) => {
+                // The server found the login, so the PIN itself is wrong:
+                if (asMaybePasswordError(error) != null) throw error
+
+                // The first try may have stored a voucher, so use that:
+                const { loginId } = mainStash
+                const stored = findStashTree(
+                  ai.props.getLogin().stashes,
+                  loginId
+                )
+                return stored == null
+                  ? await loginPin2(ai, stashTree, mainStash, pin, opts)
+                  : await loginPin2(
+                      ai,
+                      stored,
+                      getChildStash(stored, loginId),
+                      pin,
+                      opts
+                    )
+              })
             : await loginPin2(ai, stashTree, mainStash, pin, opts)
         // Make the account for the main account
         return await makeAccount(ai, sessionKey, 'pinLogin', opts)
@@ -435,7 +460,7 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
       ai.props.log.breadcrumb('EdgeContext.loginWithRecovery2', {})
 
       username = fixUsername(username)
-      const stashTree = getStashByUsername(ai, username)
+      const stashTree = getVoucherStashByUsername(ai, username)
       const sessionKey = await loginRecovery2(
         ai,
         stashTree ?? getEmptyStash(username),

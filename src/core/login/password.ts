@@ -5,7 +5,7 @@ import { ApiInput } from '../root-pixie'
 import { makeSnrp, scrypt, userIdSnrp } from '../scrypt/scrypt-selectors'
 import { applyKit, serverLogin, syncLogin } from './login'
 import { hashUsername } from './login-selectors'
-import { LoginStash, saveStash } from './login-stash'
+import { LoginStash, setLastLogin } from './login-stash'
 import { LoginKit, LoginTree, SessionKey } from './login-types'
 
 const passwordAuthSnrp = userIdSnrp
@@ -37,8 +37,9 @@ async function loginPasswordOffline(
   }
 
   // Save the date:
-  stashTree.lastLogin = now
-  saveStash(ai, stashTree).catch(() => {})
+  setLastLogin(ai, stashTree.loginId, now).catch((error: unknown) =>
+    ai.props.log.warn(`Could not save the login date: ${String(error)}`)
+  )
 
   // Since we logged in offline, update the stash in the background:
   // TODO: If the user provides an OTP token, add that to the stash.
@@ -93,18 +94,21 @@ async function loginPasswordOnline(
 
 /**
  * Logs a user in using a password.
- * @param username string
+ * @param stashTree The login to try offline first.
+ * @param serverTree The login to use when asking the server,
+ * which can be a different one if it has a voucher for the username.
  * @param password string
  * @return A `Promise` for the new root login.
  */
 export async function loginPassword(
   ai: ApiInput,
   stashTree: LoginStash,
+  serverTree: LoginStash,
   password: string,
   opts: EdgeAccountOptions
 ): Promise<SessionKey> {
   return await loginPasswordOffline(ai, stashTree, password, opts).catch(() =>
-    loginPasswordOnline(ai, stashTree, password, opts)
+    loginPasswordOnline(ai, serverTree, password, opts)
   )
 }
 

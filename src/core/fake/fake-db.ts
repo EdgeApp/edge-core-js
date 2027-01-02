@@ -1,11 +1,17 @@
+import { base64 } from 'rfc4648'
+
 import { EdgeLoginDump, EdgeRepoDump } from '../../types/fake-types'
+import { wasLoginPayload } from '../../types/server-cleaners'
 import {
+  EdgeKeyBox,
   EdgeLobbyReply,
   EdgeLobbyRequest,
   LoginPayload
 } from '../../types/server-types'
 import { EdgePendingVoucher } from '../../types/types'
+import { sha256 } from '../../util/crypto/hashes'
 import { verifyData } from '../../util/crypto/verify'
+import { utf8 } from '../../util/encoding'
 
 /**
  * A barcode-login lobby stored in the fake database.
@@ -19,7 +25,10 @@ export interface DbLobby {
 /**
  * A login object stored in the fake database.
  */
-export type DbLogin = Omit<EdgeLoginDump, 'children'>
+export interface DbLogin extends Omit<EdgeLoginDump, 'children'> {
+  /** Keys the server counts in its sync token, but does not list. */
+  leftOutKeyBoxes?: EdgeKeyBox[]
+}
 
 /**
  * Emulates the Airbitz login server database.
@@ -97,18 +106,34 @@ export class FakeDb {
  * which the server sends back in response to a v2 login request.
  */
 export function makeLoginPayload(db: FakeDb, login: DbLogin): LoginPayload {
+  const { payload } = makeLoginPayloadInner(db, login)
+  return payload
+}
+
+/**
+ * Builds a login payload, along with the number of keys the server has
+ * for that login and its children. The count is part of the sync token.
+ */
+function makeLoginPayloadInner(
+  db: FakeDb,
+  login: DbLogin
+): { keyCount: number; payload: LoginPayload } {
   const children = db
     .getLoginsByParent(login)
-    .map(child => makeLoginPayload(db, child))
+    .map(child => makeLoginPayloadInner(db, child))
+  const keyCount = children.reduce(
+    (total, child) => total + child.keyCount,
+    login.keyBoxes.length + (login.leftOutKeyBoxes?.length ?? 0)
+  )
 
-  return {
+  const payload: LoginPayload = {
     // Identity:
     appId: login.appId,
     created: login.created,
     loginId: login.loginId,
 
     // Nested logins:
-    children,
+    children: children.map(child => child.payload),
     parentBox: login.parentBox,
 
     // Login methods:
@@ -138,6 +163,12 @@ export function makeLoginPayload(db: FakeDb, login: DbLogin): LoginPayload {
     rootKeyBox: login.rootKeyBox,
     syncKeyBox: login.syncKeyBox
   }
+
+  // The real server uses a date here, but a hash works for any change:
+  const hash = sha256(utf8.parse(JSON.stringify(wasLoginPayload(payload))))
+  payload.syncToken = `${base64.stringify(hash)},${keyCount}`
+
+  return { keyCount, payload }
 }
 
 export function makePendingVouchers(login: DbLogin): EdgePendingVoucher[] {

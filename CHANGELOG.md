@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- added: Send stored keys the login server does not list.
+- changed: Keep keys that leave a login in a separate part of its file.
+- changed: Merge the login server's key list with the stored one instead of replacing it.
+- changed: Closing a context waits up to 5 seconds for login changes it has already sent. Afterwards, only a login that is still being created is saved.
+- fixed: Keep the PIN login setting of duress mode when the login syncs.
+- fixed: Log in to the right account if two stored ones share a username.
+- fixed: Overlapping changes to a login are merged into the newest stored login.
+- fixed: Stop trying a PIN once the server says it is wrong, even if the login has an unfinished change.
+
 ## 2.56.1 (2027-01-01)
 
 - fixed: Android native fetch returns HTTP error replies with their status and body instead of failing with the request URL.
