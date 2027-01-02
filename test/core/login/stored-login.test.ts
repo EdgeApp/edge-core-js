@@ -527,9 +527,16 @@ describe('stored login', function () {
         voucherId: 'old-voucher'
       }
       const path = `logins/${base58.stringify(loginId)}.json`
-      const text = JSON.stringify(wasLoginStash(oldTree))
+      // Only the voucher goes, since it is not for this name:
+      const text = JSON.stringify(
+        wasLoginStash({
+          ...oldTree,
+          voucherAuth: undefined,
+          voucherId: undefined
+        })
+      )
       const disklet = makeMemoryDisklet()
-      await disklet.setText(path, text)
+      await disklet.setText(path, JSON.stringify(wasLoginStash(oldTree)))
       const device = await world.makeDevice({ cleanDevice: true, disklet })
       getDbLogin(world.db).otpKey = new Uint8Array(10).fill(7)
       if (!hasVoucher) hideVouchers(device)
@@ -575,7 +582,12 @@ describe('stored login', function () {
   })
 
   it('an old voucher for another account does not get in the way', async function () {
-    for (const hasVoucher of [false, true]) {
+    for (const [hasVoucher, isOpened] of [
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true]
+    ]) {
       // The name has moved to an account the device has opened before:
       const world = makeTestWorld()
       const source = await makeUsedDevice(world)
@@ -590,9 +602,11 @@ describe('stored login', function () {
           passwordBox: undefined
         },
         {
-          ...getEmptyStash('js test 0'),
+          ...(isOpened ? getStash(source) : getEmptyStash('js test 0')),
           lastLogin: new Date('2020-01-01'),
           loginId,
+          otpKey: undefined,
+          passwordBox: undefined,
           voucherAuth: new Uint8Array(32),
           voucherId: 'old-voucher'
         }
@@ -614,19 +628,23 @@ describe('stored login', function () {
       const account = await context.loginWithPassword(username, password)
       expect(account.rootLoginId).equals(base58.stringify(rootKey.loginId))
       await account.logout()
-      await (
-        await context.loginWithRecovery2(
+      for (let i = 0; i < 2; ++i) {
+        const account = await context.loginWithRecovery2(
           recovery2Key,
           username,
           recovery2Answers
         )
-      ).logout()
+        await account.logout()
+      }
       expect(dbLogin.vouchers.length).equals(1)
 
       // The other login is still there, just without the voucher:
       const { stash } = getStashById(ai, loginId)
       expect(stash.username).equals('js test 0')
       expect(stash.voucherId).equals(undefined)
+      expect(stash.keyBoxes?.map(getBoxId)).deep.equals(
+        isOpened ? getStash(source).keyBoxes?.map(getBoxId) : undefined
+      )
       expect((await listLoginFiles(disklet)).length).equals(2)
     }
   })

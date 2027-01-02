@@ -54,7 +54,6 @@ import {
   findDueBoxes,
   findStoredChild,
   getBoxId,
-  hasContents,
   mergeCreatedStash,
   mergeKeyBoxes,
   renameStash,
@@ -699,28 +698,28 @@ async function saveOtpError(
   // Have we used this login before?
   const isKnown = findLogin(givenTree, loginId) != null
 
-  // If we only know the name of the login we have asked with, and the name
-  // belongs to a different login now, then our voucher is of no more use:
-  if (!isKnown && givenTree.voucherId != null && !hasContents(givenTree)) {
+  const storedRootId = findRootId(ai, requestStart, loginId)
+
+  // If the username belongs to a different login than the one we have asked
+  // with, then the voucher we have sent is of no more use for that name:
+  if (!isKnown && givenTree.voucherId != null) {
     await updateStash(ai, givenTree.loginId, stash =>
-      stash == null ||
-      hasContents(stash) ||
-      stash.voucherId !== givenTree.voucherId
+      stash == null || stash.voucherId !== givenTree.voucherId
         ? undefined
         : { ...stash, voucherAuth: undefined, voucherId: undefined }
     )
   }
 
-  // This login is already stored, so there is nothing new to save. The error
-  // can name a different login, but that one has not let us in yet:
-  if (voucher == null && givenTree.loginId.length > 0) return
+  // Without a voucher, there is nothing new to save for the login we have
+  // asked with. A different login only counts if it is already stored:
+  if (voucher == null && givenTree.loginId.length > 0) {
+    if (isKnown || storedRootId == null) return
+  }
 
   // Without a login id, we have nothing to attach the voucher to:
   if (loginId.length === 0) return
 
-  const rootLoginId =
-    findRootId(ai, requestStart, loginId) ??
-    (isKnown ? givenTree.loginId : loginId)
+  const rootLoginId = storedRootId ?? (isKnown ? givenTree.loginId : loginId)
 
   await updateAnswered(ai, requestStart, rootLoginId, loginId, versions => {
     const { storedTree } = versions

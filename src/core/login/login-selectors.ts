@@ -32,18 +32,17 @@ export function getStashByUsername(
 
 /**
  * Finds the login stash to use when asking the server about a username.
- * If the server has given us vouchers for that name, the newest one counts,
- * since the name can move from one account to another.
+ * If the server has given us a voucher for that name, this is where it is.
  */
 export function getVoucherStashByUsername(
   ai: ApiInput,
   username: string
 ): LoginStash | undefined {
-  const getTime = (stash: LoginStash): number => stash.lastLogin?.valueOf() ?? 0
-  const [newest] = findStashesByUsername(ai, username)
-    .filter(stash => stash.voucherId != null)
-    .sort((a, b) => getTime(b) - getTime(a))
-  return newest ?? getStashByUsername(ai, username)
+  return (
+    findStashesByUsername(ai, username).find(
+      stash => stash.voucherId != null
+    ) ?? getStashByUsername(ai, username)
+  )
 }
 
 function findStashesByUsername(ai: ApiInput, username: string): LoginStash[] {
