@@ -35,7 +35,12 @@ import {
   getStorageWalletLocalDisklet,
   makeStorageWalletLocalEncryptedDisklet
 } from '../../storage/storage-selectors'
-import { makeCurrencyWalletApi } from './currency-wallet-api'
+import {
+  getSharedPublicKeys,
+  hasOutdatedPublicKeys,
+  makeCurrencyWalletApi,
+  walletCanSign
+} from './currency-wallet-api'
 import {
   makeCurrencyWalletCallbacks,
   watchCurrencyWallet
@@ -59,6 +64,8 @@ import {
 import { tokenIdsToCurrencyCodes, uniqueStrings } from './enabled-tokens'
 import { getEngineScheduler } from './engine-scheduler'
 import {
+  derivePublicKeys,
+  isSamePublicKeys,
   loadWalletCacheSeed,
   PUBLIC_KEY_CACHE,
   publicKeyFile,
@@ -383,6 +390,51 @@ export const walletPixie: TamePixie<CurrencyWalletProps> = combinePixies({
     input.onOutput(currencyWalletApi)
 
     return await stopUpdates
+  },
+
+  // A wallet that gains private keys takes its public keys from those.
+  // If that changes them, start the wallet over, so its engine uses them too:
+  publicKeyUpgrade(input: CurrencyWalletInput) {
+    let destroyed = false
+    let viewOnlyKeys: JsonObject | undefined
+
+    return {
+      async update() {
+        const { walletId, walletState } = input.props
+        const { pluginId, walletInfo } = walletState
+        if (!walletCanSign(walletInfo.keys)) {
+          viewOnlyKeys = getSharedPublicKeys(walletInfo.keys) ?? {}
+          return
+        }
+        if (viewOnlyKeys == null) return
+        const oldKeys = viewOnlyKeys
+        viewOnlyKeys = undefined
+
+        const tools = await getCurrencyTools(toApiInput(input), pluginId)
+        const newKeys = await derivePublicKeys(walletInfo, tools)
+        if (destroyed) return
+
+        const { publicWalletInfo } = input.props.walletState
+        if (
+          isSamePublicKeys(oldKeys, newKeys) &&
+          (publicWalletInfo == null ||
+            isSamePublicKeys(publicWalletInfo.keys, newKeys))
+        ) {
+          return
+        }
+        const { dispatch } = input.props
+        for (const isReloading of [true, false]) {
+          dispatch({
+            type: 'CURRENCY_WALLET_RELOADING',
+            payload: { isReloading, walletId }
+          })
+        }
+      },
+
+      destroy() {
+        destroyed = true
+      }
+    }
   },
 
   // Resumes the replay protection of an eCash (ECX) wallet split from
@@ -783,18 +835,14 @@ export async function getPublicWalletInfo(
   // View-only shares store already-derived public keys under `publicKeys`.
   // Use those directly — derivePublicKey typically requires private material
   // and would otherwise leave us with an empty keys object.
-  const sharedPublicKeys = walletInfo.keys.publicKeys
-  if (
-    sharedPublicKeys != null &&
-    typeof sharedPublicKeys === 'object' &&
-    !Array.isArray(sharedPublicKeys) &&
-    Object.keys(sharedPublicKeys).length > 0
-  ) {
-    return {
-      id: walletInfo.id,
-      type: walletInfo.type,
-      keys: sharedPublicKeys as JsonObject
-    }
+  const { id, keys, type } = walletInfo
+  const sharedPublicKeys = getSharedPublicKeys(keys)
+  if (sharedPublicKeys != null) return { id, type, keys: sharedPublicKeys }
+
+  // If we have gained private keys since, the cache may still hold
+  // the keys from before, so derive them again:
+  if (hasOutdatedPublicKeys(keys)) {
+    return { id, type, keys: await derivePublicKeys(walletInfo, tools) }
   }
 
   // Try to load the cache:
@@ -812,14 +860,10 @@ export async function getPublicWalletInfo(
   }
 
   // Derive the public keys:
-  let publicKeys = {}
-  try {
-    publicKeys = await tools.derivePublicKey(walletInfo)
-  } catch (error: unknown) {}
   const publicWalletInfo = {
-    id: walletInfo.id,
-    type: walletInfo.type,
-    keys: publicKeys
+    id,
+    type,
+    keys: await derivePublicKeys(walletInfo, tools)
   }
 
   // The account cache saver persists these keys along with the rest

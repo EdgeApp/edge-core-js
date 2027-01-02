@@ -3,6 +3,7 @@ import { base64 } from 'rfc4648'
 
 import { EdgeWalletInfo, EdgeWalletStates } from '../../types/types'
 import { makeJsonFile } from '../../util/file-helpers'
+import { makeTaskQueue } from '../../util/task-queue'
 import { makeKeyInfo } from '../login/keys'
 import { wasEdgeStorageKeys } from '../login/storage-keys'
 import { ApiInput } from '../root-pixie'
@@ -52,6 +53,11 @@ async function withSettingsFileQueue<T>(
     .catch(() => undefined)
   return await out
 }
+
+/**
+ * Wallet state changes start from the latest state, so they take turns too.
+ */
+const walletStatesQueue = makeTaskQueue()
 
 interface LoadedWalletList {
   walletInfos: EdgeWalletInfo[]
@@ -262,7 +268,24 @@ export async function changeWalletStates(
   // The load implies the repo exists, and it makes the diff below
   // compare against authoritative records instead of cached ones:
   await waitForWalletStates(ai, accountId)
-  const { accountWalletInfo, walletStates } = ai.props.state.accounts[accountId]
+  await walletStatesQueue(
+    ai.props.io,
+    accountId,
+    async () => await changeWalletStatesInner(ai, accountId, newStates)
+  )
+}
+
+async function changeWalletStatesInner(
+  ai: ApiInput,
+  accountId: string,
+  newStates: EdgeWalletStates
+): Promise<void> {
+  // The account may have logged out while this write was queued:
+  const accountState = ai.props.state.accounts[accountId]
+  if (accountState == null) {
+    throw new Error('The account was logged out')
+  }
+  const { accountWalletInfo, walletStates } = accountState
   const disklet = getStorageWalletDisklet(ai.props.state, accountWalletInfo.id)
 
   // Find the changes between the new states and the old states:
@@ -308,11 +331,13 @@ export async function changeWalletStates(
     })
   )
 
+  // A sync may have loaded other changes while we were writing:
+  const latest = ai.props.state.accounts[accountId]?.walletStates
   ai.props.dispatch({
     type: 'ACCOUNT_CHANGED_WALLET_STATES',
     payload: {
       accountId,
-      walletStates: { ...walletStates, ...toWrite },
+      walletStates: { ...(latest ?? walletStates), ...toWrite },
       changedIds: walletIds
     }
   })

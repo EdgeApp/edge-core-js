@@ -6,6 +6,10 @@ import {
   ACCOUNT_CACHE_FILES,
   accountCacheSaverConfig
 } from '../../../src/core/account/account-cache-file'
+import {
+  asAccountCacheFile,
+  asWalletStateFile
+} from '../../../src/core/account/account-cleaners'
 import { walletCacheLoaderHooks } from '../../../src/core/currency/wallet/wallet-cache-loader'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import {
@@ -30,6 +34,40 @@ const SAVE_WAIT_MS = 300
 
 // Short wait to prove something has *not* happened:
 const RACE_WAIT_MS = 150
+
+const sharing = {
+  sharedWith: [{ name: 'A', shareType: 'spend', sharingDate: '2027-01-01' }],
+  sharedFrom: []
+}
+
+describe('wallet state files', function () {
+  const walletId = 'MPo9EF5krFQNYkxn2I0elOc0XPbs2x7GWjSxtb5c1WU='
+
+  it('keeps the other fields when the sharing history is unreadable', function () {
+    const raw = { id: walletId, archived: true, sortIndex: 3 }
+    expect(asWalletStateFile({ ...raw, sharing }).sharing).deep.equals(sharing)
+    const clean = asWalletStateFile({
+      ...raw,
+      sharing: { sharedWith: [{ shareType: 'future' }], sharedFrom: [] }
+    })
+    expect(clean.archived).equals(true)
+    expect(clean.sortIndex).equals(3)
+    expect(clean.sharing).equals(undefined)
+  })
+
+  it('leaves the sharing history out of the account cache', function () {
+    const file = {
+      version: 2,
+      sequence: 1,
+      customTokens: {},
+      walletStates: { [walletId]: { archived: true, sharing } },
+      wallets: {}
+    }
+    const json = JSON.stringify(asAccountCacheFile(file))
+    expect(json).includes('archived')
+    expect(json).not.includes('sharedWith')
+  })
+})
 
 interface AccountCachedWorld {
   context: EdgeContext

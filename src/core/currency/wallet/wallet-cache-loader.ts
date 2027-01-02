@@ -1,12 +1,23 @@
-import { EdgeBalanceMap } from '../../../types/types'
+import {
+  EdgeBalanceMap,
+  EdgeCurrencyTools,
+  EdgeWalletInfo,
+  JsonObject
+} from '../../../types/types'
+import { compare } from '../../../util/compare'
 import { makeJsonFile } from '../../../util/file-helpers'
 import { loadAccountCache } from '../../account/account-cache-file'
 import {
   AccountCacheFile,
   AccountCacheWallet
 } from '../../account/account-cleaners'
+import {
+  getCurrencyTools,
+  maybeFindCurrencyPluginId
+} from '../../plugins/plugins-selectors'
 import { ApiInput } from '../../root-pixie'
 import { makeLocalDisklet } from '../../storage/repo'
+import { hasOutdatedPublicKeys, walletCanSign } from './currency-wallet-api'
 import { asPublicKeyFile, WalletCacheFile } from './currency-wallet-cleaners'
 import {
   WALLET_CACHE_FILE,
@@ -100,11 +111,78 @@ export async function loadWalletCacheSeed(
   walletId: string,
   accountId: string
 ): Promise<WalletCacheSeed | undefined> {
-  const seed = await readWalletCacheSeed(ai, walletId, accountId)
+  const seed = await readWalletCacheSeed(ai, walletId, accountId).then(
+    async seed => await checkWalletCacheSeed(ai, walletId, accountId, seed)
+  )
   if (walletCacheLoaderHooks.fallbackSeedGate != null) {
     await walletCacheLoaderHooks.fallbackSeedGate
   }
   return seed
+}
+
+/**
+ * Derives a wallet's public keys from its private ones,
+ * or returns an empty object if the plugin cannot do that.
+ */
+export async function derivePublicKeys(
+  walletInfo: EdgeWalletInfo,
+  tools: EdgeCurrencyTools
+): Promise<JsonObject> {
+  // Plugins prefer public keys when they see both kinds:
+  const { publicKeys, ...keys } = walletInfo.keys
+  try {
+    return await tools.derivePublicKey({ ...walletInfo, keys })
+  } catch (error: unknown) {
+    return {}
+  }
+}
+
+/**
+ * Compares public keys, which may have been through JSON.
+ */
+export function isSamePublicKeys(a: JsonObject, b: JsonObject): boolean {
+  return compare(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)))
+}
+
+/**
+ * True if a wallet can sign, but its cache may come from a time when
+ * this account could only view it.
+ */
+function needsSeedCheck(
+  ai: ApiInput,
+  walletId: string,
+  accountId: string
+): boolean {
+  const info = ai.props.state.login.walletInfos[walletId]
+  if (info == null) return false
+  if (hasOutdatedPublicKeys(info.keys)) return true
+
+  // Another account may be the one with the private keys:
+  const ours = ai.props.state.accounts[accountId]?.walletInfos[walletId]
+  return ours?.viewOnly === true && walletCanSign(info.keys)
+}
+
+/**
+ * Drops a seed whose public keys do not belong to the private ones.
+ */
+async function checkWalletCacheSeed(
+  ai: ApiInput,
+  walletId: string,
+  accountId: string,
+  seed: WalletCacheSeed | undefined
+): Promise<WalletCacheSeed | undefined> {
+  if (seed == null || ai.props.state.login == null) return seed
+  if (!needsSeedCheck(ai, walletId, accountId)) return seed
+
+  const walletInfo = ai.props.state.login.walletInfos[walletId]
+  const pluginId = maybeFindCurrencyPluginId(
+    ai.props.state.plugins.currency,
+    walletInfo.type
+  )
+  if (pluginId == null) return
+  const tools = await getCurrencyTools(ai, pluginId)
+  const publicKeys = await derivePublicKeys(walletInfo, tools)
+  if (isSamePublicKeys(seed.publicWalletInfo.keys, publicKeys)) return seed
 }
 
 async function readWalletCacheSeed(
@@ -178,7 +256,11 @@ export function seedWalletCachesFromAccount(
   const seeds: { [walletId: string]: WalletCacheSeed } = {}
   for (const walletId of activeWalletIds) {
     const cached = wallets[walletId]
-    if (cached != null) seeds[walletId] = toWalletCacheSeed(cached)
+    if (cached == null) continue
+
+    // The wallet's own pixie checks these, since that takes time:
+    if (needsSeedCheck(ai, walletId, accountId)) continue
+    seeds[walletId] = toWalletCacheSeed(cached)
   }
 
   ai.props.dispatch({
@@ -212,6 +294,8 @@ export async function bulkLoadWalletCaches(
 
     await Promise.all(
       activeWalletIds.map(async walletId => {
+        // The wallet's own pixie checks these:
+        if (needsSeedCheck(ai, walletId, accountId)) return
         const seed = await loadWalletFilesSeed(ai, walletId).catch(() => {
           // A broken read just means this wallet boots cold:
           return undefined

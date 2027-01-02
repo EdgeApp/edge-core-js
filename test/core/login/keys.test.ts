@@ -1,7 +1,11 @@
 import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
-import { fixWalletInfo, mergeKeyInfos } from '../../../src/core/login/keys'
+import {
+  fixWalletInfo,
+  mergeKeyInfos,
+  mergeStoredKeyInfos
+} from '../../../src/core/login/keys'
 
 const ID_1 = 'PPptx6SBfwGXM+FZURMvYnsOfHpIKZBbqXTCbYmFd44='
 const ID_2 = 'y14MYFMP6vnip2hUBP7aqB6Ut0d4UNqHV9a/2vgE9eQ='
@@ -72,6 +76,35 @@ describe('mergeKeyInfos', function () {
     const out = mergeKeyInfos([key1, key2])
     expect(out.length).equals(1)
     expect(out[0].keys.publicKeys).deep.equals(publicKeys)
+
+    // Different ones do not merge:
+    const key3 = {
+      ...key2,
+      keys: { ...key2.keys, publicKeys: { publicKeys: { bip49: 'ypub2' } } }
+    }
+    expect(() => mergeKeyInfos([key1, key3])).throws('Key integrity violation')
+  })
+})
+
+describe('mergeStoredKeyInfos', function () {
+  it('keeps the first of two keys that disagree', function () {
+    const viewOnly = { id: ID_1, type: 'foo', keys: { a: 1 } }
+    const errors: unknown[] = []
+    const out = mergeStoredKeyInfos(
+      [
+        viewOnly,
+        { id: ID_1, type: 'foo', keys: { a: 2, secret: 'hidden' } },
+        { id: ID_1, type: 'bar', keys: { a: 1 } },
+        { id: 'AAAA', type: 'foo', keys: {} },
+        { id: '?', type: 'foo', keys: {} },
+        { id: ID_1, type: 'foo', keys: { a: 1, b: 2 } }
+      ],
+      error => errors.push(error)
+    )
+    expect(out).deep.equals([{ id: ID_1, type: 'foo', keys: { a: 1, b: 2 } }])
+    expect(viewOnly.keys).deep.equals({ a: 1 })
+    expect(errors.length).equals(4)
+    expect(errors.map(String).join()).not.includes('hidden')
   })
 })
 

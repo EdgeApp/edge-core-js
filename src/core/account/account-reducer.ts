@@ -38,6 +38,7 @@ export interface AccountState {
   readonly activeWalletIds: string[]
   readonly archivedWalletIds: string[]
   readonly hiddenWalletIds: string[]
+  readonly reloadingWalletIds: string[]
   readonly bulkWalletSeedPending: boolean
   readonly keysLoaded: boolean
   readonly legacyWalletInfos: EdgeWalletInfo[]
@@ -174,9 +175,22 @@ const accountInner = buildReducer<AccountState, RootAction, AccountNext>({
     (next: AccountNext) => next.self.walletInfos,
     (next: AccountNext) => next.self.currencyWalletIds,
     (next: AccountNext) => next.self.keysLoaded,
-    (walletInfos, ids, keysLoaded): string[] =>
-      keysLoaded ? ids.filter(id => !walletInfos[id].archived) : []
+    (next: AccountNext) => next.self.reloadingWalletIds,
+    (walletInfos, ids, keysLoaded, reloadingIds): string[] =>
+      keysLoaded
+        ? ids.filter(
+            id => !walletInfos[id].archived && !reloadingIds.includes(id)
+          )
+        : []
   ),
+
+  // The same wallet object serves every account, so this affects them all:
+  reloadingWalletIds(state = [], action): string[] {
+    if (action.type !== 'CURRENCY_WALLET_RELOADING') return state
+    const { isReloading, walletId } = action.payload
+    const out = state.filter(id => id !== walletId)
+    return isReloading ? [...out, walletId] : out
+  },
 
   archivedWalletIds: memoizeReducer(
     (next: AccountNext) => next.self.walletInfos,
@@ -601,6 +615,9 @@ export const accountReducer = filterReducer<
   if (action.type === 'LOGIN' && next.root.lastAccountId === next.id) {
     return action
   }
+
+  // A wallet belongs to every account that holds it:
+  if (action.type === 'CURRENCY_WALLET_RELOADING') return action
 
   return { type: 'UPDATE_NEXT' }
 })

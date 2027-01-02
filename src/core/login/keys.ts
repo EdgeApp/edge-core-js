@@ -146,54 +146,89 @@ export function makeWalletShareKeysKit(
 }
 
 /**
+ * True for the key types that hold an account's own data, not a wallet.
+ * The empty type is a legacy name for the account repo.
+ */
+export function isAccountKeyType(type: string): boolean {
+  return type === '' || /^account(-repo)?:/.test(type)
+}
+
+/**
  * Flattens an array of key structures, removing duplicates.
  */
 export function mergeKeyInfos(keyInfos: EdgeWalletInfo[]): EdgeWalletInfo[] {
-  const out: EdgeWalletInfo[] = []
-  const ids = new Map<string, number>() // Maps ID's to output array indexes
+  const out = new Map<string, EdgeWalletInfo>()
+  for (const keyInfo of keyInfos) addKeyInfo(out, keyInfo)
+  return [...out.values()]
+}
 
+/**
+ * Flattens the key structures an account has stored, removing duplicates.
+ * The first key for each id wins, in the order the server lists them,
+ * so this skips any later one that doesn't agree with it.
+ * @param onSkip Receives the reason for each key that does not fit.
+ */
+export function mergeStoredKeyInfos(
+  keyInfos: EdgeWalletInfo[],
+  onSkip: (error: unknown) => void = () => {}
+): EdgeWalletInfo[] {
+  const out = new Map<string, EdgeWalletInfo>()
   for (const keyInfo of keyInfos) {
-    const { id, keys, type } = keyInfo
-    if (id == null || base64.parse(id).length !== 32) {
-      throw new Error(`Key integrity violation: invalid id ${id}`)
+    try {
+      addKeyInfo(out, keyInfo)
+    } catch (error: unknown) {
+      onSkip(error)
     }
+  }
+  return [...out.values()]
+}
 
-    const index = ids.get(id)
-    if (index != null) {
-      // We have already seen this id, so check for conflicts:
-      const old = out[index]
-      if (old.type !== type) {
-        throw new Error(
-          `Key integrity violation for ${id}: type ${type} does not match ${old.type}`
-        )
-      }
-      for (const key of Object.keys(keys)) {
-        if (old.keys[key] != null && !compare(old.keys[key], keys[key])) {
-          throw new Error(
-            `Key integrity violation for ${id}: ${key} keys do not match`
-          )
-        }
-      }
+/**
+ * Adds a key to a collection, or throws if it doesn't agree with what's there.
+ */
+function addKeyInfo(
+  keyInfos: Map<string, EdgeWalletInfo>,
+  keyInfo: EdgeWalletInfo
+): void {
+  const { id, keys, type } = keyInfo
+  if (id == null || base64.parse(id).length !== 32) {
+    throw new Error(`Key integrity violation: invalid id ${id}`)
+  }
 
-      // Do the update:
-      out[index] = { id, keys: { ...old.keys, ...keys }, type }
-    } else {
-      // We haven't seen this id, so insert it:
-      ids.set(id, out.length)
-      out.push(keyInfo)
+  const old = keyInfos.get(id)
+  if (old == null) {
+    // We haven't seen this id, so insert it:
+    keyInfos.set(id, keyInfo)
+    return
+  }
+
+  // We have already seen this id, so check for conflicts:
+  if (old.type !== type) {
+    throw new Error(
+      `Key integrity violation for ${id}: type ${type} does not match ${old.type}`
+    )
+  }
+  for (const key of Object.keys(keys)) {
+    if (old.keys[key] != null && !compare(old.keys[key], keys[key])) {
+      throw new Error(
+        `Key integrity violation for ${id}: ${key} keys do not match`
+      )
     }
   }
 
-  return out
+  // Do the update:
+  keyInfos.set(id, { id, keys: { ...old.keys, ...keys }, type })
 }
 
 /**
  * Decrypts the private keys contained in a login.
+ * @param onSkip Receives the reason for each key that does not fit.
  */
 export function decryptKeyInfos(
   stash: LoginStash,
   loginKey: Uint8Array,
-  keyDates = new Map<string, Date>()
+  keyDates = new Map<string, Date>(),
+  onSkip?: (error: unknown) => void
 ): EdgeWalletInfo[] {
   const { appId, keyBoxes = [] } = stash
 
@@ -226,8 +261,8 @@ export function decryptKeyInfos(
     if (created != null) keyDates.set(keys.id, created)
     return keys
   })
-  return mergeKeyInfos([...legacyKeys, ...keyInfos]).map(walletInfo =>
-    fixWalletInfo(walletInfo)
+  return mergeStoredKeyInfos([...legacyKeys, ...keyInfos], onSkip).map(
+    walletInfo => fixWalletInfo(walletInfo)
   )
 }
 
@@ -279,7 +314,7 @@ export function decryptAllWalletInfos(
   }
   getAllWalletInfosLoop(stash, sessionKey.loginKey)
 
-  return mergeKeyInfos(walletInfos).map(info => {
+  return mergeStoredKeyInfos(walletInfos).map(info => {
     return {
       appId: getLast(appIdMap.get(info.id) ?? []),
       appIds: appIdMap.get(info.id) ?? [],
@@ -289,7 +324,6 @@ export function decryptAllWalletInfos(
       created: dates.get(info.id),
       deleted: false,
       hidden: false,
-      sortIndex: walletInfos.length,
 
       // Copy the `imported` field from the raw keys if it exists
       imported: info.keys.imported,
@@ -297,11 +331,16 @@ export function decryptAllWalletInfos(
       // Whether *this account* can spend from the wallet. Two accounts can
       // hold the same wallet id at different capabilities, so this belongs
       // here, next to the keys this account actually has:
-      viewOnly: !walletCanSign(info.keys),
+      viewOnly: isAccountKeyType(info.type)
+        ? undefined
+        : !walletCanSign(info.keys),
 
       // Actual info:
       ...walletStates[info.id],
-      ...info
+      ...info,
+
+      // The state can exist without an index, such as for a shared wallet:
+      sortIndex: walletStates[info.id]?.sortIndex ?? walletInfos.length
     }
   })
 }

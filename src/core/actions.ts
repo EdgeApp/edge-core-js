@@ -439,6 +439,15 @@ export type RootAction =
       }
     }
   | {
+      // Called to take a wallet down, and then to start it again
+      // from nothing, when its public keys turn out to be different:
+      type: 'CURRENCY_WALLET_RELOADING'
+      payload: {
+        isReloading: boolean
+        walletId: string
+      }
+    }
+  | {
       // Called once we write the enabled token file to disk:
       type: 'CURRENCY_WALLET_SAVED_TOKEN_FILE'
       payload: {

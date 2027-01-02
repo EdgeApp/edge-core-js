@@ -3,6 +3,7 @@ import {
   asBoolean,
   asDate,
   asEither,
+  asMaybe,
   asNull,
   asNumber,
   asObject,
@@ -90,7 +91,9 @@ export const asWalletStateFile = asObject({
   hidden: asOptional(asBoolean),
   migratedFromWalletId: asOptional(asString),
   sortIndex: asOptional(asNumber),
-  sharing: asOptional(asWalletSharingState)
+  // A newer version may write records we cannot read,
+  // which must not cost us the rest of the file:
+  sharing: asMaybe(asWalletSharingState)
 })
 
 /**
@@ -200,13 +203,15 @@ export interface AccountCacheWallet {
   stakingStatus?: EdgeStakingStatus
 }
 
+/**
+ * Leaves out `sharing`, which stays in the encrypted repo.
+ */
 const asEdgeWalletState = asObject<EdgeWalletState>({
   archived: asOptional(asBoolean),
   deleted: asOptional(asBoolean),
   hidden: asOptional(asBoolean),
   migratedFromWalletId: asOptional(asString),
-  sortIndex: asOptional(asNumber),
-  sharing: asOptional(asWalletSharingState)
+  sortIndex: asOptional(asNumber)
 })
 
 const asCachedAddress = asObject({

@@ -73,7 +73,12 @@ export async function ensureAccountExists(
   // Decrypt the wallet keys:
   // TODO: Once we cache public keys, use those instead:
   const appKey = decryptChildKey(stashTree, sessionKey, appStash.loginId)
-  const keyInfos = decryptKeyInfos(appStash, appKey.loginKey)
+  const keyInfos = decryptKeyInfos(
+    appStash,
+    appKey.loginKey,
+    undefined,
+    error => log.warn('Login: skipped a stored key:', error)
+  )
   log.warn(
     `Login: decrypted keys for user ${base64.stringify(stashTree.loginId)}`
   )

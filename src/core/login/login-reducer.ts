@@ -146,6 +146,10 @@ export const login = buildReducer<LoginState, RootAction, RootState>({
       const account = next.accounts[accountId]
       for (const id of Object.keys(account.walletInfos)) {
         const info = account.walletInfos[id]
+
+        // Two accounts can hold the same wallet,
+        // so let the one that can spend decide what the wallet can do:
+        if (out[id]?.viewOnly === false && info.viewOnly === true) continue
         out[id] = info
       }
     }
