@@ -966,7 +966,11 @@ export async function syncLogin(
   await sendUnlistedKeys(ai, sessionKey)
 }
 
-async function fetchLoginChanges(
+/**
+ * Refreshes a login with data from the server, without sending anything.
+ * Use this if the user is waiting. The account's next sync sends any keys.
+ */
+export async function fetchLoginChanges(
   ai: ApiInput,
   sessionKey: SessionKey
 ): Promise<void> {

@@ -10,7 +10,7 @@ import {
 import { makeAccount } from '../account/account-init'
 import { ApiInput } from '../root-pixie'
 import { makeLobby } from './lobby'
-import { searchTree, syncLogin } from './login'
+import { fetchLoginChanges, searchTree } from './login'
 import { findLogin } from './login-selectors'
 import { asLoginStash, LoginStash, updateStash } from './login-stash'
 import { mergeReceivedStash } from './stored-keys'
@@ -71,7 +71,7 @@ async function unpackAccount(
     loginId: child.loginId,
     loginKey
   }
-  await syncLogin(ai, sessionKey)
+  await fetchLoginChanges(ai, sessionKey)
   return await makeAccount(ai, sessionKey, 'edgeLogin', opts)
 }
 

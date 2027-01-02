@@ -13,8 +13,8 @@ import {
 import {
   applyKit,
   decryptChildKey,
-  searchTree,
-  syncLogin
+  fetchLoginChanges,
+  searchTree
 } from '../login/login'
 import { getChildStash, getStashById } from '../login/login-selectors'
 import { LoginStash } from '../login/login-stash'
@@ -84,7 +84,7 @@ export async function ensureAccountExists(
     // An edge login may have only told us the name of the login in between,
     // so the server needs to give us the rest:
     log.warn(`Login: cannot open the app login yet: ${String(error)}`)
-    await syncLogin(ai, sessionKey)
+    await fetchLoginChanges(ai, sessionKey)
     stashTree = getStashById(ai, sessionKey.loginId).stashTree
     appStash = getChildStash(stashTree, appStash.loginId)
     appKey = decryptChildKey(stashTree, sessionKey, appStash.loginId)

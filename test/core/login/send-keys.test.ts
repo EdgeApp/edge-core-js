@@ -1,9 +1,11 @@
 import { expect } from 'chai'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 
+import { ensureAccountExists } from '../../../src/core/account/account-init'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import { makeKeyInfo } from '../../../src/core/login/keys'
 import { syncLogin } from '../../../src/core/login/login'
+import { getStashById } from '../../../src/core/login/login-selectors'
 import { SessionKey } from '../../../src/core/login/login-types'
 import {
   countLeftOutKeys,
@@ -18,6 +20,7 @@ import { fakeUser } from '../../fake/fake-user'
 import {
   applyWallet,
   changeStash,
+  edgeLogin,
   getAppKey,
   getDbLogin,
   getStash,
@@ -511,6 +514,65 @@ describe('send keys', function () {
     expect(requests).not.includes(SEND)
     expect(getUnlisted(device).length).equals(2)
     expect(listKeys(device)).includes.members(world.ids)
+  })
+
+  it('an edge login does not wait for sending', async function () {
+    const world = await setup()
+    const {
+      boxes: [box],
+      device,
+      ids: [id]
+    } = world
+    const account = await device.context.loginWithPIN(username, pin)
+    const other = await world.makeDevice({ cleanDevice: true })
+    expect(findDueBoxes(getStash(device), new Date()).length).equals(1)
+
+    // Both devices have the key, and neither one sends it yet:
+    const requests = watchRequests()
+    await edgeLogin(account, other)
+    expect(requests).not.includes(SEND)
+    for (const { ai } of [device, other]) {
+      expect(listKeys({ ...device, ai })).includes(id)
+      expect(
+        findDueBoxes(getStash({ ...device, ai }), new Date()).length
+      ).equals(1)
+    }
+
+    // The next sync does:
+    await syncLogin(other.ai, rootKey)
+    expect(requests).includes(SEND)
+    expect(countBoxes(world, box)).equals(1)
+  })
+
+  it('opening an app login does not wait for sending', async function () {
+    const world = await setup()
+    const { device } = world
+    const childKey = getAppKey(device, 'test-child')
+    const { stashTree } = getStashById(device.ai, rootKey.loginId)
+
+    // All we know about the app login is its name:
+    await changeStash(device, {
+      children: stashTree.children?.map(child =>
+        child.appId === 'test-child'
+          ? {
+              appId: child.appId,
+              loginId: child.loginId,
+              pendingVouchers: []
+            }
+          : child
+      )
+    })
+    touchServer(world.db)
+    const requests = watchRequests()
+    await ensureAccountExists(
+      device.ai,
+      getStashById(device.ai, rootKey.loginId).stashTree,
+      rootKey,
+      'test-child'
+    )
+    expect(requests).includes('/v2/login')
+    expect(countBoxes(world, world.boxes[0])).equals(0)
+    expect(getAppKey(device, 'test-child')).deep.equals(childKey)
   })
 
   it('a normal sync makes no extra requests', async function () {

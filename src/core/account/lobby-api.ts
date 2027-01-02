@@ -8,6 +8,7 @@ import { asLobbyLoginPayload } from '../login/edge'
 import { fetchLobbyRequest, sendLobbyReply } from '../login/lobby'
 import {
   decryptChildKey,
+  fetchLoginChanges,
   sanitizeLoginStash,
   searchTree,
   syncLogin
@@ -81,7 +82,7 @@ async function approveLoginRequest(
   ai.props.log.breadcrumb('approveLoginRequest', {})
 
   // Ensure that the login object & account repo exist:
-  await syncLogin(ai, sessionKey)
+  await fetchLoginChanges(ai, sessionKey)
   const { stashTree } = getStashById(ai, sessionKey.loginId)
 
   const newStashTree = await ensureAccountExists(
