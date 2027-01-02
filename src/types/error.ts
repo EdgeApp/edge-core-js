@@ -340,6 +340,20 @@ export class SwapCurrencyError extends Error {
   }
 }
 
+/**
+ * A view-only wallet has no private keys, so it cannot spend or sign.
+ */
+export class ReadOnlyWalletError extends Error {
+  name: string
+
+  constructor(
+    message: string = 'Cannot spend or sign with a view-only wallet'
+  ) {
+    super(message)
+    this.name = 'ReadOnlyWalletError'
+  }
+}
+
 type SwapPermissionReason =
   | 'geoRestriction'
   | 'noVerification'
@@ -410,6 +424,38 @@ export class UsernameError extends Error {
   }
 }
 
+export type WalletShareErrorReason = 'closed' | 'notFound' | 'tooLarge'
+
+/**
+ * A wallet share cannot go ahead.
+ * @param reason A string giving the reason for the failure.
+ * - 'closed': The request or offer has already been answered or ended
+ * - 'notFound': The login server no longer has the request or offer
+ * - 'tooLarge': There are too many wallets to share at once
+ */
+export class WalletShareError extends Error {
+  name: string
+  readonly reason: WalletShareErrorReason
+
+  constructor(reason: WalletShareErrorReason) {
+    switch (reason) {
+      case 'closed':
+        super('This request is no longer open')
+        break
+      case 'notFound':
+        super('This share link has expired')
+        break
+      case 'tooLarge':
+        super('Too many wallets to share at once')
+        break
+      default:
+        super('Cannot share these wallets')
+    }
+    this.name = 'WalletShareError'
+    this.reason = reason
+  }
+}
+
 function asMaybeError<T>(name: string): Cleaner<T | undefined> {
   return function asError(raw) {
     if (raw instanceof Error && raw.name === name) {
@@ -438,6 +484,9 @@ export const asMaybePinDisabledError =
   asMaybeError<PinDisabledError>('PinDisabledError')
 export const asMaybePendingFundsError =
   asMaybeError<PendingFundsError>('PendingFundsError')
+export const asMaybeReadOnlyWalletError = asMaybeError<ReadOnlyWalletError>(
+  'ReadOnlyWalletError'
+)
 export const asMaybeSameCurrencyError =
   asMaybeError<SameCurrencyError>('SameCurrencyError')
 export const asMaybeSpendToSelfError =
@@ -456,3 +505,5 @@ export const asMaybeSwapPermissionError = asMaybeError<SwapPermissionError>(
 export const asMaybeSwapAddressError =
   asMaybeError<SwapAddressError>('SwapAddressError')
 export const asMaybeUsernameError = asMaybeError<UsernameError>('UsernameError')
+export const asMaybeWalletShareError =
+  asMaybeError<WalletShareError>('WalletShareError')

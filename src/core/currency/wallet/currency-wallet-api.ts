@@ -44,7 +44,8 @@ import {
   EdgeTransaction,
   EdgeWalletInfo,
   EdgeWalletSharingState,
-  JsonObject
+  JsonObject,
+  ReadOnlyWalletError
 } from '../../../types/types'
 import { compare } from '../../../util/compare'
 import { makeMetaTokens, parseCurrencyUri } from '../../account/custom-tokens'
@@ -117,13 +118,24 @@ export function walletCanSign(keys: JsonObject): boolean {
   return false
 }
 
-export class ReadOnlyWalletError extends Error {
-  name = 'ReadOnlyWalletError'
-  constructor(
-    message: string = 'Cannot spend or sign with a view-only wallet'
-  ) {
-    super(message)
-  }
+/**
+ * Returns the public keys of a view-only wallet.
+ * Wallets with private keys derive their public keys from those instead.
+ */
+export function getSharedPublicKeys(keys: JsonObject): JsonObject | undefined {
+  const { publicKeys } = keys
+  if (walletCanSign(keys)) return
+  if (publicKeys == null || typeof publicKeys !== 'object') return
+  if (Array.isArray(publicKeys) || Object.keys(publicKeys).length === 0) return
+  return publicKeys
+}
+
+/**
+ * True for a view-only wallet that has gained private keys since.
+ * Public keys from before that do not count any more.
+ */
+export function hasOutdatedPublicKeys(keys: JsonObject): boolean {
+  return keys.publicKeys != null && walletCanSign(keys)
 }
 
 // The EdgeTransaction.spendTargets type, but non-null:
@@ -1093,7 +1105,7 @@ export function makeCurrencyWalletApi(
       return await splitWalletInfo(
         ai,
         accountId,
-        walletInfo,
+        input.props.walletState.walletInfo,
         splitWallets,
         false
       )

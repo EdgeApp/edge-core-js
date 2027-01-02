@@ -20,6 +20,17 @@ export const allPlugins = {
     walletType: 'wallet:unsafecoin',
     unsafeSyncNetwork: true
   }),
+  // Needs private keys to build and to broadcast transactions:
+  signcoin: makeFakeCurrencyPlugin({
+    assetDisplayName: 'Sign Coin',
+    chainDisplayName: 'Sign Chain',
+    currencyCode: 'SIGN',
+    displayName: 'Sign Coin',
+    pluginId: 'signcoin',
+    walletType: 'wallet:signcoin',
+    unsafeBroadcastTx: true,
+    unsafeMakeSpend: true
+  }),
   tulipcoin: makeFakeCurrencyPlugin({
     assetDisplayName: 'Tulip Coin',
     chainDisplayName: 'Tulip Chain',

@@ -226,6 +226,17 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
           }
         }
 
+  // Only the plugin for signing tests has this,
+  // so the other wallets keep the method names their tests expect:
+  get otherMethodsWithKeys(): EdgeCurrencyEngine['otherMethodsWithKeys'] {
+    if (this.currencyInfo.pluginId !== 'signcoin') return
+    return {
+      async testKeys(keys: JsonObject): Promise<string> {
+        return String(keys.fakeKey)
+      }
+    }
+  }
+
   // Present only when a test models a legacy token plugin:
   get addCustomToken(): ((token: unknown) => Promise<void>) | undefined {
     if (fakePluginTestConfig.legacyTokenPlugin !== true) return
@@ -470,6 +481,10 @@ class FakeCurrencyEngine implements EdgeCurrencyEngine {
 
   async signBytes(bytes: Uint8Array, privateKeys: JsonObject): Promise<string> {
     return `${String(privateKeys.fakeKey)} signed ${bytes.length} bytes`
+  }
+
+  async signMessage(message: string, privateKeys: JsonObject): Promise<string> {
+    return `${String(privateKeys.fakeKey)} signed ${message}`
   }
 
   broadcastTx(transaction: EdgeTransaction): Promise<EdgeTransaction> {

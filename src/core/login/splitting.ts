@@ -8,13 +8,15 @@ import {
   EdgeSplitCurrencyWallet,
   EdgeWalletInfo,
   EdgeWalletInfoFull,
-  EdgeWalletStates
+  EdgeWalletStates,
+  ReadOnlyWalletError
 } from '../../types/types'
 import { hmacSha256 } from '../../util/crypto/hashes'
 import { makeEdgeResult } from '../../util/edgeResult'
 import { utf8 } from '../../util/encoding'
 import { changeWalletStates } from '../account/account-files'
 import { waitForCurrencyWallet } from '../currency/currency-selectors'
+import { walletCanSign } from '../currency/wallet/currency-wallet-api'
 import { applyKit } from '../login/login'
 import {
   getCurrencyTools,
@@ -53,7 +55,11 @@ export async function listSplittableWalletTypes(
   const types = await tools.getSplittableTypes(walletInfo)
 
   // Filter out wallet types we have already split:
+  const canSign = walletCanSign(walletInfo.keys)
   return types.filter(type => {
+    // Replay protection needs a signature:
+    if (!canSign && needsReplayProtection(walletInfo.type, type)) return false
+
     const newWalletInfo = makeSplitWalletInfo(walletInfo, type)
     const existingWalletInfo = allWalletInfosFull.find(
       walletInfo => walletInfo.id === newWalletInfo.id
@@ -95,7 +101,10 @@ export function makeSplitWalletInfo(
     dataKey,
     syncKey: newSyncKey
   })
+  const canSign = walletCanSign(keys)
   for (const key of Object.keys(keys)) {
+    // The new wallet derives its own public keys if it can:
+    if (key === 'publicKeys' && canSign) continue
     const newKey = key === networkName + 'Key' ? newNetworkName + 'Key' : key
     if (newKeys[newKey] != null) continue
     newKeys[newKey] = keys[key]
@@ -121,6 +130,7 @@ export async function splitWalletInfo(
   // Validate the wallet types:
   const plugins = ai.props.state.plugins.currency
   const splitInfos = new Map<string, EdgeWalletInfo>()
+  const canSign = walletCanSign(walletInfo.keys)
   for (const item of splitWallets) {
     const { walletType } = item
     const pluginId = maybeFindCurrencyPluginId(plugins, item.walletType)
@@ -130,15 +140,20 @@ export async function splitWalletInfo(
     if (splitInfos.has(walletType)) {
       throw new Error(`Duplicate wallet type "${walletType}"`)
     }
+    if (!canSign && needsReplayProtection(walletInfo.type, walletType)) {
+      throw new ReadOnlyWalletError(
+        `Cannot split a view-only wallet into "${walletType}"`
+      )
+    }
     splitInfos.set(walletType, makeSplitWalletInfo(walletInfo, walletType))
   }
 
   // Do we need BitcoinABC/SV replay protection?
   const needsProtection =
-    walletInfo.type === 'wallet:bitcoincash' &&
     // We can re-protect a wallet by doing a repeated split,
     // so don't check if the wallet already exists:
-    splitInfos.has('wallet:bitcoinsv')
+    splitInfos.has('wallet:bitcoinsv') &&
+    needsBsvProtection(walletInfo.type, 'wallet:bitcoinsv')
   if (needsProtection) {
     const existingWallet =
       ai.props.output?.currency?.wallets[walletInfo.id]?.walletApi
@@ -163,9 +178,7 @@ export async function splitWalletInfo(
       } else if (rejectDupes) {
         if (
           // It's OK to re-split if we are adding protection:
-          (walletInfo.type !== 'wallet:bitcoincash' ||
-            newWalletInfo.type !== 'wallet:bitcoinsv') &&
-          !needsEcxProtection(walletInfo.type, newWalletInfo.type)
+          !needsReplayProtection(walletInfo.type, newWalletInfo.type)
         ) {
           throw new Error(
             `This wallet has already been split (${newWalletInfo.type})`
@@ -303,6 +316,31 @@ function needsEcxProtection(
 ): boolean {
   return (
     walletType === 'wallet:bitcoin' && ecxWalletTypes.includes(newWalletType)
+  )
+}
+
+/**
+ * Splitting Bitcoin Cash into Bitcoin SV needs replay protection too.
+ */
+function needsBsvProtection(
+  walletType: string,
+  newWalletType: string
+): boolean {
+  return (
+    walletType === 'wallet:bitcoincash' && newWalletType === 'wallet:bitcoinsv'
+  )
+}
+
+/**
+ * True if a split has to sign a transaction that keeps the two chains apart.
+ */
+function needsReplayProtection(
+  walletType: string,
+  newWalletType: string
+): boolean {
+  return (
+    needsBsvProtection(walletType, newWalletType) ||
+    needsEcxProtection(walletType, newWalletType)
   )
 }
 

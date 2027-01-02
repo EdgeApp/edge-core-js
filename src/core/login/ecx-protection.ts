@@ -36,10 +36,12 @@ const ecxSweeps = new Map<string, Promise<void>>()
 
 /**
  * Records that an ECX wallet just split from Bitcoin needs protection.
+ * Does nothing for a wallet that cannot sign the sweep.
  */
 export async function saveEcxProtectionPending(
   wallet: EdgeCurrencyWallet
 ): Promise<void> {
+  if (!wallet.canSign) return
   await ecxProtectionFile.save(wallet.disklet, ECX_PROTECTION_FILE, {
     status: 'pending',
     txid: undefined
@@ -50,11 +52,13 @@ export async function saveEcxProtectionPending(
  * Sweeps an ECX wallet whose saved protection status is pending, once the
  * wallet syncs. Any number of calls may wait at once, but only one sweeps:
  * each re-reads the status before sweeping, one at a time.
+ * A wallet that cannot sign leaves this to the devices that can.
  */
 export async function resumeEcxProtection(
   ai: ApiInput,
   wallet: EdgeCurrencyWallet
 ): Promise<void> {
+  if (!wallet.canSign) return
   if (!(await isEcxProtectionPending(wallet))) return
 
   // Wait until the wallet has found every coin it shares with Bitcoin.
