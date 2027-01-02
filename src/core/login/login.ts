@@ -53,6 +53,7 @@ import {
   countLeftOutKeys,
   findDueBoxes,
   findStoredChild,
+  findUnlistedType,
   getBoxId,
   hasContents,
   mergeCreatedStash,
@@ -1067,23 +1068,58 @@ async function sendUnlistedKeys(
   findLogins(getChildStash(stashTree, sessionKey.loginId))
 
   for (const loginId of loginIds) {
-    await sendLoginKeys(ai, stashTree.loginId, sessionKey, loginId).catch(
-      (error: unknown) => {
-        // The sync itself is fine, and we will try this again later:
-        log.warn(`Could not send unlisted keys: ${String(error)}`)
-      }
-    )
+    await sendLoginKeys(
+      ai,
+      stashTree.loginId,
+      sessionKey,
+      loginId,
+      findDueBoxes
+    ).catch((error: unknown) => {
+      // The sync itself is fine, and we will try this again later:
+      log.warn(`Could not send unlisted keys: ${String(error)}`)
+    })
   }
 }
 
 /**
+ * Sends a login's unlisted keys of one type right away, without the usual
+ * waits. If this fails, a later sync sends them.
+ */
+export async function sendUnlistedType(
+  ai: ApiInput,
+  sessionKey: SessionKey,
+  loginId: Uint8Array,
+  keyType: string
+): Promise<void> {
+  const { stashTree } = getStashById(ai, sessionKey.loginId)
+  const stash = getChildStash(stashTree, loginId)
+  const { loginKey } = decryptChildKey(stashTree, sessionKey, loginId)
+
+  const findBoxes = (stash: LoginStash): UnlistedKeyBox[] =>
+    findUnlistedType(stash, loginKey, keyType)
+  if (findBoxes(stash).length === 0) return
+
+  await sendLoginKeys(
+    ai,
+    stashTree.loginId,
+    sessionKey,
+    loginId,
+    findBoxes
+  ).catch((error: unknown) => {
+    ai.props.log.warn(`Could not send unlisted keys: ${String(error)}`)
+  })
+}
+
+/**
  * Sends unlisted keys for a single login.
+ * @param findBoxes Picks the boxes to send from the newest stored login.
  */
 async function sendLoginKeys(
   ai: ApiInput,
   rootLoginId: Uint8Array,
   sessionKey: SessionKey,
-  loginId: Uint8Array
+  loginId: Uint8Array,
+  findBoxes: (stash: LoginStash, now: Date) => UnlistedKeyBox[]
 ): Promise<void> {
   const { log } = ai.props
   const { deviceDescription } = ai.props.getLogin().deviceInfo
@@ -1096,7 +1132,7 @@ async function sendLoginKeys(
 
     // Another sync may have marked these while we were waiting:
     const now = new Date()
-    boxes = findDueBoxes(stash, now)
+    boxes = findBoxes(stash, now)
     if (boxes.length === 0) return
     return updateUnlistedBoxes(storedTree, loginId, boxes, box => ({
       ...box,

@@ -12,12 +12,10 @@ import {
   fetchLoginChanges,
   sanitizeLoginStash,
   searchTree,
+  sendUnlistedType,
   syncLogin
 } from '../login/login'
 import { getStashById } from '../login/login-selectors'
-import { LoginStash } from '../login/login-stash'
-import { SessionKey } from '../login/login-types'
-import { decryptKeyBox, findDueBoxes } from '../login/stored-keys'
 import { ApiInput } from '../root-pixie'
 import { ensureAccountExists } from './account-init'
 
@@ -103,7 +101,12 @@ async function approveLoginRequest(
 
   // An older version on the other device only sees what the server lists,
   // and needs the account repo right away. So that one goes first:
-  if (isAccountRepoDue(appStash, appKey)) await syncLogin(ai, sessionKey)
+  await sendUnlistedType(
+    ai,
+    sessionKey,
+    appStash.loginId,
+    makeAccountType(appId)
+  )
 
   // Send the reply:
   const replyData = wasLobbyLoginPayload({
@@ -137,20 +140,6 @@ async function approveLoginRequest(
       })
       .catch(error => ai.props.onError(error))
   }, 10000)
-}
-
-/**
- * Returns true if it is time to send the login's account repo to the server.
- */
-function isAccountRepoDue(appStash: LoginStash, appKey: SessionKey): boolean {
-  const accountType = makeAccountType(appStash.appId)
-  return findDueBoxes(appStash, new Date()).some(box => {
-    try {
-      return decryptKeyBox(box, appKey.loginKey).type === accountType
-    } catch (error) {
-      return false // We never send a box that does not fit.
-    }
-  })
 }
 
 /**

@@ -553,47 +553,102 @@ describe('send keys', function () {
   })
 
   it('approving an edge login sends the account repo first', async function () {
-    const world = makeTestWorld()
-    const device = await makeUsedDevice(world)
-    const isRepo = (box: EdgeKeyBox): boolean =>
-      decryptKeyBox(box, rootKey.loginKey).type === makeAccountType('')
-    const countRepos = (): number =>
-      getDbLogin(world.db).keyBoxes.filter(isRepo).length
+    for (const { appId, isTried } of [
+      { appId: '', isTried: false },
+      { appId: '', isTried: true },
+      { appId: 'test-child', isTried: false }
+    ]) {
+      const world = makeTestWorld()
+      const device = await makeUsedDevice(world)
+      const { loginId, loginKey } =
+        appId === '' ? rootKey : getAppKey(device, appId)
+      const isRepo = (box: EdgeKeyBox): boolean =>
+        decryptKeyBox(box, loginKey).type === makeAccountType(appId)
+      const countRepos = (): number =>
+        getDbLogin(world.db, loginId).keyBoxes.filter(isRepo).length
 
-    // Newer accounts keep their repo in a key box:
-    getDbLogin(world.db).syncKeyBox = undefined
-    await changeStash(device, { syncKeyBox: undefined })
-    await ensureAccountExists(
-      device.ai,
-      getStashById(device.ai, rootKey.loginId).stashTree,
-      rootKey,
-      ''
-    )
-    expect(countRepos()).equals(1)
+      // Newer accounts keep their repo in a key box:
+      getDbLogin(world.db, loginId).syncKeyBox = undefined
+      await changeStash(device, { syncKeyBox: undefined })
+      await ensureAccountExists(
+        device.ai,
+        getStashById(device.ai, rootKey.loginId).stashTree,
+        rootKey,
+        appId
+      )
+      expect(countRepos()).equals(1)
 
-    // The server does not list it:
-    const login = getDbLogin(world.db)
-    login.keyBoxes = login.keyBoxes.filter(box => !isRepo(box))
-    touchServer(world.db)
-    sendKeysConfig.firstWaitMs = 1e9
-    await syncLogin(device.ai, rootKey)
-    const account = await device.context.loginWithPIN(username, pin)
-    sendKeysConfig.firstWaitMs = 0
-    expect(findDueBoxes(getStash(device), new Date()).length).equals(1)
-    expect(countRepos()).equals(0)
+      // The server stops listing it, and it is not time to send it yet:
+      const login = getDbLogin(world.db, loginId)
+      login.keyBoxes = login.keyBoxes.filter(box => !isRepo(box))
+      touchServer(world.db)
+      Object.assign(sendKeysConfig, { firstWaitMs: 1e9, waitsMs: [1e9] })
+      const account = await device.context.loginWithPIN(username, pin)
+      await syncLogin(device.ai, rootKey)
+      if (isTried) {
+        await changeStash(device, {
+          unlistedKeyBoxes: getUnlisted(device).map(box => ({
+            ...box,
+            attempts: 1,
+            lastAttempt: new Date()
+          }))
+        })
+      }
+      expect(countRepos()).equals(0)
 
-    // An older version only sees what the server lists, so that needs
-    // to be there when the reply is, even if sending takes longer:
-    const counts: number[] = []
-    fakeWorldTestConfig.onFetch = async (method, uri) => {
-      if (uri.endsWith(SEND)) await snooze(50)
-      if (method === 'POST' && uri.includes('/lobby/'))
-        counts.push(countRepos())
+      // An older version only sees what the server lists, so that needs
+      // to be there when the reply is, even if sending takes longer:
+      const counts: number[] = []
+      fakeWorldTestConfig.onFetch = async (method, uri) => {
+        if (uri.endsWith(SEND)) await snooze(50)
+        if (method === 'POST' && uri.includes('/lobby/')) {
+          counts.push(countRepos())
+        }
+      }
+      const other = await world.makeDevice({ appId, cleanDevice: true })
+      await edgeLogin(account, other)
+      expect(counts).deep.equals([1])
+      expect(countRepos()).equals(1)
+      fakeWorldTestConfig.onFetch = undefined
     }
-    const other = await world.makeDevice({ cleanDevice: true })
-    await edgeLogin(account, other)
-    expect(counts).deep.equals([1])
-    expect(countRepos()).equals(1)
+  })
+
+  it('approves an edge login if it cannot send the account repo', async function () {
+    for (const reason of ['error', 'leftOut', 'limit', 'wrongKey']) {
+      const world = await setup()
+      const { device } = world
+      Object.assign(sendKeysConfig, { firstWaitMs: 1e9, waitsMs: [1e9] })
+      const account = await device.context.loginWithPIN(username, pin)
+      const [box] = getUnlisted(device)
+      const info = account.allKeys.find(
+        info => info.type === makeAccountType('')
+      )
+      if (info == null) throw new Error('Missing account repo')
+      const repo = makeBox(
+        device,
+        info,
+        reason === 'wrongKey' ? new Uint8Array(32) : undefined
+      )
+      const accepted = reason === 'limit' ? sendKeysConfig.maxAccepted : 0
+      await changeStash(device, {
+        leftOutKeys: reason === 'leftOut' ? 1 : undefined,
+        unlistedKeyBoxes: [{ ...box, ...repo, accepted }]
+      })
+
+      let hasTried = false
+      let triedBefore: boolean | undefined
+      fakeWorldTestConfig.onFetch = async (method, uri) => {
+        if (uri.endsWith(SEND)) {
+          hasTried = true
+          throw new Error('No network')
+        }
+        if (method === 'POST' && uri.includes('/lobby/')) triedBefore = hasTried
+      }
+      const other = await world.makeDevice({ cleanDevice: true })
+      await edgeLogin(account, other)
+      expect(triedBefore).equals(reason === 'error')
+      fakeWorldTestConfig.onFetch = undefined
+    }
   })
 
   it('opening an app login does not wait for sending', async function () {

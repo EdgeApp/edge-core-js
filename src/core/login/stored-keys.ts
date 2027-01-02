@@ -449,6 +449,24 @@ export function findDueBoxes(stash: LoginStash, now: Date): UnlistedKeyBox[] {
 }
 
 /**
+ * Picks the unlisted boxes that hold a certain type of key,
+ * even if it is not time to send them yet.
+ */
+export function findUnlistedType(
+  stash: LoginStash,
+  loginKey: Uint8Array,
+  keyType: string
+): UnlistedKeyBox[] {
+  // The same limits as in `findDueBoxes`, but without the waits:
+  if (stash.leftOutKeys != null) return []
+  return (stash.unlistedKeyBoxes ?? []).filter(
+    box =>
+      box.accepted < sendKeysConfig.maxAccepted &&
+      tryDecryptKeyBox(box, loginKey)?.type === keyType
+  )
+}
+
+/**
  * Finds a child login, including ones we have set aside.
  */
 export function findStoredChild(
