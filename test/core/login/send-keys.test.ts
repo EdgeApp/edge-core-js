@@ -3,12 +3,13 @@ import { afterEach, beforeEach, describe, it } from 'mocha'
 
 import { ensureAccountExists } from '../../../src/core/account/account-init'
 import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
-import { makeKeyInfo } from '../../../src/core/login/keys'
+import { makeAccountType, makeKeyInfo } from '../../../src/core/login/keys'
 import { syncLogin } from '../../../src/core/login/login'
 import { getStashById } from '../../../src/core/login/login-selectors'
 import { SessionKey } from '../../../src/core/login/login-types'
 import {
   countLeftOutKeys,
+  decryptKeyBox,
   findDueBoxes,
   getBoxId,
   sendKeysConfig,
@@ -549,6 +550,50 @@ describe('send keys', function () {
     answer.release()
     await snooze(20)
     expect(listKeys(device)).includes(id)
+  })
+
+  it('approving an edge login sends the account repo first', async function () {
+    const world = makeTestWorld()
+    const device = await makeUsedDevice(world)
+    const isRepo = (box: EdgeKeyBox): boolean =>
+      decryptKeyBox(box, rootKey.loginKey).type === makeAccountType('')
+    const countRepos = (): number =>
+      getDbLogin(world.db).keyBoxes.filter(isRepo).length
+
+    // Newer accounts keep their repo in a key box:
+    getDbLogin(world.db).syncKeyBox = undefined
+    await changeStash(device, { syncKeyBox: undefined })
+    await ensureAccountExists(
+      device.ai,
+      getStashById(device.ai, rootKey.loginId).stashTree,
+      rootKey,
+      ''
+    )
+    expect(countRepos()).equals(1)
+
+    // The server does not list it:
+    const login = getDbLogin(world.db)
+    login.keyBoxes = login.keyBoxes.filter(box => !isRepo(box))
+    touchServer(world.db)
+    sendKeysConfig.firstWaitMs = 1e9
+    await syncLogin(device.ai, rootKey)
+    const account = await device.context.loginWithPIN(username, pin)
+    sendKeysConfig.firstWaitMs = 0
+    expect(findDueBoxes(getStash(device), new Date()).length).equals(1)
+    expect(countRepos()).equals(0)
+
+    // An older version only sees what the server lists, so that needs
+    // to be there when the reply is, even if sending takes longer:
+    const counts: number[] = []
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (uri.endsWith(SEND)) await snooze(50)
+      if (method === 'POST' && uri.includes('/lobby/'))
+        counts.push(countRepos())
+    }
+    const other = await world.makeDevice({ cleanDevice: true })
+    await edgeLogin(account, other)
+    expect(counts).deep.equals([1])
+    expect(countRepos()).equals(1)
   })
 
   it('opening an app login does not wait for sending', async function () {

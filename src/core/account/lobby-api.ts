@@ -5,6 +5,7 @@ import { EdgeLobbyRequest } from '../../types/server-types'
 import { EdgeLobby, EdgeLoginRequest } from '../../types/types'
 import { shuffle } from '../../util/shuffle'
 import { asLobbyLoginPayload } from '../login/edge'
+import { makeAccountType } from '../login/keys'
 import { fetchLobbyRequest, sendLobbyReply } from '../login/lobby'
 import {
   decryptChildKey,
@@ -14,6 +15,9 @@ import {
   syncLogin
 } from '../login/login'
 import { getStashById } from '../login/login-selectors'
+import { LoginStash } from '../login/login-stash'
+import { SessionKey } from '../login/login-types'
+import { decryptKeyBox, findDueBoxes } from '../login/stored-keys'
 import { ApiInput } from '../root-pixie'
 import { ensureAccountExists } from './account-init'
 
@@ -97,6 +101,10 @@ async function approveLoginRequest(
   }
   const appKey = decryptChildKey(newStashTree, sessionKey, appStash.loginId)
 
+  // An older version on the other device only sees what the server lists,
+  // and needs the account repo right away. So that one goes first:
+  if (isAccountRepoDue(appStash, appKey)) await syncLogin(ai, sessionKey)
+
   // Send the reply:
   const replyData = wasLobbyLoginPayload({
     appId,
@@ -105,8 +113,8 @@ async function approveLoginRequest(
   })
   await sendLobbyReply(ai, lobbyId, lobbyJson, replyData)
 
-  // Send any keys the server does not list. The reply has them too, but older
-  // versions ignore those. The user does not wait for this, and can log out:
+  // Send any other keys the server does not list. The reply has them too, but
+  // older versions ignore those. The user does not wait for this, and can log out:
   syncLogin(ai, sessionKey).catch(error => ai.props.onError(error))
 
   // Look for changes from the other device later on:
@@ -129,6 +137,20 @@ async function approveLoginRequest(
       })
       .catch(error => ai.props.onError(error))
   }, 10000)
+}
+
+/**
+ * Returns true if it is time to send the login's account repo to the server.
+ */
+function isAccountRepoDue(appStash: LoginStash, appKey: SessionKey): boolean {
+  const accountType = makeAccountType(appStash.appId)
+  return findDueBoxes(appStash, new Date()).some(box => {
+    try {
+      return decryptKeyBox(box, appKey.loginKey).type === accountType
+    } catch (error) {
+      return false // We never send a box that does not fit.
+    }
+  })
 }
 
 /**
