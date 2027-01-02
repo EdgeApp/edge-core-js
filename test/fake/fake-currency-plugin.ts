@@ -43,6 +43,12 @@ export interface FakePluginTestConfig {
   builtinTokensGate?: Promise<void>
 
   /**
+   * If set, `derivePublicKey` will wait for this promise to resolve,
+   * so a test can see what a wallet shows before that.
+   */
+  derivePublicKeyGate?: Promise<void>
+
+  /**
    * If set, engine creation will wait for this promise to resolve.
    * Use `createEngineGate` to make a controllable gate,
    * so "before the engine exists" is a deterministic state in tests.
@@ -119,6 +125,7 @@ export interface FakePluginTestConfig {
 
 export const fakePluginTestConfig: FakePluginTestConfig = {
   builtinTokensGate: undefined,
+  derivePublicKeyGate: undefined,
   engineGate: undefined,
   freshAddressPatch: undefined,
   omitEngineOtherMethods: undefined,
@@ -528,6 +535,9 @@ class FakeCurrencyTools implements EdgeCurrencyTools {
   }
 
   async derivePublicKey(privateWalletInfo: EdgeWalletInfo): Promise<object> {
+    if (fakePluginTestConfig.derivePublicKeyGate != null) {
+      await fakePluginTestConfig.derivePublicKeyGate
+    }
     return { fakeAddress: 'FakePublicAddress' }
   }
 

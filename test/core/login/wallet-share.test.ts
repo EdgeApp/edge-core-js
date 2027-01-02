@@ -1,7 +1,8 @@
 import { expect } from 'chai'
 import elliptic from 'elliptic'
-import { afterEach, describe, it } from 'mocha'
+import { afterEach, beforeEach, describe, it } from 'mocha'
 
+import { accountCacheSaverConfig } from '../../../src/core/account/account-cache-file'
 import {
   EdgeInternalStuff,
   getInternalStuff
@@ -1299,6 +1300,12 @@ describe('wallet share rules', function () {
       await Promise.all([first, send(1, other.id)])
       await Promise.all(shares.map(waitForEnd))
 
+      // The share that comes second does not fit the first one:
+      expect(shares.map(share => share.state)).to.have.members([
+        'done',
+        'error'
+      ])
+
       const contextC = await world.makeEdgeContext({
         ...contextOptions,
         cleanDevice: true
@@ -1475,9 +1482,17 @@ describe('wallet share rules', function () {
 describe('wallet share saving', function () {
   this.timeout(60000)
 
+  beforeEach(function () {
+    accountCacheSaverConfig.throttleMs = 50
+  })
+
   afterEach(function () {
+    accountCacheSaverConfig.throttleMs = 5000
     fakeWorldTestConfig.onFetch = undefined
     fakeWorldTestConfig.onFetched = undefined
+    fakeWorldTestConfig.writeGate = undefined
+    fakePluginTestConfig.builtinTokensGate = undefined
+    fakePluginTestConfig.derivePublicKeyGate = undefined
     fakePluginTestConfig.onBroadcast = undefined
   })
 
@@ -1871,6 +1886,140 @@ describe('wallet share saving', function () {
     const walletB = await again.waitForCurrencyWallet(id)
     expect(walletB.canSign).equals(true)
     expect(await again.getRawPublicKey(id)).deep.equals(expected)
+  })
+
+  it('uses derived public keys when the caches are older', async function () {
+    const { accountA, accountB, contextB, internals } = await makeShareWorld()
+    const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const { id, type } = wallet
+    const { dataKey, syncKey } = await accountA.getRawPrivateKey(id)
+    const pending = await accountB.requestWalletShare()
+    const publicKeys = { fakeAddress: 'OldAddress' }
+    await sendWallets(internals, pending.id, [
+      { id, type, keys: { dataKey, syncKey, publicKeys }, mode: 'viewOnly' }
+    ])
+    await waitForShare(pending)
+    await accountB.waitForCurrencyWallet(id)
+    await snooze(500)
+
+    // Log out before the caches see the upgrade:
+    accountCacheSaverConfig.throttleMs = 60000
+    await shareWallet(accountA, accountB, id, 'spend')
+    await accountB.logout()
+
+    // The next login must not show the cached address meanwhile:
+    const { gate, release } = makeGate()
+    fakePluginTestConfig.derivePublicKeyGate = gate
+    const after = await contextB.loginWithPIN('share-receiver', '4321')
+    await snooze(500)
+    expect(after.currencyWallets[id]).equals(undefined)
+    release()
+    const walletB = await after.waitForCurrencyWallet(id)
+    expect(walletB.canSign).equals(true)
+    expect(walletB.publicWalletInfo.keys.fakeAddress).equals(
+      'FakePublicAddress'
+    )
+  })
+
+  it('records the name on the link if the sharer sends none', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const { id } = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const offer = await accountA.offerWalletShare([
+      { walletId: id, mode: 'viewOnly' }
+    ])
+    const accept = await accountB.acceptWalletShare(offer.id, {
+      counterpartyName: 'Alice'
+    })
+    await Promise.all([waitForShare(offer), waitForShare(accept)])
+    const walletB = await accountB.waitForCurrencyWallet(id)
+    expect(walletB.sharingState?.sharedFrom[0].name).equals('Alice')
+  })
+
+  it('returns a share that ends before the handshake answer', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const { id } = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const offer = await accountA.offerWalletShare([
+      { walletId: id, mode: 'viewOnly' }
+    ])
+    const offerId = offer.id
+    fakeWorldTestConfig.onFetched = async (method, uri) => {
+      if (method !== 'POST' || !uri.endsWith(offerId)) return
+      await waitUntil(() => accountB.currencyWallets[id] != null)
+      await snooze(200)
+      throw new Error('No signal')
+    }
+    const accept = await accountB.acceptWalletShare(offerId)
+    expect(accept).not.equals(null)
+    await waitForShare(accept)
+    expect(accept.receivedWalletIds).deep.equals([id])
+  })
+
+  it('ends its own lobby when the handshake fails', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const { id } = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const offer = await accountA.offerWalletShare([
+      { walletId: id, mode: 'viewOnly' }
+    ])
+    const offerId = offer.id
+    let others = 0
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (method !== 'POST' || !uri.includes('/v2/lobby/')) return
+      if (uri.endsWith(offerId)) throw new Error('No signal')
+      ++others
+    }
+    await expectRejection(accountB.acceptWalletShare(offerId))
+    await waitUntil(() => others > 0)
+    await offer.cancelRequest()
+  })
+
+  it('finishes a share whose history cannot be written', async function () {
+    const { accountA, accountB } = await makeShareWorld()
+    const { id } = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const pending = await accountB.requestWalletShare()
+    const pendingId = pending.id
+    const broken = Promise.reject(new Error('Disk full'))
+    broken.catch(() => {})
+    fakeWorldTestConfig.onFetched = async (method, uri) => {
+      if (method === 'POST' && uri.endsWith(pendingId)) {
+        fakeWorldTestConfig.writeGate = broken
+      }
+    }
+    await accountA.approveWalletShare(pendingId, [
+      { walletId: id, mode: 'viewOnly' }
+    ])
+    fakeWorldTestConfig.writeGate = undefined
+    const wallet = await accountA.waitForCurrencyWallet(id)
+    expect(wallet.sharingState?.sharedWith ?? []).deep.equals([])
+    await waitForEnd(pending)
+  })
+
+  it("waits for the account's own files before saving", async function () {
+    const { accountA, accountB, contextB } = await makeShareWorld()
+    const { id } = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const own = await accountB.createCurrencyWallet('wallet:fakecoin')
+    await accountB.waitForCurrencyWallet(own.id)
+    await snooze(accountCacheSaverConfig.throttleMs + 500)
+    await accountB.logout()
+
+    // This login comes from the cache, before the files load:
+    const { gate, release } = makeGate()
+    fakePluginTestConfig.builtinTokensGate = gate
+    const again = await contextB.loginWithPIN('share-receiver', '4321')
+    const pending = await again.requestWalletShare()
+    let saves = 0
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (isKeySave(method, uri)) ++saves
+    }
+    await accountA.approveWalletShare(pending.id, [
+      { walletId: id, mode: 'viewOnly' }
+    ])
+    await waitUntil(() => pending.state === 'started')
+    await snooze(500)
+    expect(saves).equals(0)
+    const done = waitForShare(pending)
+    release()
+    await done
+    expect(saves).equals(1)
   })
 
   it('keeps the wallet object if the public keys stay the same', async function () {
