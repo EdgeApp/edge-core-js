@@ -1854,6 +1854,36 @@ describe('wallet share saving', function () {
     expect(await send({ ...keys, dataKey: syncKey })).equals('error')
   })
 
+  it('sends the format of a wallet in a view-only share', async function () {
+    const { world, accountA, accountB, internals } = await makeShareWorld()
+    const { id } = await accountA.createCurrencyWallet('wallet:fakecoin')
+    const { dataKey, syncKey } = await accountA.getRawPrivateKey(id)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { bitcoin: true },
+      cleanDevice: true
+    })
+    const sharer = await context.createAccount({
+      username: 'format-sharer',
+      pin: '4321'
+    })
+    const details = { format: 'bip49', coinType: 2 }
+    const keys = { dataKey, syncKey, bitcoinKey: 'AAAA', ...details }
+    const pending = await sharer.requestWalletShare()
+    await sendWallets(internals, pending.id, [
+      { id, type: 'wallet:bitcoin', keys, mode: 'spend' }
+    ])
+    await waitForShare(pending)
+
+    await shareWallet(sharer, accountB, id, 'viewOnly')
+    expect(await accountB.getRawPrivateKey(id)).deep.equals({
+      dataKey,
+      syncKey,
+      publicKeys: { fakeAddress: 'FakePublicAddress' },
+      ...details
+    })
+  })
+
   it('uses derived public keys once a wallet can sign', async function () {
     const { accountA, accountB, contextB, internals } = await makeShareWorld()
     const wallet = await accountA.createCurrencyWallet('wallet:fakecoin')
