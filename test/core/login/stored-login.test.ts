@@ -649,6 +649,49 @@ describe('stored login', function () {
     }
   })
 
+  it('an offline login opens the account this device knows', async function () {
+    const device = await makeUsedDevice(makeTestWorld())
+    const { ai, context, disklet } = device
+    await updateStash(ai, new Uint8Array(32).fill(7), () => ({
+      ...getEmptyStash('js test 0'),
+      lastLogin: new Date(),
+      loginId: new Uint8Array(32).fill(7),
+      voucherAuth: new Uint8Array(32),
+      voucherId: 'voucher'
+    }))
+    expect((await listLoginFiles(disklet)).length).equals(2)
+    expect(getStash(device).passwordBox).not.equals(undefined)
+
+    const account = await context.loginWithPassword(username, password)
+    expect(account.rootLoginId).equals(base58.stringify(rootKey.loginId))
+  })
+
+  it('keeps a voucher that arrives during a login', async function () {
+    const world = makeTestWorld()
+    const device = await world.makeDevice({ cleanDevice: true })
+    getDbLogin(world.db).otpKey = new Uint8Array(10).fill(7)
+    const loginId = new Uint8Array(32).fill(7)
+    const setVoucher = async (voucherId: string): Promise<unknown> =>
+      await updateStash(device.ai, loginId, () => ({
+        ...getEmptyStash('js test 0'),
+        loginId,
+        voucherAuth: new Uint8Array(32),
+        voucherId
+      }))
+    await setVoucher('old')
+
+    const answer = holdAnswer('/v2/login')
+    const failing = expectRejection(
+      device.context.loginWithPassword(username, password),
+      'OtpError: Invalid OTP token'
+    )
+    await answer.arrived
+    await setVoucher('new')
+    answer.release()
+    await failing
+    expect(getStashById(device.ai, loginId).stash.voucherId).equals('new')
+  })
+
   it('stores the username of a first login without a voucher', async function () {
     const { makeDevice } = makeTestWorld()
     const device = await makeDevice({ cleanDevice: true })
@@ -1390,7 +1433,9 @@ describe('stored login', function () {
       await account.logout()
       expect(getStash(device).wipChange?.username).equals(newUsername)
 
-      // One try for each PIN and username the server could have:
+      // If the server knows the new username, its answer about the PIN is
+      // final, so only the duress PIN is left to try. If it does not,
+      // we try the PIN with the stored username as well:
       const requests = watchRequests()
       await expectRejection(
         device.context.loginWithPIN(username, 'wrong'),
@@ -1585,15 +1630,52 @@ describe('stored login', function () {
     getDbLogin(world.db).loginAuthBox = undefined
     const answer = holdAnswer('/v2/login/secret')
     const login = device.context.loginWithPIN(username, pin)
-    login.catch(() => {})
+    const failing = expectRejection(
+      login,
+      'Error: The account closed before the login finished'
+    )
     await answer.arrived
     const closing = device.context.close()
     await snooze(20)
     answer.release()
     await closing
+    await failing
     const { loginAuthBox } = await readStash(device.disklet)
     expect(loginAuthBox).not.equals(undefined)
     expect(loginAuthBox).deep.equals(getDbLogin(world.db).loginAuthBox)
+  })
+
+  it('a closing context does not send a new login key', async function () {
+    const world = makeTestWorld()
+    const device = await world.makeDevice()
+    const { disklet } = device
+    getDbLogin(world.db).loginAuthBox = undefined
+
+    // Close while the login answer is on its way to the disk:
+    const { setText } = disklet
+    let onWriting = (): void => {}
+    let release = (): void => {}
+    const writing = new Promise<void>(resolve => (onWriting = resolve))
+    const gate = new Promise<void>(resolve => (release = resolve))
+    disklet.setText = async (path, text) => {
+      if (path.startsWith('logins/')) {
+        onWriting()
+        await gate
+      }
+      await setText(path, text)
+    }
+    const requests = watchRequests()
+    const failing = expectRejection(
+      device.context.loginWithPIN(username, pin),
+      'Error: Cannot save a login after closing the context'
+    )
+    await writing
+    const closing = device.context.close()
+    await snooze(20)
+    release()
+    await closing
+    await failing
+    expect(requests).deep.equals(['/v2/login'])
   })
 
   it('closing a context does not wait forever', async function () {

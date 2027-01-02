@@ -74,6 +74,12 @@ export interface LoginStash {
   // PIN v2 login:
   pin2Key?: Uint8Array
   pin2TextBox?: EdgeBox
+
+  /**
+   * True if the user has turned off PIN login in duress mode.
+   * This is only kept in memory. It lasts until the first full answer
+   * from the server after duress mode, or until duress mode starts again.
+   */
   fakePinDisabled?: boolean
 
   // Recovery v2 login:
@@ -201,6 +207,8 @@ const loginChanges = new WeakMap<EdgeIo, Set<Promise<unknown>>>()
 
 /**
  * Runs a change that a closing context should wait for.
+ * Use this for requests that change something on the server.
+ * Ones that only read do not need it, since the next sync can repeat them.
  */
 export async function runLoginChange<T>(
   ai: ApiInput,

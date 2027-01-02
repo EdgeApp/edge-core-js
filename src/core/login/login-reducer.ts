@@ -115,6 +115,11 @@ export const login = buildReducer<LoginState, RootAction, RootState>({
         return action.payload.stashes
       }
 
+      case 'LOGIN_DURESS_MODE_ENABLED': {
+        // Start without the PIN settings of the last time:
+        return state.map(dropFakePins)
+      }
+
       case 'LOGIN_STASH_DELETED': {
         const loginId = action.payload
         return state.filter(
@@ -152,3 +157,14 @@ export const login = buildReducer<LoginState, RootAction, RootState>({
     return out
   }
 })
+
+/**
+ * Removes the PIN setting of duress mode from a login and the ones below it.
+ */
+function dropFakePins(stash: LoginStash): LoginStash {
+  const { asideChildren, children, fakePinDisabled, ...rest } = stash
+  const out: LoginStash = { ...rest }
+  if (asideChildren != null) out.asideChildren = asideChildren.map(dropFakePins)
+  if (children != null) out.children = children.map(dropFakePins)
+  return out
+}

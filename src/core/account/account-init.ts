@@ -21,6 +21,7 @@ import { LoginStash } from '../login/login-stash'
 import { LoginKit, LoginType, SessionKey } from '../login/login-types'
 import { createStorageKeys, wasEdgeStorageKeys } from '../login/storage-keys'
 import { ApiInput, RootProps } from '../root-pixie'
+import { AccountState } from './account-reducer'
 
 /**
  * Creates a child login under the provided login, with the given appId.
@@ -163,7 +164,11 @@ export async function makeAccount(
 function waitForAccount(ai: ApiInput, accountId: string): Promise<EdgeAccount> {
   const out: Promise<EdgeAccount> = ai.waitFor(
     (props: RootProps): EdgeAccount | undefined => {
-      const accountState = props.state.accounts[accountId]
+      const accountState: AccountState | undefined =
+        props.state.accounts[accountId]
+      if (accountState == null) {
+        throw new Error('The account closed before the login finished')
+      }
       if (accountState.loadFailure != null) throw accountState.loadFailure
 
       const accountOutput = props.output.accounts[accountId]

@@ -307,8 +307,8 @@ export function makeContextApi(ai: ApiInput): EdgeContext {
         stashTree: LoginStash,
         mainStash: LoginStash
       ): Promise<EdgeAccount> {
-        // Try login with the WIP change, in the case where it's the valid
-        // login stash. Fail gracefully with the original stash tree if it fails:
+        // Try login with the WIP change first, in case the server has it.
+        // If it does not, or the request fails, try the stored login next:
         const sessionKey: SessionKey =
           stashTree.wipChange != null
             ? await loginPin2(

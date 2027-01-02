@@ -9,7 +9,12 @@ import {
 } from 'cleaners'
 import { base64 } from 'rfc4648'
 
-import { asBase16, asBase32, asBase64 } from '../../types/server-cleaners'
+import {
+  asBase16,
+  asBase32,
+  asBase64,
+  asEdgeKeyBox
+} from '../../types/server-cleaners'
 import { EdgeBox, EdgeKeyBox, LoginPayload } from '../../types/server-types'
 import { EdgeWalletInfo } from '../../types/types'
 import { compare } from '../../util/compare'
@@ -98,20 +103,13 @@ export const sendKeysConfig = {
   maxBoxes: 50
 }
 
-export const asStoredKeyBox: Cleaner<StoredKeyBox> = asObject({
-  created: asOptional(asDate),
-  data_base64: asBase64,
-  encryptionType: asNumber,
-  firstCreated: asOptional(asDate),
-  iv_hex: asBase16
+export const asStoredKeyBox = asObject<StoredKeyBox>({
+  ...asEdgeKeyBox.shape,
+  firstCreated: asOptional(asDate)
 })
 
-export const asUnlistedKeyBox: Cleaner<UnlistedKeyBox> = asObject({
-  created: asOptional(asDate),
-  data_base64: asBase64,
-  encryptionType: asNumber,
-  firstCreated: asOptional(asDate),
-  iv_hex: asBase16,
+export const asUnlistedKeyBox = asObject<UnlistedKeyBox>({
+  ...asStoredKeyBox.shape,
   since: asDate,
   attempts: asNumber,
   lastAttempt: asOptional(asDate),
@@ -164,13 +162,15 @@ export function addKeyBoxes<T extends EdgeBox>(
 }
 
 /**
- * Keeps the first date of each listed box that has been unlisted before.
+ * Keeps the first date of each box that has been unlisted before.
  * The server dates a box when it arrives, which is later for those.
+ * @param boxes The boxes to return, with the dates changed as needed.
+ * @param stored A login that can have earlier dates for the same boxes.
  */
-function keepDates(
-  listed: StoredKeyBox[],
+function keepDates<T extends StoredKeyBox>(
+  boxes: T[],
   stored: Partial<LoginStash>
-): StoredKeyBox[] {
+): T[] {
   const { keyBoxes = [], unlistedKeyBoxes = [] } = stored
   const dates = new Map<string, Date>()
   const addDate = (box: StoredKeyBox, date?: Date): void => {
@@ -178,13 +178,15 @@ function keepDates(
     const first = mergeKeyDate(date, dates.get(id))
     if (first != null) dates.set(id, first)
   }
+  // The server's date replaces the one this device has picked for a new key,
+  // in case its clock is wrong. So listed boxes only count with a first date:
   for (const box of keyBoxes) {
     if (box.firstCreated != null) addDate(box, box.firstCreated)
   }
   for (const box of unlistedKeyBoxes) addDate(box, getKeyDate(box))
-  if (dates.size === 0) return listed
+  if (dates.size === 0) return boxes
 
-  return listed.map(box => {
+  return boxes.map(box => {
     const first = mergeKeyDate(dates.get(getBoxId(box)), box.firstCreated)
     if (first == null) return box
     if (box.created != null && box.created <= first) return box
@@ -731,11 +733,14 @@ function addOlderKeys(
   const mergeChild = (child: LoginStash): LoginStash =>
     mergeOlderStash(child, findStoredChild(older, child.loginId), now)
   const children = newer.children?.map(mergeChild)
-  const unlistedKeyBoxes = unlistKeyBoxes(
-    newer.keyBoxes ?? [],
-    addKeyBoxes(newer.unlistedKeyBoxes, older.unlistedKeyBoxes),
-    older.keyBoxes,
-    now
+  const unlistedKeyBoxes = keepDates(
+    unlistKeyBoxes(
+      newer.keyBoxes ?? [],
+      addKeyBoxes(newer.unlistedKeyBoxes, older.unlistedKeyBoxes),
+      older.keyBoxes,
+      now
+    ),
+    older
   )
   const out: LoginStash = {
     ...newer,
@@ -785,7 +790,8 @@ export function mergeReceivedStash(
 }
 
 /**
- * Returns true if another device has only told us that this login exists.
+ * Returns true if all we know about a login is that it exists,
+ * from another device or from the server.
  */
 function isNameOnly(stash: LoginStash): boolean {
   return stash.loginAuthBox == null && stash.passwordAuthBox == null
@@ -837,12 +843,13 @@ function mergeReceivedLogin(
   }
 
   const keyBoxes = keepDates(addKeyBoxes([], received.keyBoxes), stored)
-  const unlistedKeyBoxes = unlistKeyBoxes(
+  const unlisted = unlistKeyBoxes(
     keyBoxes,
     addKeyBoxes(stored.unlistedKeyBoxes, received.unlistedKeyBoxes),
     stored.keyBoxes,
     now
   )
+  const unlistedKeyBoxes = keepDates(keepDates(unlisted, stored), received)
   const out: LoginStash = {
     ...received,
     asideChildren: setChildrenAside(

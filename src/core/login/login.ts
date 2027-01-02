@@ -695,9 +695,10 @@ async function saveOtpError(
   const loginId =
     otpError.loginId != null ? base64.parse(otpError.loginId) : opts.loginId
 
-  // Have we used this login before?
+  // Is this the login we have asked with, or one below it?
   const isKnown = findLogin(givenTree, loginId) != null
 
+  // Is it on this device at all?
   const storedRootId = findRootId(ai, requestStart, loginId)
 
   // If the username belongs to a different login than the one we have asked
@@ -710,11 +711,12 @@ async function saveOtpError(
     )
   }
 
-  // Without a voucher, there is nothing new to save for the login we have
-  // asked with. A different login only counts if it is already stored:
-  if (voucher == null && givenTree.loginId.length > 0) {
-    if (isKnown || storedRootId == null) return
-  }
+  // Without a voucher, we save two things. The first login with a username
+  // saves that name. If the name has moved to a login that is already stored,
+  // saving that one makes it the newest, so the next try uses it:
+  const isFirst = givenTree.loginId.length === 0
+  const hasMoved = !isKnown && storedRootId != null
+  if (voucher == null && !isFirst && !hasMoved) return
 
   // Without a login id, we have nothing to attach the voucher to:
   if (loginId.length === 0) return
@@ -979,19 +981,21 @@ export async function syncLogin(
 }
 
 /**
- * Refreshes a login with data from the server, without sending anything.
- * Use this if the user is waiting. The account's next sync sends any keys.
+ * Refreshes a login with data from the server, without sending the stored
+ * keys it does not list. Use this if the user is waiting.
+ * The account's next sync sends those keys.
  */
 export async function fetchLoginChanges(
   ai: ApiInput,
   sessionKey: SessionKey
 ): Promise<void> {
-  // First, hit the fast endpoint to see if we even need to sync:
-  // Only a full answer ends the PIN setting of duress mode, so get that
-  // if the setting is still here:
   const { stash: syncStash } = getStashById(ai, sessionKey.loginId)
   const { syncToken } = syncStash
+
+  // Only a full answer ends the PIN setting of duress mode:
   const isOutdated = !ai.props.inDuressMode() && hasFakePin(syncStash)
+
+  // First, hit the fast endpoint to see if we even need to sync:
   if (syncToken != null && !isOutdated) {
     try {
       const reply = await loginFetch(ai, 'POST', '/v2/sync', {

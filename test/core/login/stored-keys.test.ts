@@ -401,7 +401,8 @@ describe('stored keys', function () {
     await duress.changePin({ enableLogin: false })
     await duress.logout()
 
-    // Logging in to any other account does this:
+    // Logging in to another account with its real PIN does this,
+    // if that account has a duress PIN too:
     device.ai.props.dispatch({ type: 'LOGIN_DURESS_MODE_DISABLED' })
     await expectRejection(
       context.loginWithPIN(username, '0000'),
@@ -423,12 +424,38 @@ describe('stored keys', function () {
 
     // The server has nothing new for us after this:
     await syncLogin(device.ai, rootKey)
+    const requests = watchRequests()
     await syncLogin(device.ai, rootKey)
+    expect(requests).deep.equals(['/v2/sync'])
     expect(hasSetting()).equals(true)
 
+    // After that, one full answer is enough:
     device.ai.props.dispatch({ type: 'LOGIN_DURESS_MODE_DISABLED' })
     await syncLogin(device.ai, rootKey)
     expect(hasSetting()).equals(false)
+    await syncLogin(device.ai, rootKey)
+    expect(requests).deep.equals(['/v2/sync', '/v2/login', '/v2/sync'])
+  })
+
+  it('a new duress session starts without old PIN settings', async function () {
+    const { account, device } = await setup()
+    const { context } = device
+    await account.changePin({ pin: '0000', forDuressAccount: true })
+    const duress = await context.loginWithPIN(username, '0000')
+    await duress.changePin({ enableLogin: false })
+    await duress.logout()
+    await account.logout()
+    await expectRejection(
+      context.loginWithPIN(username, pin),
+      'PinDisabledError: PIN login is not enabled for this account on this device'
+    )
+
+    // Another account ends duress mode, and starts it again:
+    device.ai.props.dispatch({ type: 'LOGIN_DURESS_MODE_DISABLED' })
+    device.ai.props.dispatch({ type: 'LOGIN_DURESS_MODE_ENABLED' })
+    expect(context.localUsers[0].pinLoginEnabled).equals(true)
+    await (await context.loginWithPIN(username, '0000')).logout()
+    expect((await context.loginWithPIN(username, pin)).appId).equals('')
   })
 
   it('keeps a PIN setting that changes during a sync', async function () {
@@ -482,35 +509,43 @@ describe('stored keys', function () {
   })
 
   it('merges the dates of equal keys', function () {
-    const date = (n: number, time?: number, first?: number): StoredKeyBox => ({
+    const makeDatedBox = (
+      n: number,
+      time?: number,
+      first?: number
+    ): StoredKeyBox => ({
       ...makePlainBox(n),
       created: time == null ? undefined : new Date(time),
       ...(first == null ? {} : { firstCreated: new Date(first) })
     })
     const extra = { accepted: 0, attempts: 0, since: new Date(0) }
-    const reply = [1, 2, 3, 4, 5].map(n => date(n, 9))
+    const reply = [1, 2, 3, 4, 5].map(n => makeDatedBox(n, 9))
     const stored = makeStash(1, {
       // The server's date wins over the one we picked for a new key,
       // but not over the first date of a key it has listed again:
-      keyBoxes: [date(1, 2), date(2, 9, 3)],
-      unlistedKeyBoxes: [date(3, 4), date(4), date(5, 12)].map(box => ({
+      keyBoxes: [makeDatedBox(1, 2), makeDatedBox(2, 9, 3)],
+      unlistedKeyBoxes: [
+        makeDatedBox(3, 4),
+        makeDatedBox(4),
+        makeDatedBox(5, 12)
+      ].map(box => ({
         ...box,
         ...extra
       }))
     })
     const expected = [
-      date(1, 9),
-      date(2, 9, 3),
-      date(3, 9, 4),
-      date(4, 9),
-      date(5, 9)
+      makeDatedBox(1, 9),
+      makeDatedBox(2, 9, 3),
+      makeDatedBox(3, 9, 4),
+      makeDatedBox(4, 9),
+      makeDatedBox(5, 9)
     ]
 
     const merged = mergeKeyBoxes(reply, stored, stored, rootKey.loginKey)
     expect(merged.keyBoxes).deep.equals(expected)
     expect(merged.unlistedKeyBoxes).equals(undefined)
 
-    const loginAuthBox = date(0)
+    const loginAuthBox = makeDatedBox(0)
     const received = makeStash(1, {
       fakePinDisabled: true,
       keyBoxes: reply,
@@ -534,6 +569,40 @@ describe('stored keys', function () {
     expect(
       asLoginStash(JSON.parse(text)).keyBoxes?.map(getKeyDate)
     ).deep.equals([9, 3, 4, 9, 9].map(time => new Date(time)))
+  })
+
+  it('merges the dates of equal unlisted keys', function () {
+    const loginAuthBox = makePlainBox(0)
+    const box = { ...makePlainBox(1), created: new Date(9) }
+    const first = { ...box, firstCreated: new Date(3) }
+    const extra = { accepted: 0, attempts: 0, since: new Date(0) }
+    const listed = makeStash(1, { keyBoxes: [first], loginAuthBox })
+    const unlisted = makeStash(1, {
+      keyBoxes: [],
+      loginAuthBox,
+      unlistedKeyBoxes: [{ ...box, ...extra }]
+    })
+    const unlistedFirst = makeStash(1, {
+      keyBoxes: [],
+      loginAuthBox,
+      unlistedKeyBoxes: [{ ...first, ...extra }]
+    })
+
+    // The server can leave out a key that it has listed again:
+    const merged = mergeKeyBoxes([], listed, listed, rootKey.loginKey)
+    for (const stash of [
+      makeStash(1, { unlistedKeyBoxes: merged.unlistedKeyBoxes }),
+      mergeReceivedStash(unlisted, listed),
+      mergeReceivedStash(unlistedFirst, unlisted),
+      mergeReceivedStash(unlisted, unlistedFirst),
+      mergeOlderStash(unlisted, listed),
+      mergeOlderStash(unlisted, unlistedFirst)
+    ]) {
+      const text = JSON.stringify(wasLoginStash(stash))
+      const { unlistedKeyBoxes = [] } = asLoginStash(JSON.parse(text))
+      expect(unlistedKeyBoxes.map(getBoxId)).deep.equals([getBoxId(box)])
+      expect(unlistedKeyBoxes.map(getKeyDate)).deep.equals([new Date(3)])
+    }
   })
 
   it('an edge login for one app leaves the others alone', async function () {

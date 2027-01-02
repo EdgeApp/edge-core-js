@@ -94,8 +94,9 @@ async function loginPasswordOnline(
 
 /**
  * Logs a user in using a password.
- * @param stashTree The login to open if the password fits.
- * @param serverTree The login to use when asking the server.
+ * @param stashTree The login to try offline first.
+ * @param serverTree The login to use when asking the server,
+ * which can be a different one if it has a voucher for the username.
  * @param password string
  * @return A `Promise` for the new root login.
  */
