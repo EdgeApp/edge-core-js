@@ -522,7 +522,9 @@ describe('stored login', function () {
       const oldTree: LoginStash = {
         ...getStash(source),
         loginId,
-        passwordBox: undefined
+        passwordBox: undefined,
+        voucherAuth: new Uint8Array(32),
+        voucherId: 'old-voucher'
       }
       const path = `logins/${base58.stringify(loginId)}.json`
       const text = JSON.stringify(wasLoginStash(oldTree))
@@ -573,41 +575,60 @@ describe('stored login', function () {
   })
 
   it('an old voucher for another account does not get in the way', async function () {
-    // The name has moved to an account the device has opened before:
-    const world = makeTestWorld()
-    const source = await makeUsedDevice(world)
-    const dbLogin = getDbLogin(world.db)
-    dbLogin.otpKey = new Uint8Array(10).fill(7)
-    const disklet = makeMemoryDisklet()
-    const loginId = new Uint8Array(32).fill(7)
-    for (const stash of [
-      {
-        ...getStash(source),
-        otpKey: dbLogin.otpKey,
-        passwordBox: undefined
-      },
-      {
-        ...getEmptyStash('js test 0'),
-        lastLogin: new Date('2020-01-01'),
-        loginId,
-        voucherAuth: new Uint8Array(32),
-        voucherId: 'old-voucher'
+    for (const hasVoucher of [false, true]) {
+      // The name has moved to an account the device has opened before:
+      const world = makeTestWorld()
+      const source = await makeUsedDevice(world)
+      const dbLogin = getDbLogin(world.db)
+      dbLogin.otpKey = new Uint8Array(10).fill(7)
+      const disklet = makeMemoryDisklet()
+      const loginId = new Uint8Array(32).fill(7)
+      for (const stash of [
+        {
+          ...getStash(source),
+          otpKey: dbLogin.otpKey,
+          passwordBox: undefined
+        },
+        {
+          ...getEmptyStash('js test 0'),
+          lastLogin: new Date('2020-01-01'),
+          loginId,
+          voucherAuth: new Uint8Array(32),
+          voucherId: 'old-voucher'
+        }
+      ]) {
+        await disklet.setText(
+          `logins/${base58.stringify(stash.loginId)}.json`,
+          JSON.stringify(wasLoginStash(stash))
+        )
       }
-    ]) {
-      await disklet.setText(
-        `logins/${base58.stringify(stash.loginId)}.json`,
-        JSON.stringify(wasLoginStash(stash))
-      )
-    }
-    const { context } = await world.makeDevice({ cleanDevice: true, disklet })
+      const device = await world.makeDevice({ cleanDevice: true, disklet })
+      const { ai, context } = device
+      if (!hasVoucher) hideVouchers(device)
 
-    await expectRejection(
-      context.loginWithPassword(username, password),
-      'OtpError: Invalid OTP token'
-    )
-    const account = await context.loginWithPassword(username, password)
-    expect(account.rootLoginId).equals(base58.stringify(rootKey.loginId))
-    expect(dbLogin.vouchers.length).equals(1)
+      // The first answer shows that the voucher is not for this name:
+      await expectRejection(
+        context.loginWithPassword(username, password),
+        'OtpError: Invalid OTP token'
+      )
+      const account = await context.loginWithPassword(username, password)
+      expect(account.rootLoginId).equals(base58.stringify(rootKey.loginId))
+      await account.logout()
+      await (
+        await context.loginWithRecovery2(
+          recovery2Key,
+          username,
+          recovery2Answers
+        )
+      ).logout()
+      expect(dbLogin.vouchers.length).equals(1)
+
+      // The other login is still there, just without the voucher:
+      const { stash } = getStashById(ai, loginId)
+      expect(stash.username).equals('js test 0')
+      expect(stash.voucherId).equals(undefined)
+      expect((await listLoginFiles(disklet)).length).equals(2)
+    }
   })
 
   it('stores the username of a first login without a voucher', async function () {
