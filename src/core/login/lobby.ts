@@ -232,6 +232,21 @@ export async function fetchLobbyRequest(
 }
 
 /**
+ * Fetches a lobby that a wallet share link names.
+ * Throws a `WalletShareError` if the server does not have it.
+ */
+export async function fetchShareLobby(
+  ai: ApiInput,
+  lobbyId: string
+): Promise<LobbyPayload> {
+  return await fetchLobby(ai, lobbyId).catch((error: unknown) => {
+    // The server has one status code for every kind of missing thing:
+    if (asMaybeUsernameError(error) == null) throw error
+    throw new WalletShareError('notFound')
+  })
+}
+
+/**
  * Encrypts and sends a reply to a lobby request.
  */
 export async function sendLobbyReply(
@@ -268,13 +283,7 @@ export async function sendFirstLobbyReply(
 ): Promise<void> {
   const { io } = ai.props
 
-  const { replies, request } = await fetchLobby(ai, lobbyId).catch(
-    (error: unknown) => {
-      // The server has one status code for every kind of missing thing:
-      if (asMaybeUsernameError(error) == null) throw error
-      throw new WalletShareError('notFound')
-    }
-  )
+  const { replies, request } = await fetchShareLobby(ai, lobbyId)
   if (replies.length > 0) throw new WalletShareError('closed')
 
   const reply = encryptLobbyReply(io, request.publicKey, replyData)

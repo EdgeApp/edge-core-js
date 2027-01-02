@@ -2,6 +2,7 @@ import { makeAssertLog } from 'assert-log'
 import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
+import { fakeWorldTestConfig } from '../../../src/core/fake/fake-world'
 import {
   EdgeAccount,
   EdgeSwapSendRequest,
@@ -96,7 +97,7 @@ describe('account', function () {
     expect(findWallet(allKeys, 'account-repo:blah')).equals(undefined)
   })
 
-  it('attach repo', async function () {
+  it('creates storage wallets', async function () {
     const world = await makeFakeEdgeWorld([fakeUser], quiet)
     const context = await world.makeEdgeContext(contextOptions)
     const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
@@ -105,10 +106,138 @@ describe('account', function () {
       dataKey: 'fa57',
       syncKey: 'f00d'
     }
-    const id = await account.createWallet('account-repo:blah', keys)
+    const id = await account.createWallet('example-repo', keys)
     const info = account.allKeys.find(info => info.id === id)
     if (info == null) throw new Error('Missing key info')
     expect(await account.getRawPrivateKey(id)).deep.equals(keys)
+  })
+
+  it('lists storage wallets without loading them', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    await account.waitForAllWallets()
+    const activeWalletIds = account.activeWalletIds
+    const walletIds = Object.keys(account.currencyWallets)
+
+    const named = await account.createWallet('example-vault', { name: 'Home' })
+    const unnamed = await account.createWallet('example-vault')
+    const badName = await account.createWallet('example-vault', { name: 5 })
+    await snooze(100)
+
+    expect(account.activeWalletIds).deep.equals(activeWalletIds)
+    expect(Object.keys(account.currencyWallets)).deep.equals(walletIds)
+    const infos = [named, unnamed, badName].map(id => account.getWalletInfo(id))
+    expect(infos.map(info => info?.name)).deep.equals([
+      'Home',
+      undefined,
+      undefined
+    ])
+    for (const info of infos) {
+      expect(info?.keys).deep.equals({})
+      expect(info?.viewOnly).equals(false)
+    }
+
+    // The keys came with fresh storage:
+    const { dataKey, name, syncKey } = await account.getRawPrivateKey(named)
+    expect(name).equals('Home')
+    expect(typeof dataKey).equals('string')
+    expect(typeof syncKey).equals('string')
+    expect(account.getFirstWalletInfo('wallet:fakecoin')).not.to.have.property(
+      'name'
+    )
+  })
+
+  it('creates several wallets in one request', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext(contextOptions)
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+
+    let requests = 0
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (method === 'POST' && uri.endsWith('/v2/login/keys')) ++requests
+    }
+    try {
+      const ids = await account.createWallets([
+        { walletType: 'example-vault', keys: { name: 'One' } },
+        { walletType: 'example-vault', keys: { name: 'Two' } },
+        { walletType: 'wallet:fakecoin' }
+      ])
+      expect(requests).equals(1)
+      expect(ids.map(id => account.getWalletInfo(id)?.name)).deep.equals([
+        'One',
+        'Two',
+        undefined
+      ])
+      expect(account.getWalletInfo(ids[2])?.type).equals('wallet:fakecoin')
+
+      expect(await account.createWallets([])).deep.equals([])
+      expect(requests).equals(1)
+    } finally {
+      fakeWorldTestConfig.onFetch = undefined
+    }
+  })
+
+  it('creates wallet types only', async function () {
+    const world = await makeFakeEdgeWorld([fakeUser], quiet)
+    const context = await world.makeEdgeContext({
+      ...contextOptions,
+      plugins: { ...plugins, bitcoin: true }
+    })
+    const account = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    const before = account.allKeys.map(info => info.id)
+    const keys = { dataKey: 'fa57', syncKey: 'f00d' }
+
+    const invalid = 'Error: Invalid wallet type'
+    const noPlugin = (type: string): string =>
+      `Error: Cannot find a currency plugin for wallet type ${type}`
+    const cases: Array<[string, string]> = [
+      ['', invalid],
+      ['account:repo:co.airbitz.wallet', invalid],
+      ['account-repo:blah', invalid],
+      ['x'.repeat(101), invalid],
+      ['line\nbreak', invalid],
+      ['wallet:somethingNew', noPlugin('wallet:somethingNew')]
+    ]
+    for (const [walletType, message] of cases) {
+      await expectRejection(account.createWallet(walletType), message)
+      await expectRejection(account.createWallet(walletType, keys), message)
+      await expectRejection(
+        account.createWallets([
+          { walletType: 'example-vault' },
+          { walletType, keys }
+        ]),
+        message
+      )
+    }
+
+    // These wait for a currency wallet, so they do not take storage types:
+    cases.push(['example-vault', noPlugin('example-vault')])
+    for (const [walletType, message] of cases) {
+      await expectRejection(
+        account.createCurrencyWallet(walletType, { keys }),
+        message
+      )
+      await expectRejection(
+        account.createCurrencyWallets([{ walletType, keys }]),
+        message
+      )
+    }
+    expect(account.allKeys.map(info => info.id)).deep.equals(before)
+
+    // An old type still works when it comes with its keys:
+    const id = await account.createWallet('wallet:bitcoin-bip44', keys)
+    expect(account.getWalletInfo(id)?.type).equals('wallet:bitcoin')
+    expect(await account.getRawPrivateKey(id)).deep.equals({
+      ...keys,
+      format: 'bip44',
+      coinType: 0
+    })
+
+    // The account opens as before:
+    await account.logout()
+    const again = await context.loginWithPIN(fakeUser.username, fakeUser.pin)
+    expect(again.allKeys.map(info => info.id)).to.have.members([...before, id])
   })
 
   it('create wallet', async function () {

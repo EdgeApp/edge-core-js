@@ -206,6 +206,24 @@ export interface EdgeWalletInfo {
   keys: JsonObject
 }
 
+/**
+ * What the core makes of a wallet type:
+ *
+ * - `currency`: A loaded currency plugin handles this type.
+ * - `storage`: No plugin handles this type, so the account only keeps the keys
+ *   to its synced storage.
+ * - `unsupported`: A `wallet:` type that no loaded plugin handles.
+ * - `reserved`: The account uses this type for its own data.
+ * - `malformed`: The type is longer than 100 characters, or contains control or
+ *   text-direction characters.
+ */
+export type EdgeWalletTypeKind =
+  | 'currency'
+  | 'storage'
+  | 'unsupported'
+  | 'reserved'
+  | 'malformed'
+
 export type EdgeWalletInfoFull = EdgeWalletInfo & {
   appIds: string[]
   archived: boolean
@@ -214,6 +232,11 @@ export type EdgeWalletInfoFull = EdgeWalletInfo & {
   hidden: boolean
   imported?: boolean
   migratedFromWalletId?: string
+  /**
+   * The name stored in the keys of a storage wallet, if it has one.
+   * Currency wallets use `EdgeCurrencyWallet.name` instead.
+   */
+  name?: string
   sortIndex: number
   /**
    * True when this account holds only viewing keys for the wallet.
@@ -1834,6 +1857,13 @@ export type EdgeCreateCurrencyWallet = EdgeCreateCurrencyWalletOptions & {
   walletType: string
 }
 
+/** One wallet to create with `EdgeAccount.createWallets`. */
+export interface EdgeCreateWallet {
+  walletType: string
+  /** Raw keys. Without any, a currency wallet gets fresh ones. */
+  keys?: JsonObject
+}
+
 export interface EdgeSplitCurrencyWallet {
   fiatCurrencyCode?: string
   name?: string
@@ -1943,6 +1973,15 @@ export interface EdgeLobby {
   // walletRequest: EdgeWalletRequest | undefined
 }
 
+/** What a request link marked with `details=1` is asking for. */
+export interface EdgeWalletShareDetails {
+  walletType: string
+  /** Only `currency` and `storage` types can be shared. */
+  kind: EdgeWalletTypeKind
+  /** Pass this to `approveWalletShare`, in place of the one in the link. */
+  lobbyId: string
+}
+
 export type EdgeWalletShareMode = 'viewOnly' | 'spend'
 
 /** One wallet to share, with the mode chosen for that wallet alone. */
@@ -1978,6 +2017,14 @@ export interface EdgeWalletShareOptions {
    * whoever produced the QR.
    */
   counterpartyName?: string
+
+  /**
+   * Asks for wallets of this type only. The type stays out of the link, which
+   * is marked so that the other party knows to ask for it.
+   *
+   * Only used by `requestWalletShare`.
+   */
+  walletType?: string
 }
 
 /** One party's side of a single share, for the wallet's audit trail. */
@@ -2168,6 +2215,9 @@ export interface EdgeAccount {
     wallets: EdgeWalletShareSpec[],
     opts?: EdgeWalletShareOptions
   ) => Promise<void>
+  readonly fetchWalletShareDetails: (
+    lobbyId: string
+  ) => Promise<EdgeWalletShareDetails>
   readonly acceptWalletShare: (
     lobbyId: string,
     opts?: EdgeWalletShareOptions
@@ -2181,6 +2231,7 @@ export interface EdgeAccount {
   readonly allKeys: EdgeWalletInfoFull[]
   readonly changeWalletStates: (walletStates: EdgeWalletStates) => Promise<void>
   readonly createWallet: (type: string, keys?: JsonObject) => Promise<string>
+  readonly createWallets: (wallets: EdgeCreateWallet[]) => Promise<string[]>
   readonly getFirstWalletInfo: (type: string) => EdgeWalletInfoFull | undefined
   readonly getWalletInfo: (id: string) => EdgeWalletInfoFull | undefined
   readonly listWalletIds: () => string[]

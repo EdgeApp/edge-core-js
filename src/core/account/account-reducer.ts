@@ -1,3 +1,4 @@
+import { asMaybe, asString } from 'cleaners'
 import { buildReducer, filterReducer, memoizeReducer } from 'redux-keto'
 
 import {
@@ -11,6 +12,7 @@ import { compare } from '../../util/compare'
 import { verifyData } from '../../util/crypto/verify'
 import { RootAction } from '../actions'
 import {
+  classifyWalletType,
   decryptAllWalletInfos,
   findFirstKey,
   makeAccountType
@@ -136,8 +138,17 @@ const accountInner = buildReducer<AccountState, RootAction, AccountNext>({
 
   allWalletInfosClean: memoizeReducer(
     (next: AccountNext) => next.self.allWalletInfosFull,
-    (walletInfos: EdgeWalletInfoFull[]): EdgeWalletInfoFull[] =>
-      walletInfos.map(info => ({ ...info, keys: {} }))
+    (next: AccountNext) => next.root.plugins.currency,
+    (walletInfos, plugins): EdgeWalletInfoFull[] =>
+      walletInfos.map(info => {
+        const out = { ...info, keys: {} }
+        if (classifyWalletType(plugins, info.type) !== 'storage') return out
+        return {
+          ...out,
+          name: asMaybe(asString)(info.keys.name),
+          viewOnly: false
+        }
+      })
   ),
 
   currencyWalletErrors(state = {}, action, next, prev) {

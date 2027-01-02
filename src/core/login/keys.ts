@@ -4,10 +4,13 @@ import { base16, base64 } from 'rfc4648'
 import { wasCreateKeysPayload } from '../../types/server-cleaners'
 import {
   EdgeCreateCurrencyWalletOptions,
+  EdgeCurrencyPlugin,
   EdgeCurrencyWallet,
+  EdgePluginMap,
   EdgeWalletInfo,
   EdgeWalletInfoFull,
-  EdgeWalletStates
+  EdgeWalletStates,
+  EdgeWalletTypeKind
 } from '../../types/types'
 import { compare } from '../../util/compare'
 import { decrypt, decryptText, encrypt } from '../../util/crypto/crypto'
@@ -18,7 +21,8 @@ import { waitForCurrencyWallet } from '../currency/currency-selectors'
 import { walletCanSign } from '../currency/wallet/currency-wallet-api'
 import {
   findCurrencyPluginId,
-  getCurrencyTools
+  getCurrencyTools,
+  maybeFindCurrencyPluginId
 } from '../plugins/plugins-selectors'
 import { ApiInput } from '../root-pixie'
 import { getChildStash } from './login-selectors'
@@ -49,6 +53,45 @@ export function makeAccountType(appId: string): string {
   return appId === ''
     ? 'account-repo:co.airbitz.wallet'
     : `account-repo:${appId}`
+}
+
+const MAX_WALLET_TYPE_LENGTH = 100
+
+/**
+ * Decides how to treat a wallet type, based on the loaded plugins.
+ */
+export function classifyWalletType(
+  plugins: EdgePluginMap<EdgeCurrencyPlugin>,
+  walletType: string
+): EdgeWalletTypeKind {
+  if (isAccountKeyType(walletType)) return 'reserved'
+  if (
+    Array.from(walletType).length > MAX_WALLET_TYPE_LENGTH ||
+    /[\p{Cc}\p{Bidi_Control}]/u.test(walletType)
+  ) {
+    return 'malformed'
+  }
+  if (maybeFindCurrencyPluginId(plugins, walletType) != null) return 'currency'
+  return walletType.startsWith('wallet:') ? 'unsupported' : 'storage'
+}
+
+/**
+ * Throws if we cannot ask for or create wallets of this type.
+ */
+export function checkWalletType(
+  plugins: EdgePluginMap<EdgeCurrencyPlugin>,
+  walletType: string
+): 'currency' | 'storage' {
+  const kind = classifyWalletType(plugins, walletType)
+  if (kind === 'reserved' || kind === 'malformed') {
+    throw new Error('Invalid wallet type')
+  }
+  if (kind === 'unsupported') {
+    throw new Error(
+      `Cannot find a currency plugin for wallet type ${walletType}`
+    )
+  }
+  return kind
 }
 
 /**
@@ -411,12 +454,22 @@ export function fixWalletInfo(walletInfo: EdgeWalletInfo): EdgeWalletInfo {
   return walletInfo
 }
 
+/**
+ * Makes the keys for a new wallet.
+ * @param allowStorage True to accept storage wallet types,
+ * which have no currency plugin.
+ */
 export async function makeCurrencyWalletKeys(
   ai: ApiInput,
   walletType: string,
-  opts: EdgeCreateCurrencyWalletOptions
+  opts: EdgeCreateCurrencyWalletOptions,
+  allowStorage: boolean = false
 ): Promise<EdgeWalletInfo> {
   const { importText, keyOptions, keys } = opts
+
+  // Legacy types are fine, so check what this one will turn into:
+  const { type } = fixWalletInfo({ id: '', keys: {}, type: walletType })
+  const kind = checkWalletType(ai.props.state.plugins.currency, type)
 
   // Helper function to bundle up the keys:
   function finalizeKeys(newKeys: object, imported?: boolean): EdgeWalletInfo {
@@ -427,6 +480,16 @@ export async function makeCurrencyWalletKeys(
         ...newKeys
       })
     )
+  }
+
+  // Storage wallets only have the keys we are given:
+  if (kind === 'storage') {
+    if (!allowStorage) {
+      throw new Error(
+        `Cannot find a currency plugin for wallet type ${walletType}`
+      )
+    }
+    return finalizeKeys(keys ?? {})
   }
 
   // If we have raw keys, just return those:

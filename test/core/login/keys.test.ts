@@ -2,13 +2,65 @@ import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
 import {
+  checkWalletType,
+  classifyWalletType,
   fixWalletInfo,
   mergeKeyInfos,
   mergeStoredKeyInfos
 } from '../../../src/core/login/keys'
+import { allPlugins } from '../../fake/fake-plugins'
 
 const ID_1 = 'PPptx6SBfwGXM+FZURMvYnsOfHpIKZBbqXTCbYmFd44='
 const ID_2 = 'y14MYFMP6vnip2hUBP7aqB6Ut0d4UNqHV9a/2vgE9eQ='
+
+describe('classifyWalletType', function () {
+  const { fakecoin } = allPlugins
+  const plugins = { fakecoin }
+  const invalid = 'Invalid wallet type'
+
+  it('classifies types', function () {
+    const cases: Array<[string, string]> = [
+      ['wallet:fakecoin', 'currency'],
+      ['wallet:tulipcoin', 'unsupported'],
+      ['wallet:', 'unsupported'],
+      ['', 'reserved'],
+      ['account:repo:co.airbitz.wallet', 'reserved'],
+      ['account-repo:co.airbitz.wallet', 'reserved'],
+      ['account-repo:', 'reserved'],
+      ['example-vault', 'storage'],
+      ['accounting', 'storage'],
+      ['my vault & more/größe 金庫', 'storage'],
+      ['constructor', 'storage'],
+      ['x'.repeat(100), 'storage'],
+      ['🔑'.repeat(100), 'storage'],
+      ['x'.repeat(101), 'malformed'],
+      ['wallet:' + 'x'.repeat(100), 'malformed'],
+      ['a\u0000b', 'malformed'],
+      ['a\nb', 'malformed'],
+      ['a\u007fb', 'malformed'],
+      ['a\u0085b', 'malformed'],
+      ['a\u061cb', 'malformed'],
+      ['a\u200eb', 'malformed'],
+      ['a\u202eb', 'malformed'],
+      ['a\u2066b', 'malformed']
+    ]
+    for (const [type, kind] of cases) {
+      expect(classifyWalletType(plugins, type), JSON.stringify(type)).equals(
+        kind
+      )
+    }
+  })
+
+  it('refuses types that cannot be used', function () {
+    expect(checkWalletType(plugins, 'wallet:fakecoin')).equals('currency')
+    expect(checkWalletType(plugins, 'example-vault')).equals('storage')
+    expect(() => checkWalletType(plugins, 'account:x')).throws(invalid)
+    expect(() => checkWalletType(plugins, 'a\nb')).throws(invalid)
+    expect(() => checkWalletType(plugins, 'wallet:tulipcoin')).throws(
+      'Cannot find a currency plugin for wallet type wallet:tulipcoin'
+    )
+  })
+})
 
 describe('mergeKeyInfos', function () {
   it('merge separate keys', function () {

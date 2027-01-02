@@ -15,19 +15,24 @@ import { bridgifyObject, close, update, watchMethod } from 'yaob'
 
 import {
   asMaybeNetworkError,
+  asMaybeWalletShareNoAnswerError,
   EdgePendingWalletShare,
   EdgeWalletInfo,
+  EdgeWalletShareDetails,
   EdgeWalletShareMode,
   EdgeWalletShareOptions,
   EdgeWalletShareRecord,
   EdgeWalletShareSpec,
   EdgeWalletSharingState,
   EdgeWalletStates,
+  EdgeWalletTypeKind,
   JsonObject,
-  WalletShareError
+  WalletShareError,
+  WalletShareNoAnswerError
 } from '../../types/types'
 import { getMaxEncryptedSize } from '../../util/crypto/crypto'
 import { base58, utf8 } from '../../util/encoding'
+import { timeout } from '../../util/promise'
 import { snooze } from '../../util/snooze'
 import { makeTaskQueue } from '../../util/task-queue'
 import {
@@ -47,12 +52,19 @@ import {
 import { ApiInput } from '../root-pixie'
 import { makeLocalDisklet } from '../storage/repo'
 import {
+  checkWalletType,
+  classifyWalletType,
   fixWalletInfo,
-  isAccountKeyType,
   makeWalletShareKeysKit,
   mergeKeyInfos
 } from './keys'
-import { LobbyInstance, makeLobby, sendFirstLobbyReply } from './lobby'
+import {
+  fetchShareLobby,
+  LobbyInstance,
+  makeLobby,
+  sendFirstLobbyReply,
+  sendLobbyReply
+} from './lobby'
 import { applyKit, decryptChildKey, syncLogin } from './login'
 import { asEdgeWalletInfo, wasEdgeWalletInfo } from './login-types'
 import { asEdgeStorageKeys } from './storage-keys'
@@ -68,20 +80,26 @@ export const SHARE_WALLETS_URI_PREFIX = 'https://deep.edge.app/share-wallets/'
  * login server keeps only `publicKey`, `timeout` and `loginRequest.appId` and
  * discards everything else. Putting it here also keeps the name off the
  * server entirely: it travels in the QR, to the one person looking at it.
+ *
+ * @param hasDetails True if whoever scans a request link must ask its lobby
+ * for the details, using a handshake, instead of sending wallets there.
  */
 export function makeWalletShareUri(
   direction: 'request' | 'offer',
   lobbyId: string,
-  displayName?: string
+  displayName?: string,
+  hasDetails: boolean = false
 ): string {
   const prefix =
     direction === 'request'
       ? REQUEST_WALLETS_URI_PREFIX
       : SHARE_WALLETS_URI_PREFIX
-  const suffix =
-    displayName == null || displayName === ''
-      ? ''
-      : `?name=${encodeURIComponent(displayName)}`
+  const params: string[] = []
+  if (displayName != null && displayName !== '') {
+    params.push(`name=${encodeURIComponent(displayName)}`)
+  }
+  if (hasDetails) params.push('details=1')
+  const suffix = params.length > 0 ? `?${params.join('&')}` : ''
   return `${prefix}${lobbyId}${suffix}`
 }
 
@@ -96,11 +114,16 @@ interface ParsedWalletShareUri {
   lobbyId: string
   /** The link creator's chosen identity, if they gave one we can read. */
   displayName?: string
+  /**
+   * True if the request is for one type of wallet. Use
+   * `fetchWalletShareDetails` to find out which, and where to send them.
+   */
+  hasDetails: boolean
 }
 
 /**
  * Takes a wallet-share link apart. Accepts the `https://deep.edge.app` form
- * and the `edge://` scheme, with or without a `name` parameter.
+ * and the `edge://` scheme, with or without parameters.
  */
 export function parseWalletShareUri(uri: string): ParsedWalletShareUri {
   const match =
@@ -123,10 +146,12 @@ export function parseWalletShareUri(uri: string): ParsedWalletShareUri {
     if (displayName === '') displayName = undefined
   }
 
+  const direction = path === 'request-wallets' ? 'request' : 'offer'
   return {
-    direction: path === 'request-wallets' ? 'request' : 'offer',
+    direction,
     lobbyId,
-    displayName
+    displayName,
+    hasDetails: direction === 'request' && /[?&]details=1(&|$)/.test(query)
   }
 }
 
@@ -161,7 +186,9 @@ export const asWalletShareHandshake = asObject({
   version: asValue(1),
   lobbyId: asLobbyId,
   /** The receiver's chosen identity, shown to the sharer. */
-  displayName: asOptional(asString)
+  displayName: asOptional(asString),
+  /** Asks for wallets of this type only. */
+  walletType: asOptional(asString)
 })
 
 const wasWalletSharePayload = uncleaner(asWalletSharePayload)
@@ -172,6 +199,9 @@ const wasWalletShareHandshake = uncleaner(asWalletShareHandshake)
 const MAX_REPLY_SIZE = 65536
 const IV_SIZE = 16
 
+// How many devices can ask for the details of one request:
+const MAX_HANDSHAKES = 10
+
 // The longest name to keep, in characters:
 const MAX_NAME_LENGTH = 64
 
@@ -180,6 +210,9 @@ const SAVE_TRIES = 3
 
 /** Mutable, so tests do not have to wait as long as a person would. */
 export const walletShareConfig = {
+  // How long to wait for the details of a request:
+  detailsTimeoutMs: 15000,
+
   // How long to wait before trying to save a share again:
   saveGapMs: 1000
 }
@@ -412,8 +445,23 @@ async function buildSharedWalletInfo(
   const info = getAccountState(ai, accountId).allWalletInfosFull.find(
     key => key.id === walletId
   )
-  if (info == null || isAccountKeyType(info.type)) {
+  if (info == null) throw new Error(`Invalid wallet id ${walletId}`)
+
+  const kind = classifyWalletType(ai.props.state.plugins.currency, info.type)
+  if (kind === 'reserved' || kind === 'malformed') {
     throw new Error(`Invalid wallet id ${walletId}`)
+  }
+
+  if (kind === 'storage') {
+    if (mode === 'viewOnly') {
+      throw new Error(
+        `Cannot share wallet ${walletId} in viewOnly mode: it is a storage wallet`
+      )
+    }
+    if (!hasStorageKeys(info.keys)) {
+      throw new Error(`Wallet ${walletId} is missing sync storage keys`)
+    }
+    return { id: info.id, type: info.type, keys: { ...info.keys }, mode }
   }
 
   const pluginId = findCurrencyPluginId(
@@ -508,7 +556,8 @@ async function attachSharedWallets(
   ai: ApiInput,
   accountId: string,
   payload: WalletSharePayload,
-  guard: ShareGuard
+  guard: ShareGuard,
+  walletType?: string
 ): Promise<string[]> {
   // Legacy wallets only show up once the account's files load:
   await waitForWalletStates(ai, accountId)
@@ -518,7 +567,8 @@ async function attachSharedWallets(
       return await attachQueue(
         ai.props.io,
         getQueueKey(ai, accountId),
-        async () => await attachWalletsInner(ai, accountId, payload, guard)
+        async () =>
+          await attachWalletsInner(ai, accountId, payload, guard, walletType)
       )
     } catch (error: unknown) {
       if (i >= SAVE_TRIES || asMaybeNetworkError(error) == null) throw error
@@ -531,12 +581,14 @@ async function attachSharedWallets(
 /**
  * Attaches received wallet keyBoxes to the account login tree.
  * Does not create sync repos — shared syncKeys already exist server-side.
+ * @param walletType If present, refuses wallets of any other type.
  */
 async function attachWalletsInner(
   ai: ApiInput,
   accountId: string,
   payload: WalletSharePayload,
-  guard: ShareGuard
+  guard: ShareGuard,
+  walletType?: string
 ): Promise<string[]> {
   if (payload.wallets.length === 0) {
     throw new Error('Wallet share payload contained no wallets')
@@ -544,22 +596,37 @@ async function attachWalletsInner(
 
   // The round-trip through the wallet-info cleaner drops `mode`, which is
   // transport metadata and must never reach the key store.
-  const shared = payload.wallets.map(entry => {
+  const shared = payload.wallets.map((entry): ReceivedWallet => {
     const info = fixWalletInfo(asEdgeWalletInfo(wasEdgeWalletInfo(entry)))
+    const kind = classifyWalletType(ai.props.state.plugins.currency, info.type)
     return {
-      info: entry.mode === 'spend' ? removePublicKeys(info) : info,
+      // Storage wallets arrive whole:
+      info:
+        entry.mode === 'spend' && kind !== 'storage'
+          ? removePublicKeys(info)
+          : info,
+      kind,
       mode: entry.mode
     }
   })
 
-  for (const { info, mode } of shared) {
-    if (isAccountKeyType(info.type)) {
+  for (const { info, kind, mode } of shared) {
+    if (kind === 'reserved' || kind === 'malformed') {
       throw new Error(`Cannot receive ${info.id}: it is not a wallet`)
+    }
+    if (walletType != null && info.type !== walletType) {
+      throw new Error(`Cannot receive ${info.id}: it is not the requested type`)
     }
     if (!hasStorageKeys(info.keys)) {
       throw new Error(`Cannot receive ${info.id}: it has no storage keys`)
     }
-    if (mode === 'viewOnly') {
+    if (kind === 'storage') {
+      if (mode !== 'spend') {
+        throw new Error(
+          `Cannot receive ${info.id}: storage wallets need spend mode`
+        )
+      }
+    } else if (mode === 'viewOnly') {
       if (walletCanSign(info.keys)) {
         throw new Error(
           `Wallet share mode is viewOnly but wallet ${info.id} includes spend keys`
@@ -633,17 +700,26 @@ async function attachWalletsInner(
   return shared.map(entry => entry.info.id)
 }
 
+/** A wallet from a share we have received. */
+interface ReceivedWallet {
+  info: EdgeWalletInfo
+  kind: EdgeWalletTypeKind
+  mode: EdgeWalletShareMode
+}
+
 /**
  * Finds the wallets in a share that would add something to the account.
+ * A storage wallet has one capability, so one we already hold adds nothing.
  */
 function findMissingWallets(
   existing: EdgeWalletInfo[],
-  shared: Array<{ info: EdgeWalletInfo; mode: EdgeWalletShareMode }>
+  shared: ReceivedWallet[]
 ): EdgeWalletInfo[] {
   return shared
-    .filter(({ info, mode }) => {
+    .filter(({ info, kind, mode }) => {
       const old = existing.find(key => key.id === info.id)
       if (old == null) return true
+      if (kind === 'storage') return false
       return mode === 'spend' && !walletCanSign(old.keys)
     })
     .map(entry => entry.info)
@@ -690,6 +766,10 @@ function claimPendingShare(out: WritablePendingWalletShare): boolean {
 
 /**
  * Receiver shows a QR: creates a lobby and waits for a WalletSharePayload.
+ *
+ * If the options name a wallet type, the lobby in the QR takes handshakes
+ * instead, and answers each one with the type and the ID of a second lobby,
+ * which waits for the WalletSharePayload. The type only ever travels encrypted.
  */
 export async function requestWalletShare(
   ai: ApiInput,
@@ -697,6 +777,10 @@ export async function requestWalletShare(
   opts: EdgeWalletShareOptions = {}
 ): Promise<EdgePendingWalletShare> {
   ai.props.log.breadcrumb('requestWalletShare', {})
+  const { displayName, walletType } = opts
+  if (walletType != null) {
+    checkWalletType(ai.props.state.plugins.currency, walletType)
+  }
   const guard = makeShareGuard(ai, accountId)
 
   async function cancelRequest(): Promise<void> {
@@ -705,9 +789,11 @@ export async function requestWalletShare(
     out.state = 'closed'
     update(out)
     close(out)
-    await lobby.shut().catch((error: unknown) => {
-      throw fixShareError(ai, accountId, error)
-    })
+    await Promise.all([lobby.shut(), handshakeLobby?.shut()]).catch(
+      (error: unknown) => {
+        throw fixShareError(ai, accountId, error)
+      }
+    )
   }
 
   function handleSoftError(error: unknown): void {
@@ -751,7 +837,8 @@ export async function requestWalletShare(
       ai,
       accountId,
       payload,
-      guard
+      guard,
+      walletType
     )
     await recordShares(
       ai,
@@ -767,19 +854,85 @@ export async function requestWalletShare(
     close(out)
   }
 
+  // Tells another device what we want, and where to send it:
+  async function answerHandshake(
+    handshake: WalletShareHandshake
+  ): Promise<void> {
+    await sendFirstLobbyReply(
+      ai,
+      handshake.lobbyId,
+      wasWalletShareHandshake({
+        version: 1,
+        lobbyId: lobby.lobbyId,
+        displayName,
+        walletType
+      }),
+      guard.check
+    )
+  }
+
+  let handshakes = 0
+  function handleHandshake(reply: unknown): void {
+    let handshake: WalletShareHandshake
+    try {
+      handshake = asWalletShareHandshake(reply)
+    } catch (error: unknown) {
+      handleBadHandshake(error)
+      return
+    }
+    if (++handshakes >= MAX_HANDSHAKES) {
+      for (const cleanup of handshakeCleanups) cleanup()
+    }
+
+    // The other device may have given up, which does not affect the rest:
+    answerHandshake(handshake).catch((error: unknown) => {
+      if (out.state === 'pending') handleSoftError(error)
+    })
+  }
+
+  function handleBadHandshake(error: unknown): void {
+    if (!claimPendingShare(out)) return
+    handleError(error)
+    // Devices we have already answered must not send their wallets now:
+    lobby.shut().catch((error: unknown) => {
+      ai.props.log.warn('Could not shut the lobby:', error)
+    })
+  }
+
   const lobby = await makeShareLobby(ai, accountId, opts)
+  let handshakeLobby: LobbyInstance | undefined
+  if (walletType != null) {
+    try {
+      handshakeLobby = await makeShareLobby(ai, accountId, opts)
+    } catch (error: unknown) {
+      lobby.close()
+      throw error
+    }
+  }
+
+  const handshakeCleanups =
+    handshakeLobby == null
+      ? []
+      : [
+          handshakeLobby.close,
+          handshakeLobby.on('badReply', handleBadHandshake),
+          handshakeLobby.on('error', handleSoftError),
+          handshakeLobby.on('reply', handleHandshake)
+        ]
   const cleanups = [
     lobby.close,
     lobby.on('badReply', handleBadReply),
     lobby.on('error', handleSoftError),
     lobby.on('reply', reply => {
       handleReply(reply).catch(handleError)
-    })
+    }),
+    ...handshakeCleanups
   ]
 
+  const { lobbyId } = handshakeLobby ?? lobby
   const out = makePendingShare(
-    lobby.lobbyId,
-    makeWalletShareUri('request', lobby.lobbyId, opts.displayName),
+    lobbyId,
+    makeWalletShareUri('request', lobbyId, displayName, handshakeLobby != null),
     cancelRequest
   )
   return bridgifyObject(out)
@@ -882,6 +1035,73 @@ export async function offerWalletShare(
     cancelRequest
   )
   return bridgifyObject(out)
+}
+
+/**
+ * Sharer scanned a request-wallets URI that has details: sends a handshake to
+ * that lobby, and waits for the one that says which wallets to send, and where.
+ */
+export async function fetchWalletShareDetails(
+  ai: ApiInput,
+  accountId: string,
+  requestLobbyId: string
+): Promise<EdgeWalletShareDetails> {
+  ai.props.log.breadcrumb('fetchWalletShareDetails', {})
+  const guard = makeShareGuard(ai, accountId)
+
+  // Create our own lobby first so the receiver can reply to it.
+  const lobby = await makeShareLobby(ai, accountId, {})
+  const reply = new Promise<unknown>((resolve, reject) => {
+    lobby.on('badReply', reject)
+    lobby.on('reply', resolve)
+  })
+  // We might fail before we get around to waiting for this:
+  reply.catch(() => {})
+
+  try {
+    // A request with details takes several handshakes,
+    // so unlike a share, ours does not have to be the first:
+    const { request } = await fetchShareLobby(ai, requestLobbyId)
+    guard.check()
+    await sendLobbyReply(
+      ai,
+      requestLobbyId,
+      request,
+      wasWalletShareHandshake({
+        version: 1,
+        lobbyId: lobby.lobbyId,
+        displayName: undefined,
+        walletType: undefined
+      })
+    )
+
+    const { lobbyId, walletType } = asWalletShareHandshake(
+      await timeout(
+        reply,
+        walletShareConfig.detailsTimeoutMs,
+        new WalletShareNoAnswerError()
+      )
+    )
+    if (walletType == null) {
+      throw new Error('The request does not name a wallet type')
+    }
+    const kind = classifyWalletType(ai.props.state.plugins.currency, walletType)
+    return { walletType, kind, lobbyId }
+  } catch (error: unknown) {
+    // Without a network, we cannot know whether anybody answered,
+    // so let that error through instead:
+    if (asMaybeWalletShareNoAnswerError(error) != null) {
+      await lobby.shut().catch((error: unknown) => {
+        throw fixShareError(ai, accountId, error)
+      })
+    }
+    throw fixShareError(ai, accountId, error)
+  } finally {
+    // This only sends something the first time:
+    lobby.shut().catch((error: unknown) => {
+      ai.props.log.warn('Could not shut the lobby:', error)
+    })
+  }
 }
 
 /**
@@ -1049,7 +1269,8 @@ export async function acceptWalletShare(
       wasWalletShareHandshake({
         version: 1,
         lobbyId: receiverLobby.lobbyId,
-        displayName: opts.displayName
+        displayName: opts.displayName,
+        walletType: undefined
       }),
       guard.check
     )

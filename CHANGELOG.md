@@ -7,7 +7,11 @@
 - added: `EdgeWalletInfoFull.viewOnly` and `sharing`, which answer for one account when several are logged in.
 - added: `ReadOnlyWalletError` and `asMaybeReadOnlyWalletError`, for spending or signing with a view-only wallet.
 - added: `WalletShareError` and `asMaybeWalletShareError`, with a `reason` of `closed`, `notFound`, or `tooLarge`.
+- added: Ask for one type of wallet, using the `walletType` option of `EdgeAccount.requestWalletShare`. The link says only that there are details to fetch, which `EdgeAccount.fetchWalletShareDetails` does. It throws `WalletShareNoAnswerError` if the other device does not answer.
+- added: Share storage wallets, which have a type that no currency plugin handles, such as `secrets-vault`. They appear in `EdgeAccount.allKeys`, with their `name`.
+- added: `EdgeAccount.createWallets`, which creates several wallets with one request to the login server.
 - changed: Skip a stored wallet key that does not agree with an earlier one for the same wallet, instead of failing the login.
+- changed: `EdgeAccount.createWallet`, `createCurrencyWallet`, and `createCurrencyWallets` only accept wallet types. They refuse account types, types longer than 100 characters or with control or text-direction characters, and any `wallet:` type that no currency plugin handles.
 
 ## 2.56.0 (2026-12-26)
 

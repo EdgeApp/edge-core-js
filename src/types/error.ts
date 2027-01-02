@@ -456,6 +456,20 @@ export class WalletShareError extends Error {
   }
 }
 
+/**
+ * The other device did not say which wallets it wants in time.
+ *
+ * Asking again is safe, since each try is separate.
+ */
+export class WalletShareNoAnswerError extends Error {
+  name: string
+
+  constructor(message: string = 'The other device is not answering') {
+    super(message)
+    this.name = 'WalletShareNoAnswerError'
+  }
+}
+
 function asMaybeError<T>(name: string): Cleaner<T | undefined> {
   return function asError(raw) {
     if (raw instanceof Error && raw.name === name) {
@@ -507,3 +521,5 @@ export const asMaybeSwapAddressError =
 export const asMaybeUsernameError = asMaybeError<UsernameError>('UsernameError')
 export const asMaybeWalletShareError =
   asMaybeError<WalletShareError>('WalletShareError')
+export const asMaybeWalletShareNoAnswerError =
+  asMaybeError<WalletShareNoAnswerError>('WalletShareNoAnswerError')

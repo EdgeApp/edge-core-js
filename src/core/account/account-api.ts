@@ -11,6 +11,7 @@ import {
   EdgeActivationQuote,
   EdgeCreateCurrencyWallet,
   EdgeCreateCurrencyWalletOptions,
+  EdgeCreateWallet,
   EdgeCurrencyConfig,
   EdgeCurrencyWallet,
   EdgeDataStore,
@@ -29,6 +30,7 @@ import {
   EdgeSwapSendRequest,
   EdgeWalletInfo,
   EdgeWalletInfoFull,
+  EdgeWalletShareDetails,
   EdgeWalletShareOptions,
   EdgeWalletShareSpec,
   EdgeWalletStates
@@ -70,6 +72,7 @@ import { changeVoucherStatus } from '../login/vouchers'
 import {
   acceptWalletShare,
   approveWalletShare,
+  fetchWalletShareDetails,
   offerWalletShare,
   requestWalletShare
 } from '../login/wallet-share'
@@ -534,6 +537,14 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
       await approveWalletShare(ai, accountId, lobbyId, wallets, opts)
     },
 
+    async fetchWalletShareDetails(
+      lobbyId: string
+    ): Promise<EdgeWalletShareDetails> {
+      ai.props.log.breadcrumb('EdgeAccount.fetchWalletShareDetails', {})
+      lockdown()
+      return await fetchWalletShareDetails(ai, accountId, lobbyId)
+    },
+
     async acceptWalletShare(
       lobbyId: string,
       opts: EdgeWalletShareOptions = {}
@@ -572,15 +583,29 @@ export function makeAccountApi(ai: ApiInput, accountId: string): EdgeAccount {
     },
 
     async createWallet(walletType: string, keys?: object): Promise<string> {
-      const { login, sessionKey, stashTree } = accountState()
-
       // For crash errors:
       ai.props.log.breadcrumb('EdgeAccount.createWallet', {})
 
-      const walletInfo = await makeCurrencyWalletKeys(ai, walletType, { keys })
+      const [walletId] = await this.createWallets([{ walletType, keys }])
+      return walletId
+    },
+
+    async createWallets(wallets: EdgeCreateWallet[]): Promise<string[]> {
+      const { login, sessionKey, stashTree } = accountState()
+
+      // For crash errors:
+      ai.props.log.breadcrumb('EdgeAccount.createWallets', {})
+      if (wallets.length === 0) return []
+
+      const walletInfos = await Promise.all(
+        wallets.map(
+          async ({ keys, walletType }) =>
+            await makeCurrencyWalletKeys(ai, walletType, { keys }, true)
+        )
+      )
       const childKey = decryptChildKey(stashTree, sessionKey, login.loginId)
-      await applyKit(ai, sessionKey, makeKeysKit(ai, childKey, [walletInfo]))
-      return walletInfo.id
+      await applyKit(ai, sessionKey, makeKeysKit(ai, childKey, walletInfos))
+      return walletInfos.map(info => info.id)
     },
 
     getFirstWalletInfo: AccountSync.prototype.getFirstWalletInfo,
