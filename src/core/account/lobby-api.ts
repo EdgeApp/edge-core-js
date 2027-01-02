@@ -104,6 +104,12 @@ async function approveLoginRequest(
     loginStash: sanitizeLoginStash(newStashTree, appId)
   })
   await sendLobbyReply(ai, lobbyId, lobbyJson, replyData)
+
+  // Send any keys the server does not list, since the other device may need
+  // them from there. The user does not wait for this, and can log out:
+  syncLogin(ai, sessionKey).catch(error => ai.props.onError(error))
+
+  // Look for changes from the other device later on:
   let timeout: ReturnType<typeof setTimeout> | undefined
   const accountApi = ai.props.output.accounts[accountId].accountApi
   if (accountApi != null) {

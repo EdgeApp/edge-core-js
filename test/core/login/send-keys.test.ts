@@ -527,21 +527,28 @@ describe('send keys', function () {
     const other = await world.makeDevice({ cleanDevice: true })
     expect(findDueBoxes(getStash(device), new Date()).length).equals(1)
 
-    // Both devices have the key, and neither one sends it yet:
-    const requests = watchRequests()
-    await edgeLogin(account, other)
-    expect(requests).not.includes(SEND)
-    for (const { ai } of [device, other]) {
-      expect(listKeys({ ...device, ai })).includes(id)
-      expect(
-        findDueBoxes(getStash({ ...device, ai }), new Date()).length
-      ).equals(1)
+    // Hold the keys on their way to the server:
+    let release = (): void => {}
+    const gate = new Promise<void>(resolve => (release = resolve))
+    fakeWorldTestConfig.onFetch = async (method, uri) => {
+      if (uri.endsWith(SEND)) await gate
     }
+    const answer = holdAnswer(SEND)
+    await edgeLogin(account, other)
+    for (const item of [device, other]) {
+      expect(listKeys(item)).includes(id)
+    }
+    expect(findDueBoxes(getStash(other), new Date()).length).equals(1)
+    expect(countBoxes(world, box)).equals(0)
 
-    // The next sync does:
-    await syncLogin(other.ai, rootKey)
-    expect(requests).includes(SEND)
+    // Sending goes on if the user logs out:
+    await account.logout()
+    release()
+    await answer.arrived
     expect(countBoxes(world, box)).equals(1)
+    answer.release()
+    await snooze(20)
+    expect(listKeys(device)).includes(id)
   })
 
   it('opening an app login does not wait for sending', async function () {
