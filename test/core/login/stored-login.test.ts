@@ -704,6 +704,40 @@ describe('stored login', function () {
     }
   })
 
+  it('compares login dates from a wrong clock', async function () {
+    const world = makeTestWorld()
+    const source = await makeUsedDevice(world)
+    const dbLogin = getDbLogin(world.db)
+    dbLogin.otpKey = new Uint8Array(10).fill(7)
+    const disklet = makeMemoryDisklet()
+    const base = { ...getStash(source), passwordBox: undefined }
+    for (const stash of [
+      // The name has moved away from this one:
+      {
+        ...base,
+        lastLogin: new Date('2100-01-01'),
+        loginId: new Uint8Array(32)
+      },
+      { ...base, lastLogin: new Date('2099-01-01') }
+    ]) {
+      await disklet.setText(
+        `logins/${base58.stringify(stash.loginId)}.json`,
+        JSON.stringify(wasLoginStash(stash))
+      )
+    }
+
+    // The clock is right again after the first try:
+    for (const now of [new Date('2100-01-02'), undefined, undefined]) {
+      const device = await world.makeDevice({ cleanDevice: true, disklet })
+      await expectRejection(
+        device.context.loginWithPassword(username, password, { now }),
+        'OtpError: Invalid OTP token'
+      )
+      expect(dbLogin.vouchers.length).equals(1)
+      await device.context.close()
+    }
+  })
+
   it('a password login in duress mode opens the duress account', async function () {
     const { account, device } = await setup()
     const { ai, context } = device
